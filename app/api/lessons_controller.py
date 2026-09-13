@@ -1,0 +1,210 @@
+"""Lesson endpoints."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Annotated
+
+from litestar import Controller, delete, get, patch, post
+from litestar.di import Provide
+from litestar.params import Body, Parameter
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dtos import (
+    BlockRequest,
+    BlockResponse,
+    CreateLessonRequest,
+    LessonResponse,
+    LessonVersionResponse,
+    PaginatedLessons,
+    UpdateLessonRequest,
+)
+from app.auth.guards import load_user, require_admin
+from app.infrastructure.db.engine import get_db_session
+from app.lessons.models import Lesson
+from app.lessons.service import (
+    add_block,
+    create_lesson,
+    delete_block,
+    get_lesson,
+    get_version,
+    list_lessons,
+    list_versions,
+    publish_lesson,
+    update_lesson,
+)
+from app.lessons.validation import strip_correct_answers
+from app.users.models import User
+
+
+def _lesson_dto(lesson: Lesson) -> LessonResponse:
+    return LessonResponse(
+        id=lesson.id,
+        title=lesson.title,
+        description=lesson.description,
+        status=lesson.status,
+        tags=lesson.tags or [],
+        duration_seconds=lesson.duration_seconds,
+        current_version_id=lesson.current_version_id,
+    )
+
+
+class LessonsController(Controller):
+    path = "/lessons"
+    dependencies = {
+        "session": Provide(get_db_session),
+        "user": Provide(load_user),
+        "_admin": Provide(require_admin),
+    }
+    tags = ["lessons"]
+
+    @get()
+    async def list(
+        self,
+        session: AsyncSession,
+        user: User,
+        limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
+        offset: Annotated[int, Parameter(ge=0)] = 0,
+    ) -> PaginatedLessons:
+        lessons, total = await list_lessons(
+            session, organization_id=user.organization_id, limit=limit, offset=offset
+        )
+        return PaginatedLessons(
+            items=[_lesson_dto(l) for l in lessons], total=total, limit=limit, offset=offset
+        )
+
+    @post()
+    async def create(
+        self,
+        session: AsyncSession,
+        user: User,
+        data: Annotated[CreateLessonRequest, Body()],
+        _admin: None = None,
+    ) -> LessonResponse:
+        lesson = await create_lesson(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            title=data.title,
+            description=data.description,
+            tags=data.tags,
+        )
+        return _lesson_dto(lesson)
+
+    @get("/{lesson_id:uuid}")
+    async def get_one(
+        self, session: AsyncSession, lesson_id: uuid.UUID, user: User
+    ) -> LessonResponse:
+        lesson = await get_lesson(
+            session, organization_id=user.organization_id, lesson_id=lesson_id
+        )
+        return _lesson_dto(lesson)
+
+    @patch("/{lesson_id:uuid}")
+    async def update(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        data: Annotated[UpdateLessonRequest, Body()],
+        _admin: None = None,
+    ) -> LessonResponse:
+        lesson = await update_lesson(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+            fields=data.model_dump(exclude_unset=True),
+        )
+        return _lesson_dto(lesson)
+
+    @post("/{lesson_id:uuid}/blocks")
+    async def add_block_endpoint(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        data: Annotated[BlockRequest, Body()],
+        _admin: None = None,
+    ) -> BlockResponse:
+        block = await add_block(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+            block_type=data.type,
+            payload=data.payload,
+        )
+        return BlockResponse.model_validate(block, from_attributes=True)
+
+    @delete("/{lesson_id:uuid}/blocks/{block_id:uuid}")
+    async def remove_block(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        block_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> None:
+        await delete_block(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+            block_id=block_id,
+        )
+
+    @post("/{lesson_id:uuid}/publish")
+    async def publish(
+        self, session: AsyncSession, lesson_id: uuid.UUID, user: User, _admin: None = None
+    ) -> LessonVersionResponse:
+        version = await publish_lesson(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+        )
+        return LessonVersionResponse.model_validate(version, from_attributes=True)
+
+    @get("/{lesson_id:uuid}/versions")
+    async def versions(
+        self, session: AsyncSession, lesson_id: uuid.UUID, user: User, _admin: None = None
+    ) -> list[LessonVersionResponse]:
+        versions = await list_versions(
+            session, organization_id=user.organization_id, lesson_id=lesson_id
+        )
+        return [LessonVersionResponse.model_validate(v, from_attributes=True) for v in versions]
+
+    @get("/{lesson_id:uuid}/versions/{version_number:int}")
+    async def get_version_endpoint(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        version_number: int,
+        user: User,
+    ) -> dict:
+        version = await get_version(
+            session,
+            organization_id=user.organization_id,
+            lesson_id=lesson_id,
+            version_number=version_number,
+        )
+        user_is_admin = user.role_code == "admin"
+        return {
+            "id": str(version.id),
+            "version_number": version.version_number,
+            "status": version.status,
+            "title": version.title,
+            "published_at": version.published_at.isoformat() if version.published_at else None,
+            "blocks": [
+                {
+                    "id": str(b.id),
+                    "type": b.type,
+                    "position": b.position,
+                    "payload": b.payload
+                    if user_is_admin
+                    else strip_correct_answers(b.payload, b.type),
+                }
+                for b in version.blocks
+            ],
+        }

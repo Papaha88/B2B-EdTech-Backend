@@ -1,0 +1,122 @@
+"""Application configuration via environment variables."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, PostgresDsn, RedisDsn, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """All runtime configuration. Secrets must come from env, never defaults."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Application
+    app_name: str = "B2B EdTech Backend"
+    environment: Literal["local", "test", "production"] = "local"
+    debug: bool = False
+    api_prefix: str = "/api/v1"
+    cors_origins: list[str] = Field(default_factory=lambda: ["*"])
+
+    # PostgreSQL
+    database_url: PostgresDsn = Field(
+        default=PostgresDsn("postgresql+asyncpg://edtech:edtech@localhost:5432/edtech")
+    )
+    db_echo: bool = False
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+
+    # Redis (rate limiting, cache)
+    redis_url: RedisDsn = Field(default=RedisDsn("redis://localhost:6379/0"))
+
+    # JWT
+    jwt_secret: SecretStr = Field(default=SecretStr("dev-only-secret-change-me"))
+    jwt_algorithm: str = "HS256"
+    jwt_access_token_expire_minutes: int = 60
+    jwt_refresh_token_expire_days: int = 14
+
+    # Kafka
+    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_outbox_poll_interval: float = 1.0
+    kafka_outbox_batch_size: int = 100
+    kafka_topic_domain_events: str = "edtech.domain.events"
+    kafka_topic_notifications: str = "edtech.notifications"
+    kafka_topic_dlq: str = "edtech.domain.dlq"
+
+    # ClickHouse (native protocol port)
+    clickhouse_host: str = "localhost"
+    clickhouse_port: int = 9000
+    clickhouse_user: str = "default"
+    clickhouse_password: SecretStr = Field(default=SecretStr(""))
+    clickhouse_database: str = "edtech_analytics"
+    clickhouse_batch_interval: float = 5.0
+    clickhouse_batch_size: int = 500
+
+    # SMTP
+    smtp_host: str = "localhost"
+    smtp_port: int = 1025
+    smtp_user: str = ""
+    smtp_password: SecretStr = Field(default=SecretStr(""))
+    smtp_use_tls: bool = False
+    smtp_sender_email: str = "no-reply@edtech.local"
+    smtp_sender_name: str = "EdTech LMS"
+
+    # Onboarding tokens
+    onboarding_token_ttl_hours: int = 72
+
+    # Base URL used in outbound emails (activation links etc.)
+    public_base_url: str = "http://localhost:8000"
+
+    # CSV import
+    csv_max_file_size_bytes: int = 5 * 1024 * 1024  # 5 MB
+    csv_max_rows: int = 10_000
+
+    # Rate limiting (auth endpoints), attempts per window
+    rate_limit_attempts: int = 10
+    rate_limit_window_seconds: int = 60
+
+    # Pagination
+    default_page_size: int = 20
+    max_page_size: int = 100
+
+    # Background workers
+    worker_poll_interval: float = 2.0
+    email_max_retries: int = 3
+    email_retry_backoff_seconds: float = 30.0
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_cors(cls, v: str | list[str]) -> list[str]:
+        if isinstance(v, str):
+            return [origin.strip() for origin in v.split(",") if origin.strip()]
+        return v
+
+    @model_validator(mode="after")
+    def _check_production_secrets(self) -> "Settings":
+        if self.environment == "production":
+            if self.jwt_secret.get_secret_value() == "dev-only-secret-change-me":
+                raise ValueError(
+                    "JWT_SECRET must be set to a real secret in production"
+                )
+        return self
+
+    @property
+    def database_url_sync(self) -> str:
+        """URL for Alembic (sync driver)."""
+        return str(self.database_url).replace("+asyncpg", "+psycopg2")
+
+    @property
+    def jwt_secret_str(self) -> str:
+        return self.jwt_secret.get_secret_value()
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

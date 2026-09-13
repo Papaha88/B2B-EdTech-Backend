@@ -1,0 +1,154 @@
+"""Email task creation and SMTP sending (async, with retry)."""
+
+from __future__ import annotations
+
+import logging
+from email.message import EmailMessage
+import base64
+import hashlib
+from typing import Any
+
+import aiosmtplib
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.infrastructure.config import get_settings
+from app.notifications.models import EmailTask
+
+logger = logging.getLogger(__name__)
+
+TEMPLATES: dict[str, str] = {
+    "onboarding_invite": (
+        "Welcome to EdTech LMS!\n\n"
+        "You have been invited to join your organization's learning workspace.\n"
+        "Activate your account and set your password using this one-time link "
+        "(valid for {ttl_hours} hours):\n\n"
+        "{activation_url}\n\n"
+        "If you did not expect this invitation, ignore this email."
+    ),
+    "assignment_created": (
+        "Hello {first_name}!\n\n"
+        "A new lesson \"{lesson_title}\" has been assigned to you.\n"
+        "Due: {due_at}\nRequired: {is_required}\n\n"
+        "Open your dashboard to start learning."
+    ),
+}
+
+
+def _token_cipher() -> Fernet:
+    from app.infrastructure.config import get_settings
+
+    key = base64.urlsafe_b64encode(
+        hashlib.sha256(get_settings().jwt_secret_str.encode("utf-8")).digest()
+    )
+    return Fernet(key)
+
+
+def encrypt_onboarding_token(raw_token: str) -> str:
+    return _token_cipher().encrypt(raw_token.encode("utf-8")).decode("ascii")
+
+
+def decrypt_onboarding_token(encrypted_token: str) -> str:
+    try:
+        return _token_cipher().decrypt(encrypted_token.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid onboarding token envelope") from exc
+
+
+async def enqueue_email(
+    session: AsyncSession,
+    *,
+    recipient_email: str,
+    template: str,
+    payload: dict[str, Any],
+    organization_id: Any | None = None,
+) -> EmailTask:
+    if template not in TEMPLATES:
+        raise ValueError(f"Unknown email template: {template}")
+    task = EmailTask(
+        organization_id=organization_id,
+        recipient_email=recipient_email,
+        template=template,
+        payload=payload,
+    )
+    session.add(task)
+    return task
+
+
+async def send_email(task: EmailTask) -> None:
+    """Send one email via SMTP. Raises on failure; caller handles retry."""
+    settings = get_settings()
+    payload = dict(task.payload)
+    if task.template == "onboarding_invite":
+        encrypted_token = payload.pop("encrypted_token", None)
+        if not isinstance(encrypted_token, str):
+            raise ValueError("Onboarding email is missing its token envelope")
+        payload["activation_url"] = (
+            get_settings().public_base_url.rstrip("/")
+            + "/api/v1/auth/activate?token="
+            + decrypt_onboarding_token(encrypted_token)
+        )
+    body = TEMPLATES[task.template].format(**payload)
+    message = EmailMessage()
+    message["From"] = f"{settings.smtp_sender_name} <{settings.smtp_sender_email}>"
+    message["To"] = task.recipient_email
+    message["Subject"] = {
+        "onboarding_invite": "Activate your EdTech LMS account",
+        "assignment_created": "New lesson assigned to you",
+    }[task.template]
+    message.set_content(body)
+
+    await aiosmtplib.send(
+        message,
+        hostname=settings.smtp_host,
+        port=settings.smtp_port,
+        username=settings.smtp_user or None,
+        password=settings.smtp_password.get_secret_value() or None,
+        start_tls=settings.smtp_use_tls,
+    )
+
+
+async def process_pending_emails(session: AsyncSession, *, limit: int = 20) -> int:
+    """Worker loop body: send pending emails, mark sent or record errors.
+
+    Failed tasks are skipped for a backoff window before being retried.
+    """
+    settings = get_settings()
+    from app.infrastructure.db.base import utcnow
+
+    now = utcnow()
+    result = await session.execute(
+        select(EmailTask)
+        .where(EmailTask.status == "pending")
+        .order_by(EmailTask.created_at)
+        .limit(limit)
+    )
+    tasks = list(result.scalars())
+    sent = 0
+    for task in tasks:
+        # Exponential backoff: wait retry_backoff * 2^(attempts-1) after a failure
+        if task.attempts > 0 and task.last_error:
+            # last_error is set on failure; approximate the failure time by
+            # updated_at if present, else retry immediately
+            retry_not_before = None
+            updated = getattr(task, "updated_at", None)
+            if updated is not None:
+                from datetime import timedelta
+
+                wait = settings.email_retry_backoff_seconds * (2 ** (task.attempts - 1))
+                retry_not_before = updated + timedelta(seconds=wait)
+            if retry_not_before is not None and now < retry_not_before:
+                continue
+        try:
+            await send_email(task)
+            task.status = "sent"
+            task.sent_at = utcnow()
+            sent += 1
+        except Exception as exc:  # noqa: BLE001 - record and retry later
+            task.attempts += 1
+            task.last_error = str(exc)[:500]
+            if task.attempts >= settings.email_max_retries:
+                task.status = "failed"
+    await session.commit()
+    return sent

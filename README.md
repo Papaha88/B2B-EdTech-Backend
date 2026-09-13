@@ -1,0 +1,124 @@
+# B2B EdTech LMS Backend (MVP)
+
+Multi-tenant платформа для корпоративного обучения сотрудников через короткие линейные микроуроки.
+
+**Стек:** Python 3.14, Litestar, PostgreSQL (SQLAlchemy + Alembic), Kafka (transactional outbox), ClickHouse (analytics read model), Redis, SMTP (MailHog в dev).
+
+## Быстрый старт (Docker)
+
+```bash
+docker compose up -d --build
+```
+
+Поднимаются сервисы:
+
+| Сервис | Порт | Назначение |
+|---|---|---|
+| `api` | 8000 | Litestar REST API (`/api/v1`) |
+| `workers` | — | Outbox publisher, email sender, analytics consumer |
+| `postgres` | 5432 | Source of truth (users, lessons, assignments, attempts) |
+| `kafka` | 9092 | Domain events (topic `edtech.domain.events`) |
+| `clickhouse` | 8123/9000 | Аналитические события (batch insert) |
+| `redis` | 6379 | Rate limiting / cache (зарезервировано) |
+| `mailhog` | 8025 | Web UI для просмотра писем (SMTP :1025) |
+
+Миграции применяются автоматически при старте `api` (`alembic upgrade head`).
+
+Health check: `GET http://localhost:8000/api/v1/health`
+OpenAPI schema: `http://localhost:8000/schema/openapi.json`
+
+## Локальная разработка (без Docker)
+
+```bash
+uv sync
+cp .env.example .env   # отредактируйте при необходимости
+alembic upgrade head
+uvicorn main:app --reload
+python -m app.infrastructure.workers   # отдельным процессом
+```
+
+## Основной сценарий (curl)
+
+```bash
+# 1. Регистрация организации + admin
+curl -X POST http://localhost:8000/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"organization_name":"Acme","admin_email":"admin@acme.com","admin_password":"Passw0rd123","admin_first_name":"Alice","admin_last_name":"Admin"}'
+
+# 2. Login (email + organization slug + password)
+curl -X POST http://localhost:8000/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@acme.com","password":"Passw0rd123","organization_slug":"acme"}'
+
+# 3. Приглашение сотрудника (письмо с onboarding-ссылкой уходит через MailHog)
+curl -X POST http://localhost:8000/api/v1/employees \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"email":"bob@acme.com","first_name":"Bob","last_name":"Builder"}'
+
+# 4. Создание урока, блоки, публикация
+curl -X POST http://localhost:8000/api/v1/lessons -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"title":"Safety Basics"}'
+curl -X POST http://localhost:8000/api/v1/lessons/$LESSON_ID/blocks \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"question_single","payload":{"prompt":"2+2?","options":{"a":"4","b":"5"},"correct_option_key":"a"}}'
+curl -X POST http://localhost:8000/api/v1/lessons/$LESSON_ID/publish -H "Authorization: Bearer $TOKEN"
+
+# 5. Назначение, попытка, ответы, завершение
+curl -X POST http://localhost:8000/api/v1/assignments -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"lesson_id\":\"$LESSON_ID\",\"employee_ids\":[\"$EMP_ID\"],\"is_required\":true}"
+```
+
+## Архитектура
+
+```
+app/
+  api/                 # Litestar controllers, DTOs, exception mapping
+  auth/                # JWT, password hashing, guards/permissions
+  organizations/       # organization/workspace/membership/subscription
+  users/               # employees, invitations, CSV import
+  lessons/             # lessons, versions, blocks, MDX validation
+  assignments/         # assignment lifecycle
+  attempts/            # player, answers, progress and scoring
+  analytics/           # dashboards, leaderboard, CSV report, ClickHouse
+  events/              # outbox, Kafka publisher
+  notifications/       # email tasks, SMTP
+  subscriptions/       # plans
+  infrastructure/      # config, db engine, workers
+```
+
+Ключевые инварианты:
+
+- **Tenant isolation**: каждый запрос фильтруется по `organization_id` до бизнес-логики; чужие объекты возвращают единый `404`.
+- **Версионирование**: опубликованная `LessonVersion` неизменяема; редактирование создаёт новый draft; `Attempt` фиксирует версию.
+- **Outbox**: состояние + событие сохраняются в одной транзакции PostgreSQL; отдельный publisher доставляет в Kafka; consumers идемпотентны по `event_id`.
+- **Сервер — источник истины**: порядок блоков, правильность ответов, progress, score и completion рассчитываются только на сервере; `correct_option_key` никогда не отдаётся клиенту.
+- **Идемпотентность**: повторный ответ с тем же `idempotency_key` не дублирует результат; повторный CSV-импорт не создаёт дубликаты сотрудников.
+
+## Тесты
+
+```bash
+uv run pytest
+```
+
+## Решения по открытым вопросам спецификации
+
+| Вопрос | Решение MVP |
+|---|---|
+| Канонический вход | email + organization slug + password |
+| ORM / миграции | SQLAlchemy 2 (async) + Alembic |
+| Object storage | Не входит в MVP; `assets` — только метаданные, граница в `app/lessons` |
+| Лимиты upload/CSV | CSV ≤ 5 MB / 10 000 строк (конфигурируется) |
+| Формула duration | Детерминированная v1: текст ~900 зн/мин, вопрос 30с, определение 10с, картинка 5с |
+| Попытки | Одна активная attempt на assignment |
+| Новая версия урока | Существующее назначение продолжает ссылаться на зафиксированную версию |
+| Leaderboard scope | Организация (tenant) |
+| Подтверждение email | Не требуется до первого login (MVP) |
+| Kafka | topic `edtech.domain.events`, key = organization_id, at-least-once, DLQ-политика на уровне инфраструктуры |
+| ClickHouse | БД `edtech_analytics`, таблица `events` (MergeTree), батч-запись из consumer |
+| SMTP | Конфигурируемый; MailHog для dev |
+| SLA | p95 ≤ 1s для CRUD; тяжёлые операции асинхронны |
+
+## Переменные окружения
+
+См. `.env.example`. Все секреты (JWT, SMTP, БД) передаются только через environment; значения по умолчанию не являются production-credentials.

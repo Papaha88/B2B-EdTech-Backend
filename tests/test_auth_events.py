@@ -1,0 +1,106 @@
+"""Unit tests for JWT and event envelope."""
+
+from __future__ import annotations
+
+import uuid
+
+from app.auth.jwt_auth import (
+    AccessToken,
+    create_access_token,
+    create_refresh_token,
+    decode_refresh_token,
+)
+from app.events.outbox import EVENT_TYPES
+from app.events.publisher import event_to_kafka_message
+from app.infrastructure.config import get_settings
+
+
+class TestJwt:
+    def test_access_token_roundtrip(self) -> None:
+        user_id, org_id = uuid.uuid4(), uuid.uuid4()
+        token = create_access_token(
+            user_id=user_id,
+            organization_id=org_id,
+            role_code="admin",
+            email="a@b.com",
+        )
+        decoded = AccessToken.decode(
+            token, secret=get_settings().jwt_secret_str, algorithm="HS256"
+        )
+        assert decoded.sub == str(org_id)
+        assert decoded.extras["user_id"] == str(user_id)
+        assert decoded.extras["role_code"] == "admin"
+        assert decoded.extras["token_type"] == "access"
+
+    def test_refresh_token_roundtrip(self) -> None:
+        user_id, org_id = uuid.uuid4(), uuid.uuid4()
+        token = create_refresh_token(user_id=user_id, organization_id=org_id)
+        decoded = decode_refresh_token(token)
+        assert decoded.extras["user_id"] == str(user_id)
+        assert decoded.extras["token_type"] == "refresh"
+
+
+class TestEventEnvelope:
+    def test_all_spec_events_registered(self) -> None:
+        expected = {
+            "organization.created",
+            "user.invited",
+            "user.activated",
+            "user.updated",
+            "csv_import.started",
+            "csv_import.completed",
+            "lesson.created",
+            "lesson.updated",
+            "lesson.published",
+            "assignment.created",
+            "attempt.started",
+            "attempt.answer_submitted",
+            "attempt.completed",
+            "notification.requested",
+            "subscription.viewed",
+        }
+        assert expected == EVENT_TYPES
+
+    def test_kafka_message_contract(self) -> None:
+        from datetime import datetime, timezone
+
+        from app.events.models import OutboxEvent
+
+        event = OutboxEvent(
+            event_id=uuid.uuid4(),
+            event_type="lesson.published",
+            event_version=1,
+            occurred_at=datetime.now(timezone.utc),
+            actor_id=uuid.uuid4(),
+            organization_id=uuid.uuid4(),
+            aggregate_type="lesson",
+            aggregate_id=uuid.uuid4(),
+            payload={"version_number": 2},
+        )
+        message = event_to_kafka_message(event)
+        for key in (
+            "event_id",
+            "event_type",
+            "event_version",
+            "occurred_at",
+            "actor_id",
+            "organization_id",
+            "workspace_id",
+            "aggregate_type",
+            "aggregate_id",
+            "payload",
+        ):
+            assert key in message
+
+
+class TestOnboardingTokenEnvelope:
+    def test_raw_token_is_not_stored_in_email_payload(self) -> None:
+        from app.notifications.service import (
+            decrypt_onboarding_token,
+            encrypt_onboarding_token,
+        )
+
+        raw_token = "one-time-secret"
+        encrypted = encrypt_onboarding_token(raw_token)
+        assert raw_token not in encrypted
+        assert decrypt_onboarding_token(encrypted) == raw_token

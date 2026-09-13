@@ -1,0 +1,61 @@
+"""Domain event creation via transactional outbox."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.events.models import OutboxEvent
+
+# Allowed event types (contract)
+EVENT_TYPES = {
+    "organization.created",
+    "user.invited",
+    "user.activated",
+    "user.updated",
+    "csv_import.started",
+    "csv_import.completed",
+    "lesson.created",
+    "lesson.updated",
+    "lesson.published",
+    "assignment.created",
+    "attempt.started",
+    "attempt.answer_submitted",
+    "attempt.completed",
+    "notification.requested",
+    "subscription.viewed",
+}
+
+
+async def emit_event(
+    session: AsyncSession,
+    *,
+    event_type: str,
+    aggregate_type: str,
+    aggregate_id: uuid.UUID,
+    actor_id: uuid.UUID | None = None,
+    organization_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID | None = None,
+    payload: dict[str, Any] | None = None,
+    event_version: int = 1,
+) -> OutboxEvent:
+    """Persist an outbox event in the same transaction as the state change."""
+    if event_type not in EVENT_TYPES:
+        raise ValueError(f"Unknown event type: {event_type}")
+    event = OutboxEvent(
+        event_id=uuid.uuid4(),
+        event_type=event_type,
+        event_version=event_version,
+        occurred_at=datetime.now(timezone.utc),
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=workspace_id,
+        aggregate_type=aggregate_type,
+        aggregate_id=aggregate_id,
+        payload=payload or {},
+    )
+    session.add(event)
+    return event

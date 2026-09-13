@@ -1,0 +1,142 @@
+"""Litestar application factory."""
+
+from __future__ import annotations
+
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any
+
+from litestar import Litestar, get
+from litestar.config.cors import CORSConfig
+from litestar.exceptions import HTTPException, ValidationException
+
+from app.api.analytics_controller import (
+    AnalyticsController,
+    DashboardController,
+    LeaderboardController,
+    PlansController,
+    SubscriptionController,
+)
+from app.api.assignments_controller import AssignmentsController, AttemptsController
+from app.api.auth_controller import activate, login, refresh, register
+from app.api.errors import AppError
+from app.api.exception_handlers import (
+    app_error_handler,
+    http_error_handler,
+    internal_error_handler,
+)
+from app.api.lessons_controller import LessonsController
+from app.api.users_controller import EmployeesController, MeController
+from app.auth.jwt_auth import jwt_auth
+from app.infrastructure.config import get_settings
+from app.infrastructure.db.engine import dispose_engine
+
+
+@get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@asynccontextmanager
+async def lifespan(app: Litestar):
+    yield
+    await dispose_engine()
+
+
+def _request_id_middleware(app: Any) -> Any:
+    from litestar.middleware.base import AbstractMiddleware
+
+    class RequestIdMiddleware(AbstractMiddleware):
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                scope["request_id"] = str(uuid.uuid4())
+            await self.app(scope, receive, send)
+
+    return RequestIdMiddleware(app)
+
+
+def _security_headers_middleware(app: Any) -> Any:
+    from litestar.middleware.base import AbstractMiddleware
+
+    class SecurityHeadersMiddleware(AbstractMiddleware):
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+
+            async def send_with_headers(message):
+                if message["type"] == "http.response.start":
+                    headers = message.setdefault("headers", [])
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                    headers.append((b"x-frame-options", b"DENY"))
+                    headers.append((b"referrer-policy", b"no-referrer"))
+                await send(message)
+
+            await self.app(scope, receive, send_with_headers)
+
+    return SecurityHeadersMiddleware(app)
+
+
+def create_app() -> Litestar:
+    settings = get_settings()
+    cors = CORSConfig(allow_origins=settings.cors_origins)
+
+    from litestar.middleware.rate_limit import RateLimitConfig
+
+    # Rate limit only the auth endpoints (brute-force protection, AC-07).
+    # check_throttle_handler returning True means "check this request".
+    auth_paths = (
+        "/api/v1/auth/login",
+        "/api/v1/auth/register",
+        "/api/v1/auth/activate",
+        "/api/v1/auth/refresh",
+    )
+
+    async def _only_auth_paths(request) -> bool:
+        return request.url.path in auth_paths
+
+    rate_limit = RateLimitConfig(
+        rate_limit=("minute", settings.rate_limit_attempts),
+        check_throttle_handler=_only_auth_paths,
+    )
+
+    return Litestar(
+        route_handlers=[
+            health,
+            register,
+            login,
+            activate,
+            refresh,
+            MeController,
+            EmployeesController,
+            LessonsController,
+            AssignmentsController,
+            AttemptsController,
+            DashboardController,
+            AnalyticsController,
+            LeaderboardController,
+            SubscriptionController,
+            PlansController,
+        ],
+        path=settings.api_prefix,
+        cors_config=cors,
+        middleware=[
+            jwt_auth.middleware,
+            _request_id_middleware,
+            _security_headers_middleware,
+            rate_limit.middleware,
+        ],
+        exception_handlers={
+            AppError: app_error_handler,
+            HTTPException: http_error_handler,
+            ValidationException: http_error_handler,
+            Exception: internal_error_handler,
+        },
+        lifespan=[lifespan],
+        debug=settings.debug,
+    )
+
+
+app = create_app()
+
+
