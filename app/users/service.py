@@ -304,16 +304,36 @@ async def create_csv_import_job(
 
 
 async def process_csv_import_job(
-    session: AsyncSession, *, job_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    job_id: uuid.UUID,
+    allow_stale_processing: bool = False,
 ) -> CsvImportJob:
     """Process one pending import job (idempotently: existing users are
     recorded as skipped rows, never duplicated; a job already processed is
-    returned unchanged)."""
+    returned unchanged).
+
+    ``allow_stale_processing`` lets the worker pick up a job stuck in
+    ``processing`` (e.g. after a crash); re-running is safe because row
+    creation is idempotent by email and prior error rows are cleared.
+    """
     job = await session.get(CsvImportJob, job_id)
     if job is None:
         raise NotFoundError("Import job not found")
-    if job.status not in ("pending", "failed"):
-        return job  # already processed (or being processed) - do not re-run
+    reprocess = allow_stale_processing and job.status == "processing"
+    if job.status not in ("pending", "failed") and not reprocess:
+        return job  # already processed - do not re-run
+
+    if reprocess:
+        # Clear artifacts of the interrupted run so counters and errors
+        # reflect only the completed pass.
+        from sqlalchemy import delete
+
+        await session.execute(delete(CsvImportError).where(CsvImportError.job_id == job.id))
+        job.created_rows = 0
+        job.skipped_rows = 0
+        job.error_rows = 0
+        job.error_summary = ""
 
     organization_id = job.organization_id
     actor_id = job.created_by or job.organization_id  # fallback: org as actor

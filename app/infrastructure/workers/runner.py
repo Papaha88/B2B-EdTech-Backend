@@ -83,6 +83,10 @@ async def email_worker_loop() -> None:
 
 async def csv_import_worker_loop() -> None:
     """Continuously process pending CSV import jobs."""
+    from datetime import timedelta
+
+    from sqlalchemy import and_, or_
+
     from app.users.models import CsvImportJob
     from app.users.service import process_csv_import_job
 
@@ -92,15 +96,28 @@ async def csv_import_worker_loop() -> None:
         processed = 0
         try:
             async with factory() as session:
+                from app.infrastructure.db.base import utcnow
+
+                # A job stuck in "processing" (crashed worker) becomes
+                # eligible again after a staleness window.
+                stale_cutoff = utcnow() - timedelta(minutes=10)
                 result = await session.execute(
                     select(CsvImportJob.id)
-                    .where(CsvImportJob.status == "pending")
+                    .where(
+                        or_(
+                            CsvImportJob.status == "pending",
+                            and_(
+                                CsvImportJob.status == "processing",
+                                CsvImportJob.updated_at < stale_cutoff,
+                            ),
+                        )
+                    )
                     .order_by(CsvImportJob.created_at)
                     .limit(10)
                 )
                 job_ids = [row[0] for row in result]
                 for job_id in job_ids:
-                    await process_csv_import_job(session, job_id=job_id)
+                    await process_csv_import_job(session, job_id=job_id, allow_stale_processing=True)
                     processed += 1
                 await session.commit()
         except Exception:  # noqa: BLE001

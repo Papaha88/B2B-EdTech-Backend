@@ -94,7 +94,15 @@ async def create_lesson(
     )
     session.add(lesson)
     await session.flush()
-    session.add(LessonVersion(lesson_id=lesson.id, version_number=1, status="draft", title=title))
+    session.add(
+        LessonVersion(
+            lesson_id=lesson.id,
+            version_number=1,
+            status="draft",
+            title=title,
+            description=description,
+        )
+    )
     await emit_event(
         session,
         event_type="lesson.created",
@@ -113,16 +121,19 @@ async def list_lessons(
     organization_id: uuid.UUID,
     limit: int,
     offset: int,
+    include_drafts: bool = True,
 ) -> tuple[list[Lesson], int]:
+    """List lessons in tenant context. Drafts are admin-only content (AC-04)."""
+    conditions = [Lesson.organization_id == organization_id]
+    if not include_drafts:
+        conditions.append(Lesson.status == "published")
     total_result = await session.execute(
-        select(func.count())
-        .select_from(Lesson)
-        .where(Lesson.organization_id == organization_id)
+        select(func.count()).select_from(Lesson).where(*conditions)
     )
     total = total_result.scalar_one()
     result = await session.execute(
         select(Lesson)
-        .where(Lesson.organization_id == organization_id)
+        .where(*conditions)
         .order_by(Lesson.created_at, Lesson.id)
         .limit(limit)
         .offset(offset)
@@ -151,6 +162,14 @@ async def update_lesson(
             if key == "tags":
                 value = [t.strip().lower() for t in value if t.strip()]
             setattr(lesson, key, value)
+    # Keep the draft version metadata in sync: publish_lesson copies the
+    # draft title/description back onto the lesson, so a stale draft would
+    # silently revert these edits on the next publish.
+    draft = await _get_or_create_draft_version(session, lesson)
+    if fields.get("title"):
+        draft.title = lesson.title
+    if fields.get("description") is not None:
+        draft.description = lesson.description
     await emit_event(
         session,
         event_type="lesson.updated",
@@ -249,11 +268,26 @@ async def publish_lesson(
 ) -> LessonVersion:
     """Validate content and freeze an immutable published version."""
     lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
-    draft = await _get_or_create_draft_version(session, lesson)
+
+    # Look for an explicit draft first. If none exists, the latest version
+    # is already published and immutable: publishing again without edits
+    # must return it as-is instead of creating a spurious new version.
+    draft_result = await session.execute(
+        select(LessonVersion)
+        .where(LessonVersion.lesson_id == lesson.id, LessonVersion.status == "draft")
+        .order_by(LessonVersion.version_number.desc())
+        .limit(1)
+    )
+    draft = draft_result.scalar_one_or_none()
+    if draft is None:
+        if lesson.current_version_id is not None:
+            current = await session.get(LessonVersion, lesson.current_version_id)
+            if current is not None and current.status == "published":
+                return current
+        draft = await _get_or_create_draft_version(session, lesson)
 
     if draft.status == "published":
-        # The latest version is already published and immutable: publishing
-        # again without edits must not mutate it. Return it as-is.
+        # Defensive guard: a published version is immutable (AC-04).
         return draft
 
     blocks_result = await session.execute(

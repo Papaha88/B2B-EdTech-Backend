@@ -66,8 +66,13 @@ class LessonsController(Controller):
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
         offset: Annotated[int, Parameter(ge=0)] = 0,
     ) -> PaginatedLessons:
+        # Drafts are admin-only content (AC-04): employees see published lessons
         lessons, total = await list_lessons(
-            session, organization_id=user.organization_id, limit=limit, offset=offset
+            session,
+            organization_id=user.organization_id,
+            limit=limit,
+            offset=offset,
+            include_drafts=user.role_code == "admin",
         )
         return PaginatedLessons(
             items=[_lesson_dto(l) for l in lessons], total=total, limit=limit, offset=offset
@@ -98,6 +103,11 @@ class LessonsController(Controller):
         lesson = await get_lesson(
             session, organization_id=user.organization_id, lesson_id=lesson_id
         )
+        # Drafts are admin-only content (AC-04): employees get a uniform 404
+        if lesson.status != "published" and user.role_code != "admin":
+            from app.api.errors import NotFoundError
+
+            raise NotFoundError("Lesson not found")
         return _lesson_dto(lesson)
 
     @patch("/{lesson_id:uuid}")
@@ -190,6 +200,11 @@ class LessonsController(Controller):
             version_number=version_number,
         )
         user_is_admin = user.role_code == "admin"
+        # Draft snapshots are admin-only content (AC-04)
+        if version.status != "published" and not user_is_admin:
+            from app.api.errors import NotFoundError
+
+            raise NotFoundError("Version not found")
         return {
             "id": str(version.id),
             "version_number": version.version_number,

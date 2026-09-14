@@ -6,7 +6,7 @@ import hashlib
 import secrets
 
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 _hasher = PasswordHasher()
 
@@ -18,7 +18,9 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, password_hash: str) -> bool:
     try:
         return _hasher.verify(password_hash, password)
-    except (VerifyMismatchError, ValueError):
+    except (VerifyMismatchError, VerificationError, InvalidHashError, ValueError):
+        # VerifyMismatchError: wrong password; InvalidHashError/ValueError:
+        # malformed stored hash — both must fail closed as a 401, not a 500.
         return False
 
 

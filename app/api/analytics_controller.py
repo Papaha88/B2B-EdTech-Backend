@@ -39,9 +39,19 @@ class DashboardController(Controller):
     tags = ["dashboard"]
 
     @get("/employee")
-    async def employee(self, session: AsyncSession, user: User) -> dict:
+    async def employee(
+        self,
+        session: AsyncSession,
+        user: User,
+        limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
+        offset: Annotated[int, Parameter(ge=0)] = 0,
+    ) -> dict:
         return await employee_dashboard(
-            session, organization_id=user.organization_id, employee_id=user.id
+            session,
+            organization_id=user.organization_id,
+            employee_id=user.id,
+            limit=limit,
+            offset=offset,
         )
 
     @get("/admin")

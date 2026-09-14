@@ -31,8 +31,8 @@ CLICKHOUSE_DDL = [
         aggregate_id UUID,
         payload String
     )
-    ENGINE = MergeTree()
-    ORDER BY (occurred_at, event_id)
+    ENGINE = ReplacingMergeTree()
+    ORDER BY event_id
     """
 ]
 
@@ -77,6 +77,9 @@ def insert_events_batch(rows: list[tuple[Any, ...]]) -> None:
         )
     finally:
         client.disconnect()
+
+
+# --- Dashboard / analytics read models (PostgreSQL: source of truth) ---
 
 
 async def lesson_analytics(
@@ -183,13 +186,13 @@ async def admin_dashboard(
             .where(User.organization_id == organization_id, User.status == "active")
         )
     ).scalar_one()
-    lessons = (
-        await session.execute(
-            select(func.count())
-            .select_from(Lesson)
-            .where(Lesson.organization_id == organization_id)
-        )
-    ).scalar_one()
+    lessons_by_status_result = await session.execute(
+        select(Lesson.status, func.count())
+        .where(Lesson.organization_id == organization_id)
+        .group_by(Lesson.status)
+    )
+    lessons_by_status = {status: count for status, count in lessons_by_status_result}
+    lessons = sum(lessons_by_status.values())
     assignments = (
         await session.execute(
             select(func.count())
@@ -217,6 +220,7 @@ async def admin_dashboard(
     return {
         "active_employees": employees,
         "lessons": lessons,
+        "lessons_by_status": lessons_by_status,
         "assignments": assignments,
         "completed_assignments": completed,
         "average_progress_percent": round(float(avg_progress or 0), 1),
@@ -224,27 +228,50 @@ async def admin_dashboard(
 
 
 async def employee_dashboard(
-    session: AsyncSession, *, organization_id: uuid.UUID, employee_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    employee_id: uuid.UUID,
+    limit: int = 20,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    result = await session.execute(
-        select(Assignment, Attempt)
-        .outerjoin(
-            Attempt,
-            (Attempt.assignment_id == Assignment.id)
-            & (Attempt.status != "abandoned"),
-        )
+    total_result = await session.execute(
+        select(func.count())
+        .select_from(Assignment)
         .where(
             Assignment.organization_id == organization_id,
             Assignment.employee_id == employee_id,
         )
-        .order_by(Assignment.due_at.nulls_last(), Assignment.created_at, Attempt.started_at.desc())
     )
-    seen_assignments: set[uuid.UUID] = set()
+    total = total_result.scalar_one()
+    # Paginate assignments first, then join attempts: applying LIMIT to the
+    # outer-joined row set could split one assignment across pages.
+    assignments_result = await session.execute(
+        select(Assignment)
+        .where(
+            Assignment.organization_id == organization_id,
+            Assignment.employee_id == employee_id,
+        )
+        .order_by(Assignment.due_at.nulls_last(), Assignment.created_at, Assignment.id)
+        .offset(offset)
+        .limit(limit)
+    )
+    assignments = list(assignments_result.scalars())
+    attempts_by_assignment: dict[uuid.UUID, Attempt] = {}
+    if assignments:
+        attempts_result = await session.execute(
+            select(Attempt)
+            .where(
+                Attempt.assignment_id.in_([a.id for a in assignments]),
+                Attempt.status != "abandoned",
+            )
+            .order_by(Attempt.started_at.desc())
+        )
+        for attempt in attempts_result.scalars():
+            attempts_by_assignment.setdefault(attempt.assignment_id, attempt)
     items = []
-    for assignment, attempt in result:
-        if assignment.id in seen_assignments:
-            continue  # keep only the latest attempt row per assignment
-        seen_assignments.add(assignment.id)
+    for assignment in assignments:
+        attempt = attempts_by_assignment.get(assignment.id)
         items.append(
             {
                 "assignment_id": str(assignment.id),
@@ -256,7 +283,7 @@ async def employee_dashboard(
                 "score_percent": attempt.score_percent if attempt else None,
             }
         )
-    return {"assignments": items}
+    return {"assignments": items, "total": total, "limit": limit, "offset": offset}
 
 
 async def leaderboard(
@@ -304,16 +331,24 @@ async def leaderboard(
 async def employees_report_csv(
     session: AsyncSession, *, organization_id: uuid.UUID
 ) -> str:
-    """Tenant-scoped CSV report of employee progress."""
+    """Tenant-scoped CSV report of employee progress.
+
+    Includes employees without assignments (left join): the report is about
+    employees, not only about assigned ones.
+    """
     result = await session.execute(
         select(User, Assignment, Attempt)
-        .join(Assignment, Assignment.employee_id == User.id)
+        .outerjoin(
+            Assignment,
+            (Assignment.employee_id == User.id)
+            & (Assignment.organization_id == organization_id),
+        )
         .outerjoin(
             Attempt,
             (Attempt.assignment_id == Assignment.id)
             & (Attempt.status != "abandoned"),
         )
-        .where(Assignment.organization_id == organization_id)
+        .where(User.organization_id == organization_id)
         .order_by(User.email, Assignment.created_at, Attempt.started_at.desc())
     )
     import csv

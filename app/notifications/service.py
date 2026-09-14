@@ -73,6 +73,19 @@ async def enqueue_email(
         payload=payload,
     )
     session.add(task)
+    await session.flush()
+    # Spec 10.2: notification.requested is part of the minimal event contract
+    from app.events.outbox import emit_event
+
+    await emit_event(
+        session,
+        event_type="notification.requested",
+        aggregate_type="email_task",
+        aggregate_id=task.id,
+        actor_id=None,
+        organization_id=organization_id,
+        payload={"template": template, "recipient_email": recipient_email},
+    )
     return task
 
 

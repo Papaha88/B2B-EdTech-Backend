@@ -54,7 +54,9 @@ async def start_or_continue_attempt(
 
     attempt = Attempt(
         assignment_id=assignment_id,
-        employee_id=actor_id,
+        # The attempt belongs to the assignment owner, even when an admin
+        # starts it on behalf of the employee (spec 9.4: employee/admin).
+        employee_id=assignment.employee_id,
         lesson_version_id=assignment.lesson_version_id,
         status="in_progress",
     )

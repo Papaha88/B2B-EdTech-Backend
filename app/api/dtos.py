@@ -260,6 +260,7 @@ class NextBlockResponse(BaseModel):
 class AdminDashboardResponse(BaseModel):
     active_employees: int
     lessons: int
+    lessons_by_status: dict[str, int]
     assignments: int
     completed_assignments: int
     average_progress_percent: float
