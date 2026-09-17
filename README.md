@@ -25,7 +25,8 @@ docker compose up -d --build
 Миграции применяются автоматически при старте `api` (`alembic upgrade head`).
 
 Health check: `GET http://localhost:8000/api/v1/health`
-OpenAPI schema: `http://localhost:8000/schema/openapi.json`
+OpenAPI schema: `http://localhost:8000/api/v1/schema/openapi.json`
+Swagger UI: `http://localhost:8000/api/v1/schema/swagger/` — кнопка Authorize принимает JWT access token из `POST /api/v1/auth/login` (без префикса `Bearer `)
 
 ## Локальная разработка (без Docker)
 

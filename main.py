@@ -9,6 +9,8 @@ from typing import Any
 from litestar import Litestar, get
 from litestar.config.cors import CORSConfig
 from litestar.exceptions import HTTPException, ValidationException
+from litestar.openapi import OpenAPIConfig
+from litestar.openapi.spec import Components, SecurityScheme
 
 from app.api.analytics_controller import (
     AnalyticsController,
@@ -81,6 +83,30 @@ def create_app() -> Litestar:
     settings = get_settings()
     cors = CORSConfig(allow_origins=settings.cors_origins)
 
+    # Bearer security scheme so the Swagger UI shows the Authorize button.
+    # The global requirement applies to every operation; endpoints excluded
+    # from authentication in jwt_auth still work without a token.
+    openapi_config = OpenAPIConfig(
+        title=settings.app_name,
+        version="1.0.0",
+        components=[
+            Components(
+                security_schemes={
+                    "BearerToken": SecurityScheme(
+                        type="http",
+                        description=(
+                            "JWT access token from POST /api/v1/auth/login "
+                            "(paste the token without the 'Bearer ' prefix)"
+                        ),
+                        scheme="bearer",
+                        bearer_format="JWT",
+                    )
+                }
+            )
+        ],
+        security=[{"BearerToken": []}],
+    )
+
     from litestar.middleware.rate_limit import RateLimitConfig
 
     # Rate limit only the auth endpoints (brute-force protection, AC-07).
@@ -120,6 +146,7 @@ def create_app() -> Litestar:
         ],
         path=settings.api_prefix,
         cors_config=cors,
+        openapi_config=openapi_config,
         middleware=[
             jwt_auth.middleware,
             _request_id_middleware,
