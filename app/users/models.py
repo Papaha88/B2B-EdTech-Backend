@@ -33,19 +33,6 @@ class Role(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
 
 
-class Department(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    __tablename__ = "departments"
-
-    organization_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
-    )
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-
-    __table_args__ = (
-        UniqueConstraint("organization_id", "name", name="uq_department_org_name"),
-    )
-
-
 class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "users"
 

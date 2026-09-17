@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import (
     admin_dashboard,
+    department_rollup,
+    departments_rollup,
     employee_dashboard,
     employees_report_csv,
     leaderboard,
@@ -77,6 +79,28 @@ class AnalyticsController(Controller):
     ) -> dict:
         return await lesson_analytics(
             session, organization_id=user.organization_id, lesson_id=lesson_id
+        )
+
+    @get("/departments")
+    async def departments(
+        self, session: AsyncSession, user: User, _admin: None = None
+    ) -> dict:
+        return await departments_rollup(
+            session, organization_id=user.organization_id
+        )
+
+    @get("/departments/{department_id:uuid}")
+    async def department(
+        self,
+        session: AsyncSession,
+        department_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> dict:
+        return await department_rollup(
+            session,
+            organization_id=user.organization_id,
+            department_id=department_id,
         )
 
     @get("/employees/export")

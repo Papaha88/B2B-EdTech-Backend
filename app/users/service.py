@@ -11,8 +11,15 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.errors import ConflictError, NotFoundError, ValidationError
+from app.api.errors import AppError, ConflictError, NotFoundError, ValidationError
 from app.auth.security import generate_onboarding_token, hash_password, hash_token
+from app.departments.models import Department
+from app.departments.service import (
+    department_paths_map,
+    get_department_scoped,
+    parse_department_path,
+    resolve_department_path,
+)
 from app.events.outbox import emit_event
 from app.infrastructure.config import get_settings
 from app.notifications.service import encrypt_onboarding_token, enqueue_email
@@ -20,6 +27,15 @@ from app.users.models import CsvImportError, CsvImportJob, OnboardingToken, User
 
 CSV_HEADERS = ["email", "first_name", "last_name", "position", "department"]
 REQUIRED_CSV_FIELDS = ["email", "first_name", "last_name"]
+
+# Department-related failures become per-row CSV errors, not job failures
+# (spec §7.4: limit exhaustion is a row error, not a crash).
+DEPARTMENT_ROW_ERROR_CODES = {
+    "DEPARTMENT_NOT_FOUND",
+    "DEPARTMENT_LIMIT_REACHED",
+    "DEPARTMENT_DEPTH_EXCEEDED",
+    "DEPARTMENT_PATH_INVALID",
+}
 
 
 async def invite_employee(
@@ -32,8 +48,14 @@ async def invite_employee(
     last_name: str,
     position: str | None = None,
     department: str | None = None,
+    department_id: uuid.UUID | None = None,
 ) -> tuple[User, str]:
-    """Create a pending employee and a one-time onboarding token."""
+    """Create a pending employee and a one-time onboarding token.
+
+    ``department_id`` is the canonical department binding; the legacy
+    ``department`` string is treated as a path ('HQ/Engineering') and wins
+    only when ``department_id`` is absent.
+    """
     email = email.strip().lower()
     existing = await session.execute(
         select(User).where(
@@ -43,24 +65,24 @@ async def invite_employee(
     if existing.scalar_one_or_none() is not None:
         raise ConflictError("Employee with this email already exists")
 
-    department_id = None
-    if department:
-        from app.users.models import Department
-
-        department_result = await session.execute(
-            select(Department).where(
-                Department.organization_id == organization_id,
-                Department.name == department.strip(),
-            )
+    resolved_department_id: uuid.UUID | None = None
+    if department_id is not None:
+        target = await get_department_scoped(
+            session, organization_id=organization_id, department_id=department_id
         )
-        department_row = department_result.scalar_one_or_none()
-        if department_row is None:
-            department_row = Department(
-                organization_id=organization_id, name=department.strip()
-            )
-            session.add(department_row)
-            await session.flush()
-        department_id = department_row.id
+        if target.status != "active":
+            from app.api.errors import DepartmentArchivedError
+
+            raise DepartmentArchivedError("Department is archived")
+        resolved_department_id = target.id
+    elif department:
+        target = await resolve_department_path(
+            session,
+            organization_id=organization_id,
+            path=department,
+            actor_id=actor_id,
+        )
+        resolved_department_id = target.id if target else None
 
     user = User(
         organization_id=organization_id,
@@ -68,7 +90,7 @@ async def invite_employee(
         first_name=first_name,
         last_name=last_name,
         position=position,
-        department_id=department_id,
+        department_id=resolved_department_id,
         status="pending",
         role_code="employee",
     )
@@ -102,6 +124,7 @@ async def invite_employee(
         aggregate_id=user.id,
         actor_id=actor_id,
         organization_id=organization_id,
+        department_id=resolved_department_id,
         payload={"email": email},
     )
     return user, raw_token
@@ -152,19 +175,76 @@ async def list_employees(
     organization_id: uuid.UUID,
     limit: int,
     offset: int,
+    department_id: uuid.UUID | None = None,
 ) -> tuple[list[User], int]:
-    total_result = await session.execute(
-        select(func.count()).select_from(User).where(User.organization_id == organization_id)
-    )
-    total = total_result.scalar_one()
-    result = await session.execute(
-        select(User)
-        .where(User.organization_id == organization_id)
-        .order_by(User.created_at, User.id)
-        .limit(limit)
-        .offset(offset)
-    )
+    """List employees; with department_id, the whole subtree is included."""
+    filters = [User.organization_id == organization_id]
+    if department_id is not None:
+        node = await get_department_scoped(
+            session, organization_id=organization_id, department_id=department_id
+        )
+        filters.append(Department.path.like(node.path + "%"))
+        total_result = await session.execute(
+            select(func.count())
+            .select_from(User)
+            .join(Department, User.department_id == Department.id)
+            .where(*filters)
+        )
+        total = total_result.scalar_one()
+        result = await session.execute(
+            select(User)
+            .join(Department, User.department_id == Department.id)
+            .where(*filters)
+            .order_by(User.created_at, User.id)
+            .limit(limit)
+            .offset(offset)
+        )
+    else:
+        total_result = await session.execute(
+            select(func.count()).select_from(User).where(*filters)
+        )
+        total = total_result.scalar_one()
+        result = await session.execute(
+            select(User)
+            .where(*filters)
+            .order_by(User.created_at, User.id)
+            .limit(limit)
+            .offset(offset)
+        )
     return list(result.scalars()), total
+
+
+async def users_to_responses(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    users: list[User],
+) -> list[Any]:
+    """Build UserResponse DTOs with on-the-fly department paths."""
+    from app.api.dtos import UserResponse
+
+    department_ids = {u.department_id for u in users if u.department_id is not None}
+    paths = (
+        await department_paths_map(
+            session, organization_id=organization_id, department_ids=department_ids
+        )
+        if department_ids
+        else {}
+    )
+    return [
+        UserResponse(
+            id=u.id,
+            email=u.email,
+            first_name=u.first_name,
+            last_name=u.last_name,
+            position=u.position,
+            status=u.status,
+            role_code=u.role_code,
+            department_id=u.department_id,
+            department_path=paths.get(u.department_id) if u.department_id else None,
+        )
+        for u in users
+    ]
 
 
 async def get_employee(
@@ -186,18 +266,60 @@ async def update_employee(
 ) -> User:
     user = await get_employee(session, organization_id=organization_id, employee_id=employee_id)
     allowed = {"first_name", "last_name", "position", "status"}
+    updated_fields: list[str] = []
     for key, value in fields.items():
         if key in allowed and value is not None:
             setattr(user, key, value)
-    await emit_event(
-        session,
-        event_type="user.updated",
-        aggregate_type="user",
-        aggregate_id=user.id,
-        actor_id=actor_id,
-        organization_id=organization_id,
-        payload={"fields": sorted(k for k in fields if k in allowed)},
-    )
+            updated_fields.append(key)
+
+    # department_id: presence with null unbinds; absence leaves unchanged
+    department_changed = False
+    old_department_id = user.department_id
+    if "department_id" in fields:
+        new_department_id = fields["department_id"]
+        if new_department_id is None:
+            if user.department_id is not None:
+                user.department_id = None
+                department_changed = True
+        else:
+            target = await get_department_scoped(
+                session, organization_id=organization_id, department_id=new_department_id
+            )
+            if target.status != "active":
+                from app.api.errors import DepartmentArchivedError
+
+                raise DepartmentArchivedError("Department is archived")
+            if user.department_id != target.id:
+                user.department_id = target.id
+                department_changed = True
+        if department_changed:
+            updated_fields.append("department_id")
+
+    if updated_fields:
+        await emit_event(
+            session,
+            event_type="user.updated",
+            aggregate_type="user",
+            aggregate_id=user.id,
+            actor_id=actor_id,
+            organization_id=organization_id,
+            payload={"fields": sorted(updated_fields)},
+        )
+    if department_changed:
+        # Payload carries IDs only, never department names (spec §8.1)
+        await emit_event(
+            session,
+            event_type="user.department_changed",
+            aggregate_type="user",
+            aggregate_id=user.id,
+            actor_id=actor_id,
+            organization_id=organization_id,
+            department_id=user.department_id,
+            payload={
+                "old_department_id": str(old_department_id) if old_department_id else None,
+                "new_department_id": str(user.department_id) if user.department_id else None,
+            },
+        )
     return user
 
 
@@ -242,6 +364,19 @@ def parse_csv_content(
             row_errors.append({"field": "email", "code": "INVALID_EMAIL"})
         if email in seen_emails:
             row_errors.append({"field": "email", "code": "DUPLICATE_IN_FILE"})
+        department = (row.get("department") or "").strip() or None
+        if department is not None:
+            # Validate path syntax upfront ('A/B/C'); resolution against the
+            # tree happens per row during processing.
+            try:
+                parse_department_path(department)
+            except ValidationError as exc:
+                code = (
+                    exc.errors[0]["code"]
+                    if exc.errors
+                    else "DEPARTMENT_PATH_INVALID"
+                )
+                row_errors.append({"field": "department", "code": code})
         if row_errors:
             for err in row_errors:
                 errors.append(
@@ -260,7 +395,7 @@ def parse_csv_content(
                 "first_name": row["first_name"].strip(),
                 "last_name": row["last_name"].strip(),
                 "position": (row.get("position") or "").strip() or None,
-                "department": (row.get("department") or "").strip() or None,
+                "department": department,
             }
         )
         valid_row_numbers[email] = row_number
@@ -362,17 +497,34 @@ async def process_csv_import_job(
                 error_rows += 1
                 skipped += 1
                 continue
-            await invite_employee(
-                session,
-                organization_id=organization_id,
-                actor_id=actor_id,
-                email=row["email"],
-                first_name=row["first_name"],
-                last_name=row["last_name"],
-                position=row.get("position"),
-                department=row.get("department"),
-            )
-            created += 1
+            try:
+                await invite_employee(
+                    session,
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    email=row["email"],
+                    first_name=row["first_name"],
+                    last_name=row["last_name"],
+                    position=row.get("position"),
+                    department=row.get("department"),
+                )
+                created += 1
+            except AppError as exc:
+                # Department resolution failures are row errors (spec §7.4):
+                # the job continues and finishes completed_with_errors.
+                if exc.code not in DEPARTMENT_ROW_ERROR_CODES:
+                    raise
+                session.add(
+                    CsvImportError(
+                        job_id=job.id,
+                        row_number=row_numbers[row["email"]],
+                        field="department",
+                        error_code=exc.code,
+                        error_message=exc.detail[:255],
+                    )
+                )
+                error_rows += 1
+                skipped += 1
         for err in errors:
             session.add(CsvImportError(job_id=job.id, **err))
         # error_rows counts distinct bad rows (a row with several field

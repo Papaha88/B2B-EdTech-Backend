@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     # CSV import
     csv_max_file_size_bytes: int = 5 * 1024 * 1024  # 5 MB
     csv_max_rows: int = 10_000
+    csv_auto_create_departments: bool = True
+
+    # Department tree
+    departments_max_depth: int = 10
+    departments_max_per_org: int = 500
 
     # Rate limiting (auth endpoints), attempts per window
     rate_limit_attempts: int = 10

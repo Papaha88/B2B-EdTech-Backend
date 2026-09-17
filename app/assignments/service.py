@@ -6,15 +6,78 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.errors import ConflictError, NotFoundError, ValidationError
+from app.api.errors import ConflictError, DepartmentArchivedError, NotFoundError, ValidationError
 from app.assignments.models import Assignment
+from app.departments.models import Department
 from app.events.outbox import emit_event
 from app.lessons.models import Lesson, LessonVersion
 from app.notifications.service import enqueue_email
 from app.users.models import User
+
+MAX_ASSIGNED_EMPLOYEES = 500
+
+
+async def _expand_departments(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    department_ids: list[uuid.UUID],
+) -> tuple[dict[uuid.UUID, User], dict[uuid.UUID, str]]:
+    """Expand departments into active subtree employees (snapshot semantics).
+
+    Returns (employee_id -> employee, employee_id -> employee department path);
+    the source department per employee is the deepest selected department
+    whose path prefixes the employee's department path.
+    """
+    unique_ids = list(dict.fromkeys(department_ids))
+    departments = list(
+        (
+            await session.execute(
+                select(Department).where(
+                    Department.organization_id == organization_id,
+                    Department.id.in_(unique_ids),
+                )
+            )
+        ).scalars()
+    )
+    if len(departments) != len(unique_ids):
+        raise NotFoundError("Department not found")
+    archived = [d for d in departments if d.status != "active"]
+    if archived:
+        raise DepartmentArchivedError("Department is archived")
+
+    prefix_condition = or_(*[Department.path.like(d.path + "%") for d in departments])
+    rows = (
+        await session.execute(
+            select(User, Department.path)
+            .join(Department, User.department_id == Department.id)
+            .where(
+                User.organization_id == organization_id,
+                User.status == "active",
+                prefix_condition,
+            )
+        )
+    ).all()
+    expanded: dict[uuid.UUID, User] = {}
+    employee_paths: dict[uuid.UUID, str] = {}
+    for employee, employee_department_path in rows:
+        expanded[employee.id] = employee
+        employee_paths[employee.id] = employee_department_path
+    if not expanded:
+        raise ValidationError(
+            "Selected departments have no active employees",
+            errors=[{"field": "department_ids", "code": "NO_ACTIVE_EMPLOYEES"}],
+        )
+    if len(expanded) > MAX_ASSIGNED_EMPLOYEES:
+        raise ValidationError(
+            f"Departments expand to more than {MAX_ASSIGNED_EMPLOYEES} employees; "
+            "split the assignment across child departments",
+            errors=[{"field": "department_ids", "code": "TOO_MANY_EMPLOYEES"}],
+        )
+    return expanded, employee_paths
 
 
 async def create_assignments(
@@ -23,11 +86,16 @@ async def create_assignments(
     organization_id: uuid.UUID,
     actor_id: uuid.UUID,
     lesson_id: uuid.UUID,
-    employee_ids: list[uuid.UUID],
+    employee_ids: list[uuid.UUID] | None = None,
+    department_ids: list[uuid.UUID] | None = None,
     due_at: datetime | None,
     is_required: bool,
 ) -> list[Assignment]:
-    """Assign a published lesson version to employees transactionally."""
+    """Assign a published lesson version to employees transactionally.
+
+    ``department_ids`` expands into a snapshot of active subtree employees at
+    creation time; later department moves do not change the assignment.
+    """
     lesson = await session.get(Lesson, lesson_id)
     if lesson is None or lesson.organization_id != organization_id:
         raise NotFoundError("Lesson not found")
@@ -36,6 +104,32 @@ async def create_assignments(
             "Only published lessons can be assigned",
             errors=[{"field": "lesson_id", "code": "LESSON_NOT_PUBLISHED"}],
         )
+
+    source_department_by_employee: dict[uuid.UUID, uuid.UUID] = {}
+    if department_ids:
+        expanded, employee_paths = await _expand_departments(
+            session, organization_id=organization_id, department_ids=department_ids
+        )
+        employee_ids = list(expanded.keys())
+        selected = list(
+            (
+                await session.execute(
+                    select(Department).where(
+                        Department.organization_id == organization_id,
+                        Department.id.in_(department_ids),
+                    )
+                )
+            ).scalars()
+        )
+        for employee_id, employee_path in employee_paths.items():
+            # Deepest selected department that prefixes the employee's path
+            matches = [d for d in selected if employee_path.startswith(d.path)]
+            if matches:
+                source_department_by_employee[employee_id] = max(
+                    matches, key=lambda d: d.depth
+                ).id
+
+    assert employee_ids is not None  # narrowed by DTO XOR validation
 
     # Verify all employees belong to the same tenant before writing anything
     employees_result = await session.execute(
@@ -96,6 +190,7 @@ async def create_assignments(
             },
             organization_id=organization_id,
         )
+        source_department_id = source_department_by_employee.get(employee_id)
         await emit_event(
             session,
             event_type="assignment.created",
@@ -103,10 +198,16 @@ async def create_assignments(
             aggregate_id=assignment.id,
             actor_id=actor_id,
             organization_id=organization_id,
+            department_id=source_department_id,
             payload={
                 "lesson_id": str(lesson_id),
                 "employee_id": str(employee_id),
                 "is_required": is_required,
+                **(
+                    {"source_department_id": str(source_department_id)}
+                    if source_department_id
+                    else {}
+                ),
             },
         )
     await session.flush()

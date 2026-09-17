@@ -83,6 +83,7 @@ class AssignmentsController(Controller):
             actor_id=user.id,
             lesson_id=data.lesson_id,
             employee_ids=data.employee_ids,
+            department_ids=data.department_ids,
             due_at=data.due_at,
             is_required=data.is_required,
         )

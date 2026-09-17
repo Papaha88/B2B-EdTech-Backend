@@ -11,6 +11,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assignments.models import Assignment, Attempt, AttemptAnswer
+from app.departments.models import Department
+from app.departments.service import department_paths_map, get_department_scoped
 from app.infrastructure.config import get_settings
 from app.lessons.models import Block, Lesson, LessonVersion
 from app.users.models import User
@@ -27,6 +29,7 @@ CLICKHOUSE_DDL = [
         occurred_at DateTime64(3, 'UTC'),
         actor_id Nullable(UUID),
         organization_id Nullable(UUID),
+        department_id Nullable(UUID),
         aggregate_type String,
         aggregate_id UUID,
         payload String
@@ -34,6 +37,12 @@ CLICKHOUSE_DDL = [
     ENGINE = ReplacingMergeTree()
     ORDER BY event_id
     """
+]
+
+# Optional envelope column (spec §8.2): added to pre-existing tables; not
+# part of ORDER BY, so the ALTER is safe and needs no backfill.
+CLICKHOUSE_ALTER = [
+    "ALTER TABLE edtech_analytics.events ADD COLUMN IF NOT EXISTS department_id Nullable(UUID)"
 ]
 
 
@@ -60,6 +69,8 @@ def ensure_clickhouse_schema() -> None:
         client.execute(f"CREATE DATABASE IF NOT EXISTS {get_settings().clickhouse_database}")
         for ddl in CLICKHOUSE_DDL:
             client.execute(ddl)
+        for statement in CLICKHOUSE_ALTER:
+            client.execute(statement)
     finally:
         client.disconnect()
 
@@ -72,7 +83,7 @@ def insert_events_batch(rows: list[tuple[Any, ...]]) -> None:
         client.execute(
             f"INSERT INTO {get_settings().clickhouse_database}.events "
             "(event_id, event_type, event_version, occurred_at, actor_id, "
-            "organization_id, aggregate_type, aggregate_id, payload) VALUES",
+            "organization_id, department_id, aggregate_type, aggregate_id, payload) VALUES",
             rows,
         )
     finally:
@@ -217,6 +228,16 @@ async def admin_dashboard(
             .where(Assignment.organization_id == organization_id)
         )
     ).scalar_one()
+    departments = (
+        await session.execute(
+            select(func.count())
+            .select_from(Department)
+            .where(
+                Department.organization_id == organization_id,
+                Department.status == "active",
+            )
+        )
+    ).scalar_one()
     return {
         "active_employees": employees,
         "lessons": lessons,
@@ -224,6 +245,7 @@ async def admin_dashboard(
         "assignments": assignments,
         "completed_assignments": completed,
         "average_progress_percent": round(float(avg_progress or 0), 1),
+        "departments": departments,
     }
 
 
@@ -328,6 +350,266 @@ async def leaderboard(
     ]
 
 
+# --- Department rollups (PostgreSQL: source of truth) ---
+
+
+async def _per_department_stats(
+    session: AsyncSession, *, organization_id: uuid.UUID
+) -> tuple[dict[uuid.UUID, dict[str, int]], dict[uuid.UUID, dict[str, float]]]:
+    """Employee/assignment counts and attempt sums per direct department_id."""
+    employee_rows = (
+        await session.execute(
+            select(
+                User.department_id.label("dept"),
+                func.count(func.distinct(User.id))
+                .filter(User.status == "active")
+                .label("active_employees"),
+                func.count(Assignment.id).label("assignments"),
+                func.count(Assignment.id)
+                .filter(Assignment.status == "completed")
+                .label("completed"),
+            )
+            .outerjoin(
+                Assignment,
+                (Assignment.employee_id == User.id)
+                & (Assignment.organization_id == organization_id),
+            )
+            .where(
+                User.organization_id == organization_id,
+                User.department_id.isnot(None),
+            )
+            .group_by(User.department_id)
+        )
+    ).all()
+    counts = {
+        row.dept: {
+            "active_employees": row.active_employees or 0,
+            "assignments": row.assignments or 0,
+            "completed": row.completed or 0,
+        }
+        for row in employee_rows
+    }
+    attempt_rows = (
+        await session.execute(
+            select(
+                User.department_id.label("dept"),
+                func.sum(Attempt.progress_percent).label("progress_sum"),
+                func.count(Attempt.id).label("progress_count"),
+                func.sum(Attempt.score_percent).label("score_sum"),
+                func.count(Attempt.id)
+                .filter(Attempt.score_percent.isnot(None))
+                .label("score_count"),
+            )
+            .select_from(User)
+            .join(
+                Assignment,
+                (Assignment.employee_id == User.id)
+                & (Assignment.organization_id == organization_id),
+            )
+            .join(
+                Attempt,
+                (Attempt.assignment_id == Assignment.id)
+                & (Attempt.status != "abandoned"),
+            )
+            .where(
+                User.organization_id == organization_id,
+                User.department_id.isnot(None),
+            )
+            .group_by(User.department_id)
+        )
+    ).all()
+    sums = {
+        row.dept: {
+            "progress_sum": float(row.progress_sum or 0),
+            "progress_count": row.progress_count or 0,
+            "score_sum": float(row.score_sum or 0),
+            "score_count": row.score_count or 0,
+        }
+        for row in attempt_rows
+    }
+    return counts, sums
+
+
+def _aggregate_subtree(
+    departments: list[Department],
+    counts: dict[uuid.UUID, dict[str, int]],
+    sums: dict[uuid.UUID, dict[str, float]],
+    path_prefix: str,
+) -> dict[str, Any]:
+    """Sum stats over every department whose path starts with path_prefix."""
+    total = {"active_employees": 0, "assignments": 0, "completed": 0}
+    progress_sum = progress_count = score_sum = score_count = 0.0
+    for department in departments:
+        if not department.path.startswith(path_prefix):
+            continue
+        dept_counts = counts.get(department.id, {})
+        for key in total:
+            total[key] += dept_counts.get(key, 0)
+        dept_sums = sums.get(department.id, {})
+        progress_sum += dept_sums.get("progress_sum", 0)
+        progress_count += dept_sums.get("progress_count", 0)
+        score_sum += dept_sums.get("score_sum", 0)
+        score_count += dept_sums.get("score_count", 0)
+    return {
+        **total,
+        "average_progress_percent": round(progress_sum / progress_count, 1)
+        if progress_count
+        else 0.0,
+        "average_score_percent": round(score_sum / score_count, 1)
+        if score_count
+        else None,
+    }
+
+
+async def _unassigned_stats(
+    session: AsyncSession, *, organization_id: uuid.UUID
+) -> dict[str, Any]:
+    employee_row = (
+        await session.execute(
+            select(
+                func.count(func.distinct(User.id))
+                .filter(User.status == "active")
+                .label("active_employees"),
+                func.count(Assignment.id).label("assignments"),
+                func.count(Assignment.id)
+                .filter(Assignment.status == "completed")
+                .label("completed"),
+            )
+            .outerjoin(
+                Assignment,
+                (Assignment.employee_id == User.id)
+                & (Assignment.organization_id == organization_id),
+            )
+            .where(
+                User.organization_id == organization_id,
+                User.department_id.is_(None),
+            )
+        )
+    ).one()
+    attempt_row = (
+        await session.execute(
+            select(
+                func.sum(Attempt.progress_percent).label("progress_sum"),
+                func.count(Attempt.id).label("progress_count"),
+                func.sum(Attempt.score_percent).label("score_sum"),
+                func.count(Attempt.id)
+                .filter(Attempt.score_percent.isnot(None))
+                .label("score_count"),
+            )
+            .select_from(User)
+            .join(
+                Assignment,
+                (Assignment.employee_id == User.id)
+                & (Assignment.organization_id == organization_id),
+            )
+            .join(
+                Attempt,
+                (Attempt.assignment_id == Assignment.id)
+                & (Attempt.status != "abandoned"),
+            )
+            .where(
+                User.organization_id == organization_id,
+                User.department_id.is_(None),
+            )
+        )
+    ).one()
+    return {
+        "active_employees": employee_row.active_employees or 0,
+        "assignments": employee_row.assignments or 0,
+        "completed": employee_row.completed or 0,
+        "average_progress_percent": round(float(attempt_row.progress_sum or 0) / attempt_row.progress_count, 1)
+        if attempt_row.progress_count
+        else 0.0,
+        "average_score_percent": round(float(attempt_row.score_sum or 0) / attempt_row.score_count, 1)
+        if attempt_row.score_count
+        else None,
+    }
+
+
+async def departments_rollup(
+    session: AsyncSession, *, organization_id: uuid.UUID
+) -> dict[str, Any]:
+    """Progress rollup per top active department plus an unassigned row.
+
+    Rollup nodes are active departments whose parent is missing or archived
+    (top of the visible tree), so every active employee is counted exactly
+    once. Membership is by subtree path at query time.
+    """
+    departments = list(
+        (
+            await session.execute(
+                select(Department).where(
+                    Department.organization_id == organization_id,
+                    Department.status == "active",
+                )
+            )
+        ).scalars()
+    )
+    counts, sums = await _per_department_stats(session, organization_id=organization_id)
+    by_id = {d.id: d for d in departments}
+    tops = [
+        d
+        for d in departments
+        if d.parent_id is None or d.parent_id not in by_id
+    ]
+    tops.sort(key=lambda d: (d.name, d.id))
+    rows = [
+        {
+            "department_id": str(d.id),
+            "name": d.name,
+            **_aggregate_subtree(departments, counts, sums, d.path),
+        }
+        for d in tops
+    ]
+    return {
+        "departments": rows,
+        "unassigned": await _unassigned_stats(session, organization_id=organization_id),
+        "eventual_consistency_note": "ClickHouse read models may lag PostgreSQL",
+    }
+
+
+async def department_rollup(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    department_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Rollup of one subtree plus a breakdown by direct children."""
+    node = await get_department_scoped(
+        session, organization_id=organization_id, department_id=department_id
+    )
+    departments = list(
+        (
+            await session.execute(
+                select(Department).where(
+                    Department.organization_id == organization_id,
+                )
+            )
+        ).scalars()
+    )
+    counts, sums = await _per_department_stats(session, organization_id=organization_id)
+    children = sorted(
+        (d for d in departments if d.parent_id == node.id),
+        key=lambda d: (d.name, d.id),
+    )
+    return {
+        "department_id": str(node.id),
+        "name": node.name,
+        "status": node.status,
+        **_aggregate_subtree(departments, counts, sums, node.path),
+        "children": [
+            {
+                "department_id": str(child.id),
+                "name": child.name,
+                "status": child.status,
+                **_aggregate_subtree(departments, counts, sums, child.path),
+            }
+            for child in children
+        ],
+        "eventual_consistency_note": "ClickHouse read models may lag PostgreSQL",
+    }
+
+
 async def employees_report_csv(
     session: AsyncSession, *, organization_id: uuid.UUID
 ) -> str:
@@ -351,24 +633,45 @@ async def employees_report_csv(
         .where(User.organization_id == organization_id)
         .order_by(User.email, Assignment.created_at, Attempt.started_at.desc())
     )
+    rows = list(result)
+    department_paths = await department_paths_map(
+        session,
+        organization_id=organization_id,
+        department_ids={user.department_id for user, _, _ in rows if user.department_id},
+    )
     import csv
     import io
 
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(
-        ["employee_id", "employee_name", "assignment_status", "progress_percent", "score_percent"]
+        [
+            "employee_id",
+            "employee_name",
+            "department_path",
+            "assignment_status",
+            "progress_percent",
+            "score_percent",
+        ]
     )
     seen_assignments: set[uuid.UUID] = set()
-    for user, assignment, attempt in result:
+    for user, assignment, attempt in rows:
+        name = f"{user.first_name} {user.last_name}"
+        department_path = (
+            department_paths.get(user.department_id, "") if user.department_id else ""
+        )
+        if assignment is None:
+            # Employee without assignments: still one report row (left join)
+            writer.writerow([user.id, name, department_path, "", 0, ""])
+            continue
         if assignment.id in seen_assignments:
             continue  # keep only the latest attempt row per assignment
         seen_assignments.add(assignment.id)
-        name = f"{user.first_name} {user.last_name}"
         writer.writerow(
             [
                 user.id,
                 name,
+                department_path,
                 assignment.status,
                 attempt.progress_percent if attempt else 0,
                 attempt.score_percent if attempt else "",

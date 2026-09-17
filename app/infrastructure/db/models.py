@@ -8,10 +8,10 @@ from app.organizations.models import (
     Workspace,
     WorkspaceMember,
 )
+from app.departments.models import Department
 from app.users.models import (
     CsvImportError,
     CsvImportJob,
-    Department,
     OnboardingToken,
     Role,
     User,

@@ -32,19 +32,8 @@ from app.users.service import (
     invite_employee,
     list_employees,
     update_employee,
+    users_to_responses,
 )
-
-
-def _user_dto(user: User) -> UserResponse:
-    return UserResponse(
-        id=user.id,
-        email=user.email,
-        first_name=user.first_name,
-        last_name=user.last_name,
-        position=user.position,
-        status=user.status,
-        role_code=user.role_code,
-    )
 
 
 class MeController(Controller):
@@ -56,8 +45,8 @@ class MeController(Controller):
     tags = ["me"]
 
     @get()
-    async def get_me(self, user: User) -> UserResponse:
-        return _user_dto(user)
+    async def get_me(self, session: AsyncSession, user: User) -> UserResponse:
+        return (await users_to_responses(session, organization_id=user.organization_id, users=[user]))[0]
 
     @patch()
     async def patch_me(
@@ -82,7 +71,7 @@ class MeController(Controller):
                 organization_id=user.organization_id,
                 payload={"fields": updated_fields},
             )
-        return _user_dto(user)
+        return (await users_to_responses(session, organization_id=user.organization_id, users=[user]))[0]
 
 
 class EmployeesController(Controller):
@@ -101,6 +90,7 @@ class EmployeesController(Controller):
         user: User,
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
         offset: Annotated[int, Parameter(ge=0)] = 0,
+        department_id: Annotated[uuid.UUID | None, Parameter()] = None,
         _admin: None = None,
     ) -> PaginatedUsers:
         employees, total = await list_employees(
@@ -108,9 +98,13 @@ class EmployeesController(Controller):
             organization_id=user.organization_id,
             limit=limit,
             offset=offset,
+            department_id=department_id,
+        )
+        items = await users_to_responses(
+            session, organization_id=user.organization_id, users=employees
         )
         return PaginatedUsers(
-            items=[_user_dto(e) for e in employees],
+            items=items,
             total=total,
             limit=limit,
             offset=offset,
@@ -133,8 +127,9 @@ class EmployeesController(Controller):
             last_name=data.last_name,
             position=data.position,
             department=data.department,
+            department_id=data.department_id,
         )
-        return _user_dto(employee)
+        return (await users_to_responses(session, organization_id=user.organization_id, users=[employee]))[0]
 
     @get("/{employee_id:uuid}")
     async def get_one(
@@ -143,7 +138,7 @@ class EmployeesController(Controller):
         employee = await get_employee(
             session, organization_id=user.organization_id, employee_id=employee_id
         )
-        return _user_dto(employee)
+        return (await users_to_responses(session, organization_id=user.organization_id, users=[employee]))[0]
 
     @patch("/{employee_id:uuid}")
     async def update(
@@ -161,7 +156,7 @@ class EmployeesController(Controller):
             employee_id=employee_id,
             fields=data.model_dump(exclude_unset=True),
         )
-        return _user_dto(employee)
+        return (await users_to_responses(session, organization_id=user.organization_id, users=[employee]))[0]
 
     @post("/imports")
     async def import_csv(

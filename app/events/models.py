@@ -29,6 +29,9 @@ class OutboxEvent(UUIDPrimaryKeyMixin, Base):
         UUID(as_uuid=True), nullable=True, index=True
     )
     workspace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # Optional department context of the affected aggregate (spec §8.2);
+    # consumers must tolerate its absence (old events have NULL).
+    department_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     aggregate_type: Mapped[str] = mapped_column(String(64), nullable=False)
     aggregate_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)

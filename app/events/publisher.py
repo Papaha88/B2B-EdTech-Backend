@@ -30,6 +30,7 @@ def event_to_kafka_message(event: OutboxEvent) -> dict[str, Any]:
         "actor_id": str(event.actor_id) if event.actor_id else None,
         "organization_id": str(event.organization_id) if event.organization_id else None,
         "workspace_id": str(event.workspace_id) if event.workspace_id else None,
+        "department_id": str(event.department_id) if event.department_id else None,
         "aggregate_type": event.aggregate_type,
         "aggregate_id": str(event.aggregate_id),
         "payload": event.payload,

@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 PASSWORD_MIN = 8
 
@@ -76,6 +76,8 @@ class UserResponse(BaseModel):
     position: str | None = None
     status: str
     role_code: str
+    department_id: uuid.UUID | None = None
+    department_path: str | None = None
 
 
 class InviteEmployeeRequest(BaseModel):
@@ -84,6 +86,7 @@ class InviteEmployeeRequest(BaseModel):
     last_name: str = Field(min_length=1, max_length=128)
     position: str | None = Field(default=None, max_length=128)
     department: str | None = Field(default=None, max_length=255)
+    department_id: uuid.UUID | None = None
 
 
 class UpdateEmployeeRequest(BaseModel):
@@ -91,6 +94,9 @@ class UpdateEmployeeRequest(BaseModel):
     last_name: str | None = Field(default=None, min_length=1, max_length=128)
     position: str | None = Field(default=None, max_length=128)
     status: Literal["pending", "active", "blocked"] | None = None
+    # Presence with null unbinds the department; absence leaves it unchanged
+    # (exclude_unset semantics in the controller).
+    department_id: uuid.UUID | None = None
 
 
 class UpdateMeRequest(BaseModel):
@@ -128,6 +134,51 @@ class CsvImportErrorItem(BaseModel):
 
 class CsvImportJobDetailResponse(CsvImportJobResponse):
     errors: list[CsvImportErrorItem]
+
+
+# --- Departments ---
+
+
+class DepartmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    parent_id: uuid.UUID | None
+    name: str
+    path: str
+    depth: int
+    status: str
+    direct_employees: int
+    subtree_employees: int
+    children_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class DepartmentTreeNode(BaseModel):
+    department: DepartmentResponse
+    children: list["DepartmentTreeNode"]
+
+
+class CreateDepartmentRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    parent_id: uuid.UUID | None = None
+
+
+class UpdateDepartmentRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+
+
+class MoveDepartmentRequest(BaseModel):
+    new_parent_id: uuid.UUID | None = None
+
+
+class PaginatedDepartments(BaseModel):
+    items: list[DepartmentResponse]
+    total: int
+    limit: int
+    offset: int
 
 
 # --- Lessons ---
@@ -193,9 +244,20 @@ class PaginatedLessons(BaseModel):
 
 class CreateAssignmentRequest(BaseModel):
     lesson_id: uuid.UUID
-    employee_ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+    # Exactly one of employee_ids / department_ids must be provided; a
+    # department is expanded into a snapshot of active subtree employees.
+    employee_ids: list[uuid.UUID] | None = Field(default=None, min_length=1, max_length=500)
+    department_ids: list[uuid.UUID] | None = Field(default=None, min_length=1, max_length=100)
     due_at: datetime | None = None
     is_required: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_target(self) -> "CreateAssignmentRequest":
+        if (self.employee_ids is None) == (self.department_ids is None):
+            raise ValueError(
+                "Exactly one of employee_ids or department_ids must be provided"
+            )
+        return self
 
     @field_validator("due_at")
     @classmethod
@@ -264,6 +326,7 @@ class AdminDashboardResponse(BaseModel):
     assignments: int
     completed_assignments: int
     average_progress_percent: float
+    departments: int
 
 
 class LeaderboardEntry(BaseModel):

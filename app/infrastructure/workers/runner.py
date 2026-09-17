@@ -45,6 +45,7 @@ def _parse_event_row(event: Any) -> tuple[Any, ...] | None:
             occurred_at,
             event.get("actor_id"),
             event.get("organization_id"),
+            event.get("department_id"),
             event["aggregate_type"],
             event["aggregate_id"],
             json.dumps(event.get("payload", {})),
