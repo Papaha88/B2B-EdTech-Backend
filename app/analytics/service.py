@@ -10,11 +10,11 @@ from clickhouse_driver import Client as ClickHouseClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.assignments.models import Assignment, Attempt, AttemptAnswer
+from app.assignments.models import Assignment, Attempt
 from app.departments.models import Department
 from app.departments.service import department_paths_map, get_department_scoped
 from app.infrastructure.config import get_settings
-from app.lessons.models import Block, Lesson, LessonVersion
+from app.lessons.models import Lesson
 from app.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -529,34 +529,32 @@ async def _unassigned_stats(
 async def departments_rollup(
     session: AsyncSession, *, organization_id: uuid.UUID
 ) -> dict[str, Any]:
-    """Progress rollup per top active department plus an unassigned row.
+    """Progress rollup per root department plus an unassigned row.
 
-    Rollup nodes are active departments whose parent is missing or archived
-    (top of the visible tree), so every active employee is counted exactly
-    once. Membership is by subtree path at query time.
+    Spec §9: subtree membership is a pure path join
+    (users.department_id -> departments.path LIKE prefix) with no status
+    filter, so employees in archived branches still roll up under their
+    root and every employee is counted exactly once.
     """
     departments = list(
         (
             await session.execute(
                 select(Department).where(
                     Department.organization_id == organization_id,
-                    Department.status == "active",
                 )
             )
         ).scalars()
     )
     counts, sums = await _per_department_stats(session, organization_id=organization_id)
-    by_id = {d.id: d for d in departments}
-    tops = [
-        d
-        for d in departments
-        if d.parent_id is None or d.parent_id not in by_id
-    ]
-    tops.sort(key=lambda d: (d.name, d.id))
+    tops = sorted(
+        (d for d in departments if d.parent_id is None),
+        key=lambda d: (d.name, d.id),
+    )
     rows = [
         {
             "department_id": str(d.id),
             "name": d.name,
+            "status": d.status,
             **_aggregate_subtree(departments, counts, sums, d.path),
         }
         for d in tops

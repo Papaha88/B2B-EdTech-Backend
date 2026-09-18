@@ -9,11 +9,11 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.errors import ConflictError, DepartmentArchivedError, NotFoundError, ValidationError
+from app.api.errors import DepartmentArchivedError, NotFoundError, ValidationError
 from app.assignments.models import Assignment
 from app.departments.models import Department
 from app.events.outbox import emit_event
-from app.lessons.models import Lesson, LessonVersion
+from app.lessons.models import Lesson
 from app.notifications.service import enqueue_email
 from app.users.models import User
 
@@ -33,6 +33,11 @@ async def _expand_departments(
     whose path prefixes the employee's department path.
     """
     unique_ids = list(dict.fromkeys(department_ids))
+    if not unique_ids:
+        raise ValidationError(
+            "At least one department is required",
+            errors=[{"field": "department_ids", "code": "REQUIRED_FIELD_MISSING"}],
+        )
     departments = list(
         (
             await session.execute(
@@ -129,7 +134,12 @@ async def create_assignments(
                     matches, key=lambda d: d.depth
                 ).id
 
-    assert employee_ids is not None  # narrowed by DTO XOR validation
+    if not employee_ids and not department_ids:
+        # Direct service calls (non-DTO) must not reach the queries below
+        raise ValidationError(
+            "Either employee_ids or department_ids must be provided",
+            errors=[{"field": "employee_ids", "code": "REQUIRED_FIELD_MISSING"}],
+        )
 
     # Verify all employees belong to the same tenant before writing anything
     employees_result = await session.execute(

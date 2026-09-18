@@ -77,6 +77,7 @@ app/
   api/                 # Litestar controllers, DTOs, exception mapping
   auth/                # JWT, password hashing, guards/permissions
   organizations/       # organization/workspace/membership/subscription
+  departments/         # department tree (adjacency + materialized path)
   users/               # employees, invitations, CSV import
   lessons/             # lessons, versions, blocks, MDX validation
   assignments/         # assignment lifecycle
@@ -95,6 +96,33 @@ app/
 - **Outbox**: состояние + событие сохраняются в одной транзакции PostgreSQL; отдельный publisher доставляет в Kafka; consumers идемпотентны по `event_id`.
 - **Сервер — источник истины**: порядок блоков, правильность ответов, progress, score и completion рассчитываются только на сервере; `correct_option_key` никогда не отдаётся клиенту.
 - **Идемпотентность**: повторный ответ с тем же `idempotency_key` не дублирует результат; повторный CSV-импорт не создаёт дубликаты сотрудников.
+
+## Департаменты (древовидные)
+
+Организация → дерево департаментов → работники. Структура: `parent_id` (adjacency list, source of truth) + `path` (materialized path из ID, производный кэш для O(index) запросов поддерева). Структурные мутации (create/move/delete/restore) сериализуются per-tenant advisory-локом `pg_advisory_xact_lock`; каждая мутация — транзакция + outbox event.
+
+```bash
+# Создание ветки
+curl -X POST http://localhost:8000/api/v1/departments -H "Authorization: ******" \
+  -H "Content-Type: application/json" -d '{"name":"Engineering","parent_id":"<root_id>"}'
+
+# Всё дерево одной выборкой
+curl http://localhost:8000/api/v1/departments/tree -H "Authorization: ******"
+
+# Перемещение поддерева
+curl -X POST http://localhost:8000/api/v1/departments/$DEPT_ID/move -H "Authorization: ******" \
+  -H "Content-Type: application/json" -d '{"new_parent_id":"<other_root_id>"}'
+
+# Назначение урока целому департаменту (снимок активных сотрудников поддерева)
+curl -X POST http://localhost:8000/api/v1/assignments -H "Authorization: ******" \
+  -H "Content-Type: application/json" \
+  -d "{\"lesson_id\":\"$LESSON_ID\",\"department_ids\":[\"$DEPT_ID\"],\"is_required\":true}"
+
+# Аналитика по департаментам
+curl http://localhost:8000/api/v1/analytics/departments -H "Authorization: ******"
+```
+
+Правила: имена уникальны среди siblings; глубина ≤ `DEPARTMENTS_MAX_DEPTH` (10); узлов ≤ `DEPARTMENTS_MAX_PER_ORG` (500); `DELETE` — только пустой лист; архивация скрывает узел из списков, но не трогает поддерево и сотрудников. CSV-импорт принимает путь в колонке `department` (`HQ/Engineering/Backend`), отсутствующие ветки создаются каскадно (`CSV_AUTO_CREATE_DEPARTMENTS=true`).
 
 ## Тесты
 

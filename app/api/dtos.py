@@ -85,7 +85,9 @@ class InviteEmployeeRequest(BaseModel):
     first_name: str = Field(min_length=1, max_length=128)
     last_name: str = Field(min_length=1, max_length=128)
     position: str | None = Field(default=None, max_length=128)
-    department: str | None = Field(default=None, max_length=255)
+    # Legacy path string ('HQ/Engineering'); up to departments_max_depth
+    # segments of 255 chars plus separators. department_id is canonical.
+    department: str | None = Field(default=None, max_length=2559)
     department_id: uuid.UUID | None = None
 
 

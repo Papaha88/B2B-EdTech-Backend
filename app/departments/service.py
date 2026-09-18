@@ -12,11 +12,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import (
-    DepartmentArchivedError,
     DepartmentCycleError,
     DepartmentDepthExceededError,
     DepartmentLimitReachedError,
@@ -194,6 +193,10 @@ async def create_department(
             "Department name is required",
             errors=[{"field": "name", "code": "REQUIRED_FIELD_MISSING"}],
         )
+    # Acquire the tree lock BEFORE reading the parent: without it, a
+    # concurrent move/archive could change the parent's path or status
+    # between the read here and the insert in _create_node.
+    await _acquire_tree_lock(session, organization_id)
     parent: Department | None = None
     if parent_id is not None:
         parent = await get_department_scoped(
@@ -340,9 +343,22 @@ async def move_department(
         },
     )
     affected_nodes = bulk.rowcount or 0
-    await session.execute(
-        update(Department).where(Department.id == moved.id).values(parent_id=new_parent_id)
-    )
+    # parent_id is set on the ORM object (a Core UPDATE would not sync it)
+    moved.parent_id = new_parent_id
+    # The raw bulk UPDATE bypasses the ORM identity map: sync every other
+    # in-session department of the moved subtree so subsequent reads in the
+    # same transaction see the rewritten paths/depths instead of stale ones.
+    # (session.expire would also expire primary keys, breaking sync access
+    # to .id outside a greenlet context.)
+    for obj in session.identity_map.values():
+        if (
+            obj is not moved
+            and isinstance(obj, Department)
+            and obj.organization_id == organization_id
+            and obj.path.startswith(old_prefix)
+        ):
+            obj.path = new_prefix + obj.path[len(old_prefix):]
+            obj.depth += delta
     await session.flush()
     await session.refresh(moved)
     await emit_event(
@@ -405,7 +421,13 @@ async def restore_department(
         return department  # idempotent
     if department.parent_id is not None:
         parent = await session.get(Department, department.parent_id)
-        if parent is None or parent.status != "active":
+        # Defense in depth: parent must exist, be active and belong to the
+        # same tenant (spec §5.3 invariant 1)
+        if (
+            parent is None
+            or parent.status != "active"
+            or parent.organization_id != organization_id
+        ):
             raise ParentArchivedError("Parent department is archived")
     department.status = "active"
     await session.flush()

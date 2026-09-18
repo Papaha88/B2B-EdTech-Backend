@@ -333,6 +333,24 @@ class TestMoveSubtree:
         assert moved_events[0].payload["old_parent_id"] == str(hq.id)
         assert moved_events[0].payload["new_parent_id"] == str(ops.id)
 
+    async def test_move_syncs_identity_map_objects(
+        self, session, organization, admin
+    ) -> None:
+        """In-session subtree objects see rewritten paths right after move."""
+        hq, eng, backend, platform, ops = await self._build_tree(session, organization, admin)
+        await move_department(
+            session,
+            organization_id=organization.id,
+            actor_id=admin.id,
+            department_id=eng.id,
+            new_parent_id=ops.id,
+        )
+        # No refresh: the service must sync the identity map itself
+        assert backend.path == f"/{ops.id}/{eng.id}/{backend.id}/"
+        assert backend.depth == 3
+        assert platform.path == f"/{ops.id}/{eng.id}/{backend.id}/{platform.id}/"
+        assert platform.depth == 4
+
     async def test_move_to_root(self, session, organization, admin) -> None:
         hq, eng, backend, platform, ops = await self._build_tree(session, organization, admin)
         moved = await move_department(
@@ -482,18 +500,8 @@ class TestMoveSubtree:
             assert expected_parent in (ops_id, sales_id)
             assert eng.path == f"/{expected_parent}/{eng_id}/"
             assert eng.depth == 2
-            # Cleanup: committed rows must not leak into other tests
-            departments = list(
-                (
-                    await s.execute(
-                        select(Department)
-                        .where(Department.organization_id == org_id)
-                        .order_by(Department.depth.desc())
-                    )
-                ).scalars()
-            )
-            for department in departments:
-                await s.delete(department)
+            # Cleanup: cascades to departments and users (committed rows
+            # must not leak into other tests)
             org = await s.get(Organization, org_id)
             if org is not None:
                 await s.delete(org)
@@ -1038,6 +1046,30 @@ class TestAnalyticsRollups:
         assert unassigned_row["active_employees"] == 2
         assert unassigned_row["assignments"] == 1
 
+    async def test_rollup_includes_archived_branch_employees(
+        self, session, organization, admin
+    ) -> None:
+        """Employees in archived branches still roll up under their root."""
+        from app.analytics.service import departments_rollup
+
+        root = await create_department(
+            session, organization_id=organization.id, actor_id=admin.id, name="HQ"
+        )
+        child = await create_department(
+            session, organization_id=organization.id, actor_id=admin.id,
+            name="Eng", parent_id=root.id,
+        )
+        await _make_employee(session, organization, "arch@t.local", child.id)
+        await archive_department(
+            session, organization_id=organization.id, actor_id=admin.id,
+            department_id=child.id,
+        )
+        rollup = await departments_rollup(session, organization_id=organization.id)
+        by_name = {row["name"]: row for row in rollup["departments"]}
+        assert by_name["HQ"]["active_employees"] == 1  # not lost
+        # only the admin fixture user (no department) is unassigned
+        assert rollup["unassigned"]["active_employees"] == 1
+
     async def test_department_rollup_with_children_breakdown(
         self, session, organization, admin
     ) -> None:
@@ -1174,6 +1206,18 @@ class TestAssignmentByDepartment:
         assert all(
             e.payload["source_department_id"] == str(root.id) for e in with_source
         )
+
+    async def test_empty_department_ids_rejected(self, session, organization, admin) -> None:
+        """Direct service call with an empty list fails cleanly, not via or_()."""
+        lesson = await self._published_lesson(session, organization)
+        from app.api.errors import ValidationError
+
+        with pytest.raises(ValidationError):
+            await create_assignments(
+                session, organization_id=organization.id, actor_id=admin.id,
+                lesson_id=lesson.id, department_ids=[],
+                due_at=None, is_required=False,
+            )
 
     async def test_archived_department_rejected(
         self, session, organization, admin
