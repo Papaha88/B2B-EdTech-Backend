@@ -1,0 +1,15 @@
+name: Build and publish image
+
+on:
+  push:
+    branches: [dev, main, prod]
+
+jobs:
+  image:
+    uses: SESC-IT-Team/B2B-IaC/.github/workflows/build-and-push-image.yml@prod
+    with:
+      image-name: b2b-edtech-backend
+      deploy-app: edtech-backend
+      dockerfile: Dockerfile
+    secrets:
+      iac-repo-pat: ${{ secrets.IAC_REPO_PAT }}
