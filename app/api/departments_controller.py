@@ -18,7 +18,6 @@ from app.api.dtos import (
     PaginatedDepartments,
     PaginatedUsers,
     UpdateDepartmentRequest,
-    UserResponse,
 )
 from app.auth.guards import load_user, require_admin
 from app.departments.models import Department
