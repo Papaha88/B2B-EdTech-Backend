@@ -12,4 +12,4 @@ jobs:
       deploy-app: edtech-backend
       dockerfile: Dockerfile
     secrets:
-      iac-repo-pat: ${{ secrets.IAC_REPO_PAT }}
+      IAC_REPO_PAT: ${{ secrets.IAC_REPO_PAT }}
