@@ -2,7 +2,7 @@
 
 Multi-tenant платформа для корпоративного обучения сотрудников через короткие линейные микроуроки.
 
-**Стек:** Python 3.14, Litestar, PostgreSQL (SQLAlchemy + Alembic), Kafka (transactional outbox), ClickHouse (analytics read model), Redis, SMTP (MailHog в dev).
+**Стек:** Python 3.14, Litestar, PostgreSQL (SQLAlchemy + Alembic), Kafka (transactional outbox), ClickHouse (analytics read model), Redis, Yandex SMTP.
 
 ## Быстрый старт (Docker)
 
@@ -20,7 +20,7 @@ docker compose up -d --build
 | `kafka` | 9092 | Domain events (topic `edtech.domain.events`) |
 | `clickhouse` | 8123/9000 | Аналитические события (batch insert) |
 | `redis` | 6379 | Rate limiting / cache (зарезервировано) |
-| `mailhog` | 8025 | Web UI для просмотра писем (SMTP :1025) |
+Для отправки писем укажите `SMTP_USER` и `SMTP_PASSWORD` в `.env` (для Яндекс ID с двухфакторной аутентификацией используйте пароль приложения). API и worker используют Yandex SMTP (`smtp.yandex.ru:587`, STARTTLS); отправитель берется из `SMTP_USER`.
 
 Миграции применяются автоматически при старте `api` (`alembic upgrade head`).
 
@@ -51,7 +51,7 @@ curl -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{"email":"admin@acme.com","password":"Passw0rd123","organization_slug":"acme"}'
 
-# 3. Приглашение сотрудника (письмо с onboarding-ссылкой уходит через MailHog)
+# 3. Приглашение сотрудника (письмо с onboarding-ссылкой уходит через Yandex SMTP)
 curl -X POST http://localhost:8000/api/v1/employees \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"email":"bob@acme.com","first_name":"Bob","last_name":"Builder"}'
@@ -145,7 +145,7 @@ uv run pytest
 | Подтверждение email | Не требуется до первого login (MVP) |
 | Kafka | topic `edtech.domain.events`, key = organization_id, at-least-once, DLQ-политика на уровне инфраструктуры |
 | ClickHouse | БД `edtech_analytics`, таблица `events` (MergeTree), батч-запись из consumer |
-| SMTP | Конфигурируемый; MailHog для dev |
+| SMTP | Yandex SMTP (`smtp.yandex.ru:587`, STARTTLS) |
 | SLA | p95 ≤ 1s для CRUD; тяжёлые операции асинхронны |
 
 ## Переменные окружения
