@@ -16,6 +16,7 @@ EVENT_TYPES = {
     "user.invited",
     "user.activated",
     "user.updated",
+    "user.deleted",
     "user.department_changed",
     "csv_import.started",
     "csv_import.completed",
@@ -30,6 +31,7 @@ EVENT_TYPES = {
     "course.assigned",
     "lesson.created",
     "lesson.updated",
+    "lesson.deleted",
     "lesson.published",
     "assignment.created",
     "attempt.started",
@@ -40,6 +42,7 @@ EVENT_TYPES = {
     "workspace.created",
     "workspace.member_added",
     "workspace.member_updated",
+    "workspace.deleted",
     "workspace.invited",
 }
 

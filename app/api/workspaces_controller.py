@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from litestar import Controller, get, post
+from litestar import Controller, delete, get, post
 from litestar.di import Provide
 from litestar.params import Body
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,7 @@ from app.infrastructure.db.engine import get_db_session
 from app.organizations.service import (
     add_organization_to_workspace,
     create_workspace,
+    delete_workspace,
     list_workspaces,
     list_workspace_members,
     invite_organization_by_email,
@@ -65,6 +66,21 @@ class WorkspacesController(Controller):
             kind=data.kind,
         )
         return WorkspaceResponse.model_validate(workspace, from_attributes=True)
+
+    @delete("/{workspace_id:uuid}")
+    async def remove(
+        self,
+        workspace_id: uuid.UUID,
+        session: AsyncSession,
+        user: User,
+        _admin: None = None,
+    ) -> None:
+        await delete_workspace(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            workspace_id=workspace_id,
+        )
 
     @get("/{workspace_id:uuid}/members")
     async def members(

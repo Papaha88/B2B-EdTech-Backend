@@ -9,7 +9,7 @@ from app.api.dtos import CreateCourseRequest, CreateLessonRequest, CreateWorkspa
 from app.api.errors import NotFoundError
 from app.events.outbox import EVENT_TYPES
 from app.organizations.models import Workspace, WorkspaceMember
-from app.organizations.service import create_workspace, get_workspace_access
+from app.organizations.service import create_workspace, delete_workspace, get_workspace_access
 
 
 class _FakeResult:
@@ -23,11 +23,15 @@ class _FakeResult:
 class _FakeSession:
     def __init__(self, *, workspace=None, membership=None):
         self.added = []
+        self.deleted = None
         self.workspace = workspace
         self.membership = membership
 
     def add(self, obj):
         self.added.append(obj)
+
+    async def delete(self, obj):
+        self.deleted = obj
 
     async def flush(self):
         return None
@@ -133,3 +137,35 @@ async def test_get_workspace_access_allows_owner_and_member_with_required_permis
             workspace_id=workspace.id,
             permission="can_assign",
         )
+
+
+@pytest.mark.asyncio
+async def test_delete_workspace_deletes_and_emits_event(monkeypatch) -> None:
+    org_id = uuid.uuid4()
+    workspace = Workspace(id=uuid.uuid4(), kind="cross_organization", name="Old workspace", owner_organization_id=org_id)
+    session = _FakeSession(workspace=workspace)
+    captured = {}
+
+    async def fake_emit_event(session_obj, *, event_type, aggregate_type, aggregate_id, actor_id, organization_id, workspace_id, payload):
+        captured.update({
+            "event_type": event_type,
+            "aggregate_type": aggregate_type,
+            "aggregate_id": aggregate_id,
+            "actor_id": actor_id,
+            "organization_id": organization_id,
+            "workspace_id": workspace_id,
+            "payload": payload,
+        })
+        return SimpleNamespace(id=uuid.uuid4())
+
+    monkeypatch.setattr("app.organizations.service.emit_event", fake_emit_event)
+
+    await delete_workspace(
+        session,
+        organization_id=org_id,
+        actor_id=uuid.uuid4(),
+        workspace_id=workspace.id,
+    )
+
+    assert captured["event_type"] == "workspace.deleted"
+    assert captured["payload"]["name"] == "Old workspace"

@@ -26,6 +26,7 @@ from app.lessons.service import (
     add_block,
     create_lesson,
     delete_block,
+    delete_lesson,
     get_lesson,
     get_version,
     list_lessons,
@@ -131,6 +132,21 @@ class LessonsController(Controller):
             fields=data.model_dump(exclude_unset=True),
         )
         return _lesson_dto(lesson)
+
+    @delete("/{lesson_id:uuid}")
+    async def remove(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> None:
+        await delete_lesson(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+        )
 
     @post("/{lesson_id:uuid}/blocks")
     async def add_block_endpoint(

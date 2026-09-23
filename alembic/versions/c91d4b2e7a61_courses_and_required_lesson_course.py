@@ -47,7 +47,8 @@ def upgrade() -> None:
             {"id": __import__("uuid").uuid4(), "org": lesson["organization_id"], "title": lesson["title"], "description": lesson["description"], "actor": lesson["created_by"]},
         ).scalar_one()
         connection.execute(sa.text("UPDATE lessons SET course_id = :course WHERE id = :lesson"), {"course": course_id, "lesson": lesson["id"]})
-    op.alter_column("lessons", "course_id", nullable=False)
+    # Keep course membership optional for legacy lesson creation flows.
+    # Courses remain available for clients that explicitly associate lessons.
 
 
 def downgrade() -> None:

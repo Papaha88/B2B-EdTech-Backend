@@ -313,6 +313,29 @@ async def delete_block(
     )
 
 
+async def delete_lesson(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    lesson_id: uuid.UUID,
+) -> None:
+    lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
+    title = lesson.title
+    await session.delete(lesson)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="lesson.deleted",
+        aggregate_type="lesson",
+        aggregate_id=lesson_id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
+        payload={"title": title},
+    )
+
+
 async def publish_lesson(
     session: AsyncSession,
     *,

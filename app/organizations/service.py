@@ -229,6 +229,31 @@ async def create_workspace(
     return workspace
 
 
+async def delete_workspace(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> None:
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None or workspace.owner_organization_id != organization_id:
+        raise NotFoundError("Workspace not found")
+    name = workspace.name
+    await session.delete(workspace)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="workspace.deleted",
+        aggregate_type="workspace",
+        aggregate_id=workspace_id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=workspace_id,
+        payload={"name": name},
+    )
+
+
 async def list_workspace_members(
     session: AsyncSession,
     *,

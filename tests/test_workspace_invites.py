@@ -15,9 +15,13 @@ from app.organizations.service import invite_organization_by_email
 class _FakeSession:
     def __init__(self):
         self.added = []
+        self.deleted = None
 
     def add(self, obj):
         self.added.append(obj)
+
+    async def delete(self, obj):
+        self.deleted = obj
 
     async def flush(self):
         return None
@@ -31,6 +35,7 @@ def test_workspace_invite_template_exists() -> None:
 
 def test_workspace_invited_event_registered() -> None:
     assert "workspace.invited" in EVENT_TYPES
+    assert "workspace.deleted" in EVENT_TYPES
 
 
 def test_invite_dto_validates_email() -> None:
@@ -89,3 +94,41 @@ async def test_invite_organization_by_email_creates_invitation_and_emits_event(m
     assert captured["enqueue_email"]["payload"]["accept_url"].startswith("https://example.com")
     assert captured["event"]["event_type"] == "workspace.invited"
     assert captured["event"]["payload"]["email"] == "partner@example.com"
+
+
+@pytest.mark.asyncio
+async def test_delete_employee_emits_user_deleted_event(monkeypatch) -> None:
+    user = SimpleNamespace(id=uuid.uuid4(), organization_id=uuid.uuid4(), email="john@example.com")
+    session = _FakeSession()
+    captured = {}
+
+    async def fake_emit_event(session_obj, *, event_type, aggregate_type, aggregate_id, actor_id, organization_id, payload):
+        captured.update({
+            "event_type": event_type,
+            "aggregate_type": aggregate_type,
+            "aggregate_id": aggregate_id,
+            "actor_id": actor_id,
+            "organization_id": organization_id,
+            "payload": payload,
+        })
+        return SimpleNamespace(id=uuid.uuid4())
+
+    async def fake_get_employee(session_obj, *, organization_id, employee_id):
+        assert organization_id == user.organization_id
+        assert employee_id == user.id
+        return user
+
+    monkeypatch.setattr("app.users.service.emit_event", fake_emit_event)
+    monkeypatch.setattr("app.users.service.get_employee", fake_get_employee)
+
+    from app.users.service import delete_employee
+
+    await delete_employee(
+        session,
+        organization_id=user.organization_id,
+        actor_id=uuid.uuid4(),
+        employee_id=user.id,
+    )
+
+    assert captured["event_type"] == "user.deleted"
+    assert captured["payload"]["email"] == "john@example.com"
