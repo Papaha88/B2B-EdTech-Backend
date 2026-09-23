@@ -69,6 +69,7 @@ class CoursesController(Controller):
             actor_id=user.id,
             title=data.title,
             description=data.description,
+            workspace_id=data.workspace_id,
         )
         return CourseResponse.model_validate(course, from_attributes=True)
 

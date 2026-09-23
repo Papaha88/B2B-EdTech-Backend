@@ -63,6 +63,55 @@ class OrganizationResponse(BaseModel):
     slug: str
 
 
+class CreateWorkspaceRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    kind: Literal["organization", "cross_organization"] = "cross_organization"
+
+
+class WorkspaceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    kind: str
+    name: str
+    owner_organization_id: uuid.UUID | None = None
+    status: str
+
+
+class InviteWorkspaceOrganizationRequest(BaseModel):
+    organization_id: uuid.UUID
+    can_read: bool = True
+    can_write: bool = False
+    can_assign: bool = False
+
+
+class WorkspaceMemberResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    organization_id: uuid.UUID
+    can_read: bool
+    can_write: bool
+    can_assign: bool
+
+
+class InviteWorkspaceByEmailRequest(BaseModel):
+    email: EmailStr
+    organization_slug: str | None = None
+
+
+class WorkspaceInvitationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    email: EmailStr
+    invited_by: uuid.UUID | None = None
+    token: str
+    status: str
+
+
 # --- Users ---
 
 
@@ -189,6 +238,7 @@ class PaginatedDepartments(BaseModel):
 class CreateCourseRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
+    workspace_id: uuid.UUID | None = None
 
 
 class UpdateCourseRequest(BaseModel):
@@ -201,6 +251,7 @@ class CourseResponse(BaseModel):
 
     id: uuid.UUID
     organization_id: uuid.UUID
+    workspace_id: uuid.UUID | None = None
     title: str
     description: str | None
     created_at: datetime
@@ -219,6 +270,7 @@ class LessonResponse(BaseModel):
 
     id: uuid.UUID
     course_id: uuid.UUID
+    workspace_id: uuid.UUID | None = None
     title: str
     description: str | None
     status: str
@@ -229,6 +281,7 @@ class LessonResponse(BaseModel):
 
 class CreateLessonRequest(BaseModel):
     course_id: uuid.UUID
+    workspace_id: uuid.UUID | None = None
     title: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
     tags: list[str] = Field(default_factory=list, max_length=20)

@@ -27,6 +27,13 @@ TEMPLATES: dict[str, str] = {
         "{activation_url}\n\n"
         "If you did not expect this invitation, ignore this email."
     ),
+    "workspace_invite": (
+        "Hello!\n\n"
+        "You have been invited to join the workspace '{workspace_name}' on EdTech LMS.\n"
+        "Accept the invitation using this link (valid for {ttl_hours} hours):\n\n"
+        "{accept_url}\n\n"
+        "If you did not expect this invitation, ignore this email."
+    ),
     "assignment_created": (
         "Hello {first_name}!\n\n"
         "A new lesson \"{lesson_title}\" has been assigned to you.\n"
@@ -117,6 +124,7 @@ async def send_email(task: EmailTask) -> None:
         "onboarding_invite": "Activate your EdTech LMS account",
         "assignment_created": "New lesson assigned to you",
         "course_assigned": "New course assigned to you",
+        "workspace_invite": "You are invited to join a workspace on EdTech LMS",
     }[task.template]
     message.set_content(body)
 

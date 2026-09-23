@@ -37,6 +37,10 @@ EVENT_TYPES = {
     "attempt.completed",
     "notification.requested",
     "subscription.viewed",
+    "workspace.created",
+    "workspace.member_added",
+    "workspace.member_updated",
+    "workspace.invited",
 }
 
 

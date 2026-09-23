@@ -41,6 +41,7 @@ def _lesson_dto(lesson: Lesson) -> LessonResponse:
     return LessonResponse(
         id=lesson.id,
         course_id=lesson.course_id,
+        workspace_id=lesson.workspace_id,
         title=lesson.title,
         description=lesson.description,
         status=lesson.status,
@@ -95,6 +96,7 @@ class LessonsController(Controller):
             title=data.title,
             description=data.description,
             tags=data.tags,
+            workspace_id=data.workspace_id,
         )
         return _lesson_dto(lesson)
 
