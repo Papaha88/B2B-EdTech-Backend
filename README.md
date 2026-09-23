@@ -15,7 +15,7 @@ docker compose up -d --build
 | Сервис | Порт | Назначение |
 |---|---|---|
 | `api` | 8000 | Litestar REST API (`/api/v1`) |
-| `workers` | — | Outbox publisher, email sender, analytics consumer |
+| `workers` | — | Outbox publisher, Kafka-triggered SMTP sender, email retry poller, analytics consumer |
 | `postgres` | 5432 | Source of truth (users, lessons, assignments, attempts) |
 | `kafka` | 9092 | Domain events (topic `edtech.domain.events`) |
 | `clickhouse` | 8123/9000 | Аналитические события (batch insert) |
@@ -56,15 +56,22 @@ curl -X POST http://localhost:8000/api/v1/employees \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"email":"bob@acme.com","first_name":"Bob","last_name":"Builder"}'
 
-# 4. Создание урока, блоки, публикация
+# 4. Создание курса и урока внутри курса
+curl -X POST http://localhost:8000/api/v1/courses -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"title":"Safety Training"}'
+# Укажите id курса из ответа в $COURSE_ID
 curl -X POST http://localhost:8000/api/v1/lessons -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" -d '{"title":"Safety Basics"}'
+  -H "Content-Type: application/json" -d "{\"course_id\":\"$COURSE_ID\",\"title\":\"Safety Basics\"}"
 curl -X POST http://localhost:8000/api/v1/lessons/$LESSON_ID/blocks \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"type":"question_single","payload":{"prompt":"2+2?","options":{"a":"4","b":"5"},"correct_option_key":"a"}}'
 curl -X POST http://localhost:8000/api/v1/lessons/$LESSON_ID/publish -H "Authorization: Bearer $TOKEN"
 
-# 5. Назначение, попытка, ответы, завершение
+# 5. Назначение курса (создаёт назначения на опубликованные уроки и отправляет email)
+curl -X POST http://localhost:8000/api/v1/assignments -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"course_id\":\"$COURSE_ID\",\"employee_ids\":[\"$EMP_ID\"],\"is_required\":true}"
+# Назначение отдельного урока, попытка, ответы и завершение
 curl -X POST http://localhost:8000/api/v1/assignments -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"lesson_id\":\"$LESSON_ID\",\"employee_ids\":[\"$EMP_ID\"],\"is_required\":true}"
@@ -79,6 +86,7 @@ app/
   organizations/       # organization/workspace/membership/subscription
   departments/         # department tree (adjacency + materialized path)
   users/               # employees, invitations, CSV import
+  courses/             # tenant-scoped course administration
   lessons/             # lessons, versions, blocks, MDX validation
   assignments/         # assignment lifecycle
   attempts/            # player, answers, progress and scoring

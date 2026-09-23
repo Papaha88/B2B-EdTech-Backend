@@ -33,6 +33,13 @@ TEMPLATES: dict[str, str] = {
         "Due: {due_at}\nRequired: {is_required}\n\n"
         "Open your dashboard to start learning."
     ),
+    "course_assigned": (
+        "Hello {first_name}!\n\n"
+        "The course \"{course_title}\" has been assigned to you. "
+        "It contains {lesson_count} published lessons.\n"
+        "Due: {due_at}\nRequired: {is_required}\n\n"
+        "Open your dashboard to start learning."
+    ),
 }
 
 
@@ -84,7 +91,7 @@ async def enqueue_email(
         aggregate_id=task.id,
         actor_id=None,
         organization_id=organization_id,
-        payload={"template": template, "recipient_email": recipient_email},
+        payload={"template": template, "recipient_email": recipient_email, "email_task_id": str(task.id)},
     )
     return task
 
@@ -109,6 +116,7 @@ async def send_email(task: EmailTask) -> None:
     message["Subject"] = {
         "onboarding_invite": "Activate your EdTech LMS account",
         "assignment_created": "New lesson assigned to you",
+        "course_assigned": "New course assigned to you",
     }[task.template]
     message.set_content(body)
 
@@ -122,7 +130,9 @@ async def send_email(task: EmailTask) -> None:
     )
 
 
-async def process_pending_emails(session: AsyncSession, *, limit: int = 20) -> int:
+async def process_pending_emails(
+    session: AsyncSession, *, limit: int = 20, task_id: Any | None = None
+) -> int:
     """Worker loop body: send pending emails, mark sent or record errors.
 
     Failed tasks are skipped for a backoff window before being retried.
@@ -131,11 +141,13 @@ async def process_pending_emails(session: AsyncSession, *, limit: int = 20) -> i
     from app.infrastructure.db.base import utcnow
 
     now = utcnow()
+    query = select(EmailTask).where(EmailTask.status == "pending")
+    if task_id is not None:
+        query = query.where(EmailTask.id == task_id)
     result = await session.execute(
-        select(EmailTask)
-        .where(EmailTask.status == "pending")
-        .order_by(EmailTask.created_at)
+        query.order_by(EmailTask.created_at)
         .limit(limit)
+        .with_for_update(skip_locked=True)
     )
     tasks = list(result.scalars())
     sent = 0

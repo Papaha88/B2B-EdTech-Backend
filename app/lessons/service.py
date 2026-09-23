@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.errors import ConflictError, NotFoundError, ValidationError
 from app.events.outbox import emit_event
-from app.lessons.models import Block, Lesson, LessonVersion
+from app.lessons.models import Block, Course, Lesson, LessonVersion
 from app.lessons.validation import estimate_duration, validate_block_payload
 
 BLOCK_TYPES = {"text", "image", "video_link", "question_single", "definition_card"}
@@ -80,12 +80,21 @@ async def create_lesson(
     *,
     organization_id: uuid.UUID,
     actor_id: uuid.UUID,
+    course_id: uuid.UUID,
     title: str,
     description: str | None = None,
     tags: list[str] | None = None,
 ) -> Lesson:
+    course_result = await session.execute(
+        select(Course).where(
+            Course.id == course_id, Course.organization_id == organization_id
+        )
+    )
+    if course_result.scalar_one_or_none() is None:
+        raise NotFoundError("Course not found")
     lesson = Lesson(
         organization_id=organization_id,
+        course_id=course_id,
         title=title,
         description=description,
         tags=[t.strip().lower() for t in (tags or []) if t.strip()],
@@ -110,7 +119,7 @@ async def create_lesson(
         aggregate_id=lesson.id,
         actor_id=actor_id,
         organization_id=organization_id,
-        payload={"title": title},
+        payload={"title": title, "course_id": str(course_id)},
     )
     return lesson
 

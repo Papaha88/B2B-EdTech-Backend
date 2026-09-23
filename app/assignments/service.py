@@ -13,7 +13,7 @@ from app.api.errors import DepartmentArchivedError, NotFoundError, ValidationErr
 from app.assignments.models import Assignment
 from app.departments.models import Department
 from app.events.outbox import emit_event
-from app.lessons.models import Lesson
+from app.lessons.models import Course, Lesson
 from app.notifications.service import enqueue_email
 from app.users.models import User
 
@@ -90,17 +90,116 @@ async def create_assignments(
     *,
     organization_id: uuid.UUID,
     actor_id: uuid.UUID,
-    lesson_id: uuid.UUID,
+    lesson_id: uuid.UUID | None = None,
+    course_id: uuid.UUID | None = None,
     employee_ids: list[uuid.UUID] | None = None,
     department_ids: list[uuid.UUID] | None = None,
     due_at: datetime | None,
     is_required: bool,
+    _send_email: bool = True,
 ) -> list[Assignment]:
     """Assign a published lesson version to employees transactionally.
 
     ``department_ids`` expands into a snapshot of active subtree employees at
     creation time; later department moves do not change the assignment.
     """
+    if (lesson_id is None) == (course_id is None):
+        raise ValidationError(
+            "Exactly one of lesson_id or course_id must be provided",
+            errors=[{"field": "lesson_id", "code": "INVALID_TARGET"}],
+        )
+    if course_id is not None:
+        course_result = await session.execute(
+            select(Course).where(
+                Course.id == course_id, Course.organization_id == organization_id
+            )
+        )
+        course = course_result.scalar_one_or_none()
+        if course is None:
+            raise NotFoundError("Course not found")
+        lesson_result = await session.execute(
+            select(Lesson)
+            .where(
+                Lesson.course_id == course.id,
+                Lesson.organization_id == organization_id,
+                Lesson.status == "published",
+                Lesson.current_version_id.is_not(None),
+            )
+            .order_by(Lesson.created_at, Lesson.id)
+        )
+        lessons = list(lesson_result.scalars())
+        if not lessons:
+            raise ValidationError(
+                "Course has no published lessons",
+                errors=[{"field": "course_id", "code": "NO_PUBLISHED_LESSONS"}],
+            )
+        if department_ids:
+            await _expand_departments(
+                session, organization_id=organization_id, department_ids=department_ids
+            )
+        if employee_ids:
+            employees_result = await session.execute(
+                select(User).where(
+                    User.organization_id == organization_id,
+                    User.id.in_(employee_ids),
+                )
+            )
+            employees = {employee.id: employee for employee in employees_result.scalars()}
+            if set(employee_ids) - set(employees):
+                raise ValidationError(
+                    "Some employees were not found in this organization",
+                    errors=[{"field": "employee_ids", "code": "EMPLOYEE_NOT_FOUND"}],
+                )
+            if any(employee.status != "active" for employee in employees.values()):
+                raise ValidationError(
+                    "Some employees are not active",
+                    errors=[{"field": "employee_ids", "code": "EMPLOYEE_NOT_ACTIVE"}],
+                )
+        created: list[Assignment] = []
+        for lesson in lessons:
+            created.extend(
+                await create_assignments(
+                    session,
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    lesson_id=lesson.id,
+                    employee_ids=employee_ids,
+                    department_ids=department_ids,
+                    due_at=due_at,
+                    is_required=is_required,
+                    _send_email=False,
+                )
+            )
+        if created:
+            await emit_event(
+                session,
+                event_type="course.assigned",
+                aggregate_type="course",
+                aggregate_id=course.id,
+                actor_id=actor_id,
+                organization_id=organization_id,
+                payload={"lesson_count": len(lessons), "assignment_count": len(created)},
+            )
+            assignment_ids = {item.employee_id for item in created}
+            employees_for_email = (
+                await session.execute(select(User).where(User.id.in_(assignment_ids)))
+            ).scalars()
+            for employee in employees_for_email:
+                await enqueue_email(
+                    session,
+                    recipient_email=employee.email,
+                    template="course_assigned",
+                    payload={
+                        "first_name": employee.first_name,
+                        "course_title": course.title,
+                        "lesson_count": str(len(lessons)),
+                        "due_at": str(due_at or "no deadline"),
+                        "is_required": "yes" if is_required else "no",
+                    },
+                    organization_id=organization_id,
+                )
+        return created
+
     lesson = await session.get(Lesson, lesson_id)
     if lesson is None or lesson.organization_id != organization_id:
         raise NotFoundError("Lesson not found")
@@ -188,18 +287,19 @@ async def create_assignments(
         await session.flush()  # assign id before emitting the event
         created.append(assignment)
 
-        await enqueue_email(
-            session,
-            recipient_email=employee.email,
-            template="assignment_created",
-            payload={
-                "first_name": employee.first_name,
-                "lesson_title": lesson.title,
-                "due_at": str(due_at or "no deadline"),
-                "is_required": "yes" if is_required else "no",
-            },
-            organization_id=organization_id,
-        )
+        if _send_email:
+            await enqueue_email(
+                session,
+                recipient_email=employee.email,
+                template="assignment_created",
+                payload={
+                    "first_name": employee.first_name,
+                    "lesson_title": lesson.title,
+                    "due_at": str(due_at or "no deadline"),
+                    "is_required": "yes" if is_required else "no",
+                },
+                organization_id=organization_id,
+            )
         source_department_id = source_department_by_employee.get(employee_id)
         await emit_event(
             session,
@@ -211,6 +311,7 @@ async def create_assignments(
             department_id=source_department_id,
             payload={
                 "lesson_id": str(lesson_id),
+                "course_id": str(lesson.course_id),
                 "employee_id": str(employee_id),
                 "is_required": is_required,
                 **(

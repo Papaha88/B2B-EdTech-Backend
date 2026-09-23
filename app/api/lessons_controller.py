@@ -40,6 +40,7 @@ from app.users.models import User
 def _lesson_dto(lesson: Lesson) -> LessonResponse:
     return LessonResponse(
         id=lesson.id,
+        course_id=lesson.course_id,
         title=lesson.title,
         description=lesson.description,
         status=lesson.status,
@@ -90,6 +91,7 @@ class LessonsController(Controller):
             session,
             organization_id=user.organization_id,
             actor_id=user.id,
+            course_id=data.course_id,
             title=data.title,
             description=data.description,
             tags=data.tags,

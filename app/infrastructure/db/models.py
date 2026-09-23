@@ -16,7 +16,7 @@ from app.users.models import (
     Role,
     User,
 )
-from app.lessons.models import Asset, Block, Lesson, LessonVersion
+from app.lessons.models import Asset, Block, Course, Lesson, LessonVersion
 from app.assignments.models import Assignment, Attempt, AttemptAnswer
 from app.events.models import OutboxEvent
 from app.notifications.models import EmailTask
@@ -34,6 +34,7 @@ __all__ = [
     "OnboardingToken",
     "CsvImportJob",
     "CsvImportError",
+    "Course",
     "Lesson",
     "LessonVersion",
     "Block",
