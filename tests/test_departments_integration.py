@@ -773,6 +773,11 @@ class TestEmployeeDepartmentBinding:
             department_id=child.id,
         )
         assert user.department_id == child.id
+        assert user.status == "active"
+        from app.auth.security import verify_password
+
+        assert user.password_hash is not None
+        assert verify_password("12345678z", user.password_hash)
 
         # Path string creates the branch
         user2, _ = await invite_employee(
