@@ -22,6 +22,7 @@ from app.api.analytics_controller import (
 from app.api.assignments_controller import AssignmentsController, AttemptsController
 from app.api.auth_controller import activate, login, refresh, register
 from app.api.departments_controller import DepartmentsController
+from app.api.courses_controller import CoursesController
 from app.api.errors import AppError
 from app.api.exception_handlers import (
     app_error_handler,
@@ -30,6 +31,8 @@ from app.api.exception_handlers import (
 )
 from app.api.lessons_controller import LessonsController
 from app.api.users_controller import EmployeesController, MeController
+from app.api.workspaces_controller import WorkspacesController
+from app.api.catalog_controller import CatalogController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
@@ -137,6 +140,9 @@ def create_app() -> Litestar:
             MeController,
             EmployeesController,
             DepartmentsController,
+            WorkspacesController,
+            CatalogController,
+            CoursesController,
             LessonsController,
             AssignmentsController,
             AttemptsController,

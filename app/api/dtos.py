@@ -63,6 +63,55 @@ class OrganizationResponse(BaseModel):
     slug: str
 
 
+class CreateWorkspaceRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    kind: Literal["organization", "cross_organization"] = "cross_organization"
+
+
+class WorkspaceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    kind: str
+    name: str
+    owner_organization_id: uuid.UUID | None = None
+    status: str
+
+
+class InviteWorkspaceOrganizationRequest(BaseModel):
+    organization_id: uuid.UUID
+    can_read: bool = True
+    can_write: bool = False
+    can_assign: bool = False
+
+
+class WorkspaceMemberResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    organization_id: uuid.UUID
+    can_read: bool
+    can_write: bool
+    can_assign: bool
+
+
+class InviteWorkspaceByEmailRequest(BaseModel):
+    email: EmailStr
+    organization_slug: str | None = None
+
+
+class WorkspaceInvitationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    email: EmailStr
+    invited_by: uuid.UUID | None = None
+    token: str
+    status: str
+
+
 # --- Users ---
 
 
@@ -183,13 +232,45 @@ class PaginatedDepartments(BaseModel):
     offset: int
 
 
-# --- Lessons ---
+# --- Courses and lessons ---
+
+
+class CreateCourseRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=5000)
+    workspace_id: uuid.UUID | None = None
+
+
+class UpdateCourseRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=5000)
+
+
+class CourseResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    workspace_id: uuid.UUID | None = None
+    title: str
+    description: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PaginatedCourses(BaseModel):
+    items: list[CourseResponse]
+    total: int
+    limit: int
+    offset: int
 
 
 class LessonResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    course_id: uuid.UUID
+    workspace_id: uuid.UUID | None = None
     title: str
     description: str | None
     status: str
@@ -199,6 +280,8 @@ class LessonResponse(BaseModel):
 
 
 class CreateLessonRequest(BaseModel):
+    course_id: uuid.UUID
+    workspace_id: uuid.UUID | None = None
     title: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
     tags: list[str] = Field(default_factory=list, max_length=20)
@@ -245,7 +328,8 @@ class PaginatedLessons(BaseModel):
 
 
 class CreateAssignmentRequest(BaseModel):
-    lesson_id: uuid.UUID
+    lesson_id: uuid.UUID | None = None
+    course_id: uuid.UUID | None = None
     # Exactly one of employee_ids / department_ids must be provided; a
     # department is expanded into a snapshot of active subtree employees.
     employee_ids: list[uuid.UUID] | None = Field(default=None, min_length=1, max_length=500)
@@ -259,6 +343,8 @@ class CreateAssignmentRequest(BaseModel):
             raise ValueError(
                 "Exactly one of employee_ids or department_ids must be provided"
             )
+        if (self.lesson_id is None) == (self.course_id is None):
+            raise ValueError("Exactly one of lesson_id or course_id must be provided")
         return self
 
     @field_validator("due_at")

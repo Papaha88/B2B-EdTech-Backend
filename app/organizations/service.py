@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import ConflictError, NotFoundError
@@ -19,6 +19,7 @@ from app.organizations.models import (
     Subscription,
     Workspace,
     WorkspaceMember,
+    WorkspaceInvitation,
 )
 from app.users.models import Role, User
 
@@ -142,3 +143,250 @@ async def get_organization(session: AsyncSession, organization_id: uuid.UUID) ->
     if org is None:
         raise NotFoundError("Organization not found")
     return org
+
+
+async def list_workspaces(session: AsyncSession, *, organization_id: uuid.UUID) -> list[Workspace]:
+    member_subquery = (
+        select(WorkspaceMember.workspace_id)
+        .where(WorkspaceMember.organization_id == organization_id, WorkspaceMember.can_read.is_(True))
+        .subquery()
+    )
+    result = await session.execute(
+        select(Workspace).where(
+            or_(
+                Workspace.owner_organization_id == organization_id,
+                Workspace.id.in_(member_subquery),
+            )
+        )
+    )
+    return list(result.scalars().all())
+
+
+async def get_workspace_access(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    permission: str = "can_read",
+) -> Workspace:
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None:
+        raise NotFoundError("Workspace not found")
+    if workspace.owner_organization_id == organization_id:
+        return workspace
+
+    membership_result = await session.execute(
+        select(WorkspaceMember).where(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.organization_id == organization_id,
+        )
+    )
+    membership = membership_result.scalar_one_or_none()
+    if membership is None or not getattr(membership, permission, False):
+        raise NotFoundError("Workspace not found")
+    return workspace
+
+
+async def create_workspace(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID | None = None,
+    name: str,
+    kind: str = "cross_organization",
+) -> Workspace:
+    if actor_id is None:
+        actor_id = organization_id
+    if not name.strip():
+        raise NotFoundError("Workspace not found")
+
+    workspace = Workspace(
+        kind=kind,
+        name=name.strip(),
+        owner_organization_id=organization_id,
+    )
+    session.add(workspace)
+    await session.flush()
+    session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            organization_id=organization_id,
+            can_read=True,
+            can_write=True,
+            can_assign=True,
+        )
+    )
+    await emit_event(
+        session,
+        event_type="workspace.created",
+        aggregate_type="workspace",
+        aggregate_id=workspace.id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=workspace.id,
+        payload={"name": workspace.name, "kind": workspace.kind},
+    )
+    return workspace
+
+
+async def delete_workspace(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> None:
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None or workspace.owner_organization_id != organization_id:
+        raise NotFoundError("Workspace not found")
+    name = workspace.name
+    await session.delete(workspace)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="workspace.deleted",
+        aggregate_type="workspace",
+        aggregate_id=workspace_id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=workspace_id,
+        payload={"name": name},
+    )
+
+
+async def list_workspace_members(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> list[WorkspaceMember]:
+    await get_workspace_access(session, organization_id=organization_id, workspace_id=workspace_id)
+    result = await session.execute(
+        select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id)
+    )
+    return list(result.scalars().all())
+
+
+async def add_organization_to_workspace(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
+    target_organization_id: uuid.UUID,
+    can_read: bool = True,
+    can_write: bool = False,
+    can_assign: bool = False,
+) -> WorkspaceMember:
+    if actor_id is None:
+        actor_id = organization_id
+    await get_workspace_access(session, organization_id=organization_id, workspace_id=workspace_id, permission="can_write")
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None or workspace.owner_organization_id != organization_id:
+        raise NotFoundError("Workspace not found")
+
+    existing = await session.execute(
+        select(WorkspaceMember).where(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.organization_id == target_organization_id,
+        )
+    )
+    member = existing.scalar_one_or_none()
+    if member is not None:
+        member.can_read = can_read
+        member.can_write = can_write
+        member.can_assign = can_assign
+        await emit_event(
+            session,
+            event_type="workspace.member_updated",
+            aggregate_type="workspace",
+            aggregate_id=workspace.id,
+            actor_id=actor_id,
+            organization_id=organization_id,
+            workspace_id=workspace.id,
+            payload={
+                "target_organization_id": str(target_organization_id),
+                "can_read": can_read,
+                "can_write": can_write,
+                "can_assign": can_assign,
+            },
+        )
+        return member
+
+    member = WorkspaceMember(
+        workspace_id=workspace_id,
+        organization_id=target_organization_id,
+        can_read=can_read,
+        can_write=can_write,
+        can_assign=can_assign,
+    )
+    session.add(member)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="workspace.member_added",
+        aggregate_type="workspace",
+        aggregate_id=workspace.id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=workspace.id,
+        payload={
+            "target_organization_id": str(target_organization_id),
+            "can_read": can_read,
+            "can_write": can_write,
+            "can_assign": can_assign,
+        },
+    )
+    return member
+
+
+async def invite_organization_by_email(
+    session: AsyncSession,
+    *,
+    workspace_id: uuid.UUID,
+    email: str,
+    invited_by: uuid.UUID | None = None,
+    organization_slug: str | None = None,
+    ttl_hours: int = 72,
+) -> WorkspaceInvitation:
+    """Create a workspace invitation and enqueue an email with an accept link.
+
+    The accept link contains a short token valid for ttl_hours. Downstream handlers
+    should verify token and map to organization account on acceptance.
+    """
+    import secrets
+
+    token = secrets.token_urlsafe(32)
+    invitation = WorkspaceInvitation(
+        workspace_id=workspace_id,
+        email=email,
+        invited_by=invited_by,
+        token=token,
+        status="pending",
+    )
+    session.add(invitation)
+    await session.flush()
+
+    # Enqueue email
+    from app.notifications.service import enqueue_email
+
+    accept_url = get_settings().public_base_url.rstrip("/") + f"/api/v1/workspaces/{workspace_id}/accept-invite?token={token}"
+    await enqueue_email(
+        session,
+        recipient_email=email,
+        template="workspace_invite",
+        payload={"workspace_name": str(workspace_id), "accept_url": accept_url, "ttl_hours": ttl_hours},
+        organization_id=None,
+    )
+
+    await emit_event(
+        session,
+        event_type="workspace.invited",
+        aggregate_type="workspace",
+        aggregate_id=workspace_id,
+        actor_id=invited_by,
+        organization_id=None,
+        workspace_id=workspace_id,
+        payload={"invitation_id": str(invitation.id), "email": email},
+    )
+    return invitation

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from litestar import Controller, get, patch, post
+from litestar import Controller, delete, get, patch, post
 from litestar.connection import Request
 from litestar.di import Provide
 from litestar.params import Body, Parameter
@@ -27,6 +27,7 @@ from app.infrastructure.db.engine import get_db_session
 from app.users.models import User
 from app.users.service import (
     create_csv_import_job,
+    delete_employee,
     get_csv_import_job,
     get_employee,
     invite_employee,
@@ -157,6 +158,21 @@ class EmployeesController(Controller):
             fields=data.model_dump(exclude_unset=True),
         )
         return (await users_to_responses(session, organization_id=user.organization_id, users=[employee]))[0]
+
+    @delete("/{employee_id:uuid}")
+    async def remove(
+        self,
+        session: AsyncSession,
+        employee_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> None:
+        await delete_employee(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            employee_id=employee_id,
+        )
 
     @post("/imports")
     async def import_csv(
