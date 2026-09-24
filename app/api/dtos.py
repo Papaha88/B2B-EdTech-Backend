@@ -45,6 +45,14 @@ class ActivateRequest(BaseModel):
     _pw = field_validator("password")(validate_password)
 
 
+class OnboardingOrganizationRequest(BaseModel):
+    token: str
+
+
+class OnboardingOrganizationResponse(BaseModel):
+    organization_slug: str
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
 
