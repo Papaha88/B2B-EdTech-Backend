@@ -102,6 +102,17 @@ class Subscription(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     plan_code: Mapped[str] = mapped_column(
         String(32), ForeignKey("plans.code"), nullable=False, default="free"
     )
+    status: Mapped[str] = mapped_column(
+        Enum("active", "past_due", "cancelled", name="subscription_status"),
+        nullable=False,
+        default="active",
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class WorkspaceInvitation(UUIDPrimaryKeyMixin, TimestampMixin, Base):

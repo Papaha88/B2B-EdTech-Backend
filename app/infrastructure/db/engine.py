@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.infrastructure.config import get_settings
+# Import every mapped model before SQLAlchemy configures relationships and foreign keys.
+from app.infrastructure.db import models as _models  # noqa: F401
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
