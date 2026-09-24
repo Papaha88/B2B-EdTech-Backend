@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dtos import (
     ActivateRequest,
     LoginRequest,
+    OnboardingOrganizationRequest,
+    OnboardingOrganizationResponse,
     OrganizationResponse,
     RefreshRequest,
     RegisterRequest,
@@ -31,7 +33,7 @@ from app.infrastructure.db.engine import get_db_session
 from app.organizations.models import Organization
 from app.organizations.service import ensure_default_plans, register_organization
 from app.users.models import User
-from app.users.service import activate_employee
+from app.users.service import activate_employee, get_onboarding_organization_slug
 
 # A real argon2 hash of a random throwaway password, computed once at import,
 # used to equalize login response timing when the user or slug does not exist
@@ -117,6 +119,16 @@ async def activate(
 ) -> TokenPairResponse:
     user = await activate_employee(session, raw_token=data.token, password=data.password)
     return await _issue_tokens(user)
+
+
+@post("/auth/organization", dependencies={"session": Provide(get_db_session)})
+async def onboarding_organization(
+    data: Annotated[OnboardingOrganizationRequest, Body()], session: AsyncSession
+) -> OnboardingOrganizationResponse:
+    organization_slug = await get_onboarding_organization_slug(
+        session, raw_token=data.token
+    )
+    return OnboardingOrganizationResponse(organization_slug=organization_slug)
 
 
 @post("/auth/refresh", dependencies={"session": Provide(get_db_session)})

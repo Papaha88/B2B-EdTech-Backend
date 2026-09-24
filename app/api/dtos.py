@@ -45,6 +45,14 @@ class ActivateRequest(BaseModel):
     _pw = field_validator("password")(validate_password)
 
 
+class OnboardingOrganizationRequest(BaseModel):
+    token: str
+
+
+class OnboardingOrganizationResponse(BaseModel):
+    organization_slug: str
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
 
@@ -269,7 +277,7 @@ class LessonResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    course_id: uuid.UUID
+    course_id: uuid.UUID | None
     workspace_id: uuid.UUID | None = None
     title: str
     description: str | None
@@ -305,6 +313,14 @@ class BlockResponse(BaseModel):
     type: str
     position: int
     payload: dict[str, Any]
+
+
+class LessonImageResponse(BaseModel):
+    id: uuid.UUID
+    mime_type: str
+    size_bytes: int
+    checksum: str
+    url: str
 
 
 class LessonVersionResponse(BaseModel):

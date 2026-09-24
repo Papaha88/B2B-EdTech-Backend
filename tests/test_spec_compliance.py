@@ -51,6 +51,27 @@ class TestImageAssetIdValidation:
             validate_block_payload("image", {"asset_id": "-" * 36, "alt": "x"})
 
 
+class TestLessonImageUploadValidation:
+    def test_identifies_png_from_content(self) -> None:
+        from app.lessons.storage import identify_image
+
+        assert identify_image(b"\x89PNG\r\n\x1a\nimage-data") == ("image/png", ".png")
+
+    def test_rejects_unrecognized_content(self) -> None:
+        from app.api.errors import ValidationError
+        from app.lessons.storage import identify_image
+
+        with pytest.raises(ValidationError):
+            identify_image(b"not an image")
+
+    def test_rejects_invalid_webp_signature(self) -> None:
+        from app.api.errors import ValidationError
+        from app.lessons.storage import identify_image
+
+        with pytest.raises(ValidationError):
+            identify_image(b"RIFFxxxxNOPE")
+
+
 class TestDueAtValidation:
     def test_naive_due_at_rejected(self) -> None:
         with pytest.raises(PydanticValidationError):

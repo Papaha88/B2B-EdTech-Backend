@@ -169,6 +169,29 @@ async def activate_employee(
     return user
 
 
+async def get_onboarding_organization_slug(
+    session: AsyncSession, *, raw_token: str
+) -> str:
+    """Return the invited employee's organization for a valid onboarding token."""
+    token_hash = hash_token(raw_token)
+    result = await session.execute(
+        select(OnboardingToken, User, Organization)
+        .join(User, OnboardingToken.user_id == User.id)
+        .join(Organization, User.organization_id == Organization.id)
+        .where(OnboardingToken.token_hash == token_hash)
+    )
+    row = result.one_or_none()
+    now = datetime.now(timezone.utc)
+    if (
+        row is None
+        or row[0].used_at is not None
+        or row[0].expires_at < now
+        or row[1].status != "pending"
+    ):
+        raise NotFoundError("Activation token is invalid or expired")
+    return row[2].slug
+
+
 async def list_employees(
     session: AsyncSession,
     *,
