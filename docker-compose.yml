@@ -18,6 +18,9 @@ services:
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_SENDER_EMAIL=${SMTP_USER:-}
       - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
+      - LESSON_IMAGE_STORAGE_PATH=/data/lesson-images
+    volumes:
+      - lesson_images:/data/lesson-images
     depends_on:
       postgres:
         condition: service_healthy
@@ -135,6 +138,7 @@ services:
         hard: 262144
 
 volumes:
+  lesson_images:
   postgres_data:
   redis_data:
   zookeeper_data:

@@ -92,7 +92,7 @@ def create_app() -> Litestar:
     # from authentication in jwt_auth still work without a token.
     openapi_config = OpenAPIConfig(
         title=settings.app_name,
-        version="1.0.0",
+        version="1.0.1",
         components=[
             Components(
                 security_schemes={

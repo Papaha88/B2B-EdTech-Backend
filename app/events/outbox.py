@@ -33,6 +33,7 @@ EVENT_TYPES = {
     "lesson.updated",
     "lesson.deleted",
     "lesson.published",
+    "lesson.image_uploaded",
     "assignment.created",
     "attempt.started",
     "attempt.answer_submitted",

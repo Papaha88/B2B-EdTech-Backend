@@ -11,11 +11,71 @@ from sqlalchemy.orm import selectinload
 
 from app.api.errors import ConflictError, NotFoundError, ValidationError
 from app.events.outbox import emit_event
-from app.lessons.models import Block, Course, Lesson, LessonVersion
+from app.lessons.models import Asset, Block, Course, Lesson, LessonVersion
+from app.lessons.storage import image_metadata, store_image
 from app.lessons.validation import estimate_duration, validate_block_payload
 from app.organizations.service import get_workspace_access, list_workspaces
 
 BLOCK_TYPES = {"text", "image", "video_link", "question_single", "definition_card"}
+
+
+async def upload_lesson_image(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    lesson_id: uuid.UUID,
+    content: bytes,
+) -> Asset:
+    lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
+    if lesson.organization_id != organization_id:
+        if lesson.workspace_id is None:
+            raise NotFoundError("Lesson not found")
+        await get_workspace_access(
+            session,
+            organization_id=organization_id,
+            workspace_id=lesson.workspace_id,
+            permission="can_write",
+        )
+
+    storage_key, mime_type, checksum = image_metadata(content)
+    await store_image(storage_key, content)
+    asset = Asset(
+        organization_id=organization_id,
+        storage_key=storage_key,
+        mime_type=mime_type,
+        size_bytes=len(content),
+        checksum=checksum,
+        uploaded_by=actor_id,
+    )
+    try:
+        session.add(asset)
+        await session.flush()
+        await emit_event(
+            session,
+            event_type="lesson.image_uploaded",
+            aggregate_type="lesson",
+            aggregate_id=lesson.id,
+            actor_id=actor_id,
+            organization_id=organization_id,
+            workspace_id=lesson.workspace_id,
+            payload={"asset_id": str(asset.id), "mime_type": mime_type, "size_bytes": len(content)},
+        )
+    except Exception:
+        from app.lessons.storage import delete_image
+
+        await delete_image(storage_key)
+        raise
+    return asset
+
+
+async def get_lesson_image(
+    session: AsyncSession, *, organization_id: uuid.UUID, asset_id: uuid.UUID
+) -> Asset:
+    asset = await session.get(Asset, asset_id)
+    if asset is None or asset.organization_id != organization_id:
+        raise NotFoundError("Image not found")
+    return asset
 
 
 async def _get_lesson_scoped(
