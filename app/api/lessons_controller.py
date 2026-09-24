@@ -26,6 +26,7 @@ from app.lessons.service import (
     add_block,
     create_lesson,
     delete_block,
+    delete_lesson,
     get_lesson,
     get_version,
     list_lessons,
@@ -40,6 +41,8 @@ from app.users.models import User
 def _lesson_dto(lesson: Lesson) -> LessonResponse:
     return LessonResponse(
         id=lesson.id,
+        course_id=lesson.course_id,
+        workspace_id=lesson.workspace_id,
         title=lesson.title,
         description=lesson.description,
         status=lesson.status,
@@ -90,9 +93,11 @@ class LessonsController(Controller):
             session,
             organization_id=user.organization_id,
             actor_id=user.id,
+            course_id=data.course_id,
             title=data.title,
             description=data.description,
             tags=data.tags,
+            workspace_id=data.workspace_id,
         )
         return _lesson_dto(lesson)
 
@@ -127,6 +132,21 @@ class LessonsController(Controller):
             fields=data.model_dump(exclude_unset=True),
         )
         return _lesson_dto(lesson)
+
+    @delete("/{lesson_id:uuid}")
+    async def remove(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> None:
+        await delete_lesson(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+        )
 
     @post("/{lesson_id:uuid}/blocks")
     async def add_block_endpoint(

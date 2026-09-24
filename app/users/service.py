@@ -323,6 +323,28 @@ async def update_employee(
     return user
 
 
+async def delete_employee(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    employee_id: uuid.UUID,
+) -> None:
+    user = await get_employee(session, organization_id=organization_id, employee_id=employee_id)
+    email = user.email
+    await session.delete(user)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="user.deleted",
+        aggregate_type="user",
+        aggregate_id=employee_id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        payload={"email": email},
+    )
+
+
 def parse_csv_content(
     content: bytes,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:

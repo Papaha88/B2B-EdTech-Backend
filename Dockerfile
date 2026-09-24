@@ -25,4 +25,4 @@ COPY alembic ./alembic
 ENV PATH="/app/.venv/bin:$PATH"
 
 # Run migrations and start the API by default
-CMD ["sh", "-c", "python -m alembic upgrade head && python -m uvicorn main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "python -m alembic upgrade heads && python -m uvicorn main:app --host 0.0.0.0 --port 8000"]

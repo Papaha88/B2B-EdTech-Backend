@@ -15,6 +15,7 @@ from app.events.publisher import publish_pending_events
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import get_session_factory
 from app.notifications.service import process_pending_emails
+from app.infrastructure.workers.notifications_consumer import notifications_consumer_loop
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +210,7 @@ async def run_workers() -> None:
     await asyncio.gather(
         outbox_publisher_loop(),
         email_worker_loop(),
+        notifications_consumer_loop(),
         csv_import_worker_loop(),
         analytics_consumer_loop(),
     )
