@@ -122,7 +122,11 @@ async def register_organization(
     session.add(admin)
     await session.flush()
 
-    subscription = Subscription(organization_id=organization.id, plan_code="free")
+    subscription = Subscription(
+        organization_id=organization.id,
+        plan_code="free",
+        status="active",
+    )
     session.add(subscription)
 
     await emit_event(

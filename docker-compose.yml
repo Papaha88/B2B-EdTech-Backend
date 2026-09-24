@@ -17,7 +17,7 @@ services:
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_SENDER_EMAIL=${SMTP_USER:-}
-      - JWT_SECRET=${JWT_SECRET:-dev-only-secret-change-me}
+      - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,7 +50,7 @@ services:
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_SENDER_EMAIL=${SMTP_USER:-}
-      - JWT_SECRET=${JWT_SECRET:-dev-only-secret-change-me}
+      - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
     depends_on:
       postgres:
         condition: service_healthy

@@ -34,7 +34,7 @@ class TestProductionSecretGuard:
 
     def test_default_secret_ok_in_local(self) -> None:
         settings = Settings(environment="local")
-        assert settings.jwt_secret.get_secret_value() == "dev-only-secret-change-me"
+        assert len(settings.jwt_secret.get_secret_value()) >= 32
 
 
 class TestPublicBaseUrl:
