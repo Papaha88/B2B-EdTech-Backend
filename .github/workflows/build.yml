@@ -11,4 +11,5 @@ jobs:
       image-name: b2b-edtech-backend
       deploy-app: edtech-backend
       dockerfile: Dockerfile
-    secrets: inherit
+    secrets:
+      IAC_REPO_PAT: ${{ secrets.IAC_REPO_PAT }}
