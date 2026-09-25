@@ -147,7 +147,8 @@ async def send_email(task: EmailTask) -> None:
             port=settings.smtp_port,
             username=settings.smtp_user or None,
             password=smtp_password or None,
-            start_tls=settings.smtp_use_tls,
+            use_tls=settings.smtp_use_tls,
+            start_tls=False,
         )
     except Exception as exc:
         logger.error(
