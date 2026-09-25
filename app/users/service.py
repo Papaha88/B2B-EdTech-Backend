@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AppError, ConflictError, NotFoundError, ValidationError
-from app.auth.security import hash_password, hash_token
+from app.auth.security import generate_onboarding_token, hash_password, hash_token
 from app.departments.models import Department
 from app.departments.service import (
     department_paths_map,
@@ -22,6 +22,7 @@ from app.departments.service import (
 )
 from app.events.outbox import emit_event
 from app.infrastructure.config import get_settings
+from app.notifications.service import encrypt_onboarding_token, enqueue_email
 from app.organizations.models import Organization
 from app.users.models import CsvImportError, CsvImportJob, OnboardingToken, User
 
@@ -50,7 +51,7 @@ async def invite_employee(
     department: str | None = None,
     department_id: uuid.UUID | None = None,
 ) -> tuple[User, str]:
-    """Create an active employee with the temporary default password.
+    """Create a pending employee and a one-time onboarding token.
 
     ``department_id`` is the canonical department binding; the legacy
     ``department`` string is treated as a path ('HQ/Engineering') and wins
@@ -98,6 +99,26 @@ async def invite_employee(
     session.add(user)
     await session.flush()
 
+    raw_token, token_hash = generate_onboarding_token()
+    settings = get_settings()
+    token = OnboardingToken(
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(hours=settings.onboarding_token_ttl_hours),
+    )
+    session.add(token)
+
+    await enqueue_email(
+        session,
+        recipient_email=email,
+        template="onboarding_invite",
+        payload={
+            "ttl_hours": settings.onboarding_token_ttl_hours,
+            "encrypted_token": encrypt_onboarding_token(raw_token),
+        },
+        organization_id=organization_id,
+    )
     await emit_event(
         session,
         event_type="user.invited",
@@ -106,9 +127,9 @@ async def invite_employee(
         actor_id=actor_id,
         organization_id=organization_id,
         department_id=resolved_department_id,
-        payload={"email": email, "status": "active"},
+        payload={"email": email},
     )
-    return user, ""
+    return user, raw_token
 
 
 async def activate_employee(
