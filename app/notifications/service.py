@@ -128,14 +128,36 @@ async def send_email(task: EmailTask) -> None:
     }[task.template]
     message.set_content(body)
 
-    await aiosmtplib.send(
-        message,
-        hostname=settings.smtp_host,
-        port=settings.smtp_port,
-        username=settings.smtp_user or None,
-        password=settings.smtp_password.get_secret_value() or None,
-        start_tls=settings.smtp_use_tls,
+    smtp_password = settings.smtp_password.get_secret_value()
+    logger.info(
+        "SMTP send starting: host=%s port=%s tls=%s user_configured=%s "
+        "password_configured=%s sender_email=%s sender_name=%s",
+        settings.smtp_host,
+        settings.smtp_port,
+        settings.smtp_use_tls,
+        bool(settings.smtp_user),
+        bool(smtp_password),
+        settings.smtp_sender_email,
+        settings.smtp_sender_name,
     )
+    try:
+        await aiosmtplib.send(
+            message,
+            hostname=settings.smtp_host,
+            port=settings.smtp_port,
+            username=settings.smtp_user or None,
+            password=smtp_password or None,
+            start_tls=settings.smtp_use_tls,
+        )
+    except Exception as exc:
+        logger.error(
+            "SMTP send failed: host=%s port=%s error_type=%s",
+            settings.smtp_host,
+            settings.smtp_port,
+            type(exc).__name__,
+        )
+        raise
+    logger.info("SMTP send completed: host=%s port=%s", settings.smtp_host, settings.smtp_port)
 
 
 async def process_pending_emails(
