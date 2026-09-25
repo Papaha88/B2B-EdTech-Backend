@@ -11,7 +11,7 @@ services:
       - CLICKHOUSE_HOST=clickhouse
       - CLICKHOUSE_PORT=9000
       - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=smtp.yandex.ru
+      - SMTP_HOST=smtp.yandex.com
       - SMTP_PORT=587
       - SMTP_USE_TLS=true
       - SMTP_USER=${SMTP_USER:-}
@@ -47,7 +47,7 @@ services:
       - CLICKHOUSE_HOST=clickhouse
       - CLICKHOUSE_PORT=9000
       - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=smtp.yandex.ru
+      - SMTP_HOST=smtp.yandex.com
       - SMTP_PORT=587
       - SMTP_USE_TLS=true
       - SMTP_USER=${SMTP_USER:-}
