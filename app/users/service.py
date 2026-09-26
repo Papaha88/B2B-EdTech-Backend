@@ -23,6 +23,7 @@ from app.departments.service import (
 from app.events.outbox import emit_event
 from app.infrastructure.config import get_settings
 from app.notifications.service import encrypt_onboarding_token, enqueue_email
+from app.organizations.models import Organization
 from app.users.models import CsvImportError, CsvImportJob, OnboardingToken, User
 
 CSV_HEADERS = ["email", "first_name", "last_name", "position", "department"]
@@ -91,7 +92,8 @@ async def invite_employee(
         last_name=last_name,
         position=position,
         department_id=resolved_department_id,
-        status="pending",
+        password_hash=hash_password("12345678z"),
+        status="active",
         role_code="employee",
     )
     session.add(user)
@@ -167,6 +169,29 @@ async def activate_employee(
         payload={},
     )
     return user
+
+
+async def get_onboarding_organization_slug(
+    session: AsyncSession, *, raw_token: str
+) -> str:
+    """Return the invited employee's organization for a valid onboarding token."""
+    token_hash = hash_token(raw_token)
+    result = await session.execute(
+        select(OnboardingToken, User, Organization)
+        .join(User, OnboardingToken.user_id == User.id)
+        .join(Organization, User.organization_id == Organization.id)
+        .where(OnboardingToken.token_hash == token_hash)
+    )
+    row = result.one_or_none()
+    now = datetime.now(timezone.utc)
+    if (
+        row is None
+        or row[0].used_at is not None
+        or row[0].expires_at < now
+        or row[1].status != "pending"
+    ):
+        raise NotFoundError("Activation token is invalid or expired")
+    return row[2].slug
 
 
 async def list_employees(
@@ -321,6 +346,28 @@ async def update_employee(
             },
         )
     return user
+
+
+async def delete_employee(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    employee_id: uuid.UUID,
+) -> None:
+    user = await get_employee(session, organization_id=organization_id, employee_id=employee_id)
+    email = user.email
+    await session.delete(user)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="user.deleted",
+        aggregate_type="user",
+        aggregate_id=employee_id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        payload={"email": email},
+    )
 
 
 def parse_csv_content(

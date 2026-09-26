@@ -20,8 +20,9 @@ from app.api.analytics_controller import (
     SubscriptionController,
 )
 from app.api.assignments_controller import AssignmentsController, AttemptsController
-from app.api.auth_controller import activate, login, refresh, register
+from app.api.auth_controller import activate, login, onboarding_organization, refresh, register
 from app.api.departments_controller import DepartmentsController
+from app.api.courses_controller import CoursesController
 from app.api.errors import AppError
 from app.api.exception_handlers import (
     app_error_handler,
@@ -30,6 +31,8 @@ from app.api.exception_handlers import (
 )
 from app.api.lessons_controller import LessonsController
 from app.api.users_controller import EmployeesController, MeController
+from app.api.workspaces_controller import WorkspacesController
+from app.api.catalog_controller import CatalogController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
@@ -89,7 +92,7 @@ def create_app() -> Litestar:
     # from authentication in jwt_auth still work without a token.
     openapi_config = OpenAPIConfig(
         title=settings.app_name,
-        version="1.0.0",
+        version="1.0.1",
         components=[
             Components(
                 security_schemes={
@@ -116,6 +119,7 @@ def create_app() -> Litestar:
         "/api/v1/auth/login",
         "/api/v1/auth/register",
         "/api/v1/auth/activate",
+        "/api/v1/auth/organization",
         "/api/v1/auth/refresh",
     )
 
@@ -133,10 +137,14 @@ def create_app() -> Litestar:
             register,
             login,
             activate,
+            onboarding_organization,
             refresh,
             MeController,
             EmployeesController,
             DepartmentsController,
+            WorkspacesController,
+            CatalogController,
+            CoursesController,
             LessonsController,
             AssignmentsController,
             AttemptsController,

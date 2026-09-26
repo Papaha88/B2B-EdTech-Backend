@@ -104,10 +104,29 @@ class Subscription(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     status: Mapped[str] = mapped_column(
         Enum("active", "past_due", "cancelled", name="subscription_status"),
-        default="active",
         nullable=False,
+        default="active",
     )
     started_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, nullable=False
+        DateTime(timezone=True), nullable=False, default=utcnow
     )
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class WorkspaceInvitation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "workspace_invitations"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    email: Mapped[str] = mapped_column(String(320), nullable=False, index=True)
+    invited_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    token: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
+    status: Mapped[str] = mapped_column(
+        Enum("pending", "accepted", "expired", name="workspace_invitation_status"),
+        default="pending",
+        nullable=False,
+        index=True,
+    )

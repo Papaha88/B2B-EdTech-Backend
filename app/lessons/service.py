@@ -5,25 +5,96 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.errors import ConflictError, NotFoundError, ValidationError
 from app.events.outbox import emit_event
-from app.lessons.models import Block, Lesson, LessonVersion
+from app.lessons.models import Asset, Block, Course, Lesson, LessonVersion
+from app.lessons.storage import image_metadata, store_image
 from app.lessons.validation import estimate_duration, validate_block_payload
+from app.organizations.service import get_workspace_access, list_workspaces
 
 BLOCK_TYPES = {"text", "image", "video_link", "question_single", "definition_card"}
+
+
+async def upload_lesson_image(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    lesson_id: uuid.UUID,
+    content: bytes,
+) -> Asset:
+    lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
+    if lesson.organization_id != organization_id:
+        if lesson.workspace_id is None:
+            raise NotFoundError("Lesson not found")
+        await get_workspace_access(
+            session,
+            organization_id=organization_id,
+            workspace_id=lesson.workspace_id,
+            permission="can_write",
+        )
+
+    storage_key, mime_type, checksum = image_metadata(content)
+    await store_image(storage_key, content)
+    asset = Asset(
+        organization_id=organization_id,
+        storage_key=storage_key,
+        mime_type=mime_type,
+        size_bytes=len(content),
+        checksum=checksum,
+        uploaded_by=actor_id,
+    )
+    try:
+        session.add(asset)
+        await session.flush()
+        await emit_event(
+            session,
+            event_type="lesson.image_uploaded",
+            aggregate_type="lesson",
+            aggregate_id=lesson.id,
+            actor_id=actor_id,
+            organization_id=organization_id,
+            workspace_id=lesson.workspace_id,
+            payload={"asset_id": str(asset.id), "mime_type": mime_type, "size_bytes": len(content)},
+        )
+    except Exception:
+        from app.lessons.storage import delete_image
+
+        await delete_image(storage_key)
+        raise
+    return asset
+
+
+async def get_lesson_image(
+    session: AsyncSession, *, organization_id: uuid.UUID, asset_id: uuid.UUID
+) -> Asset:
+    asset = await session.get(Asset, asset_id)
+    if asset is None or asset.organization_id != organization_id:
+        raise NotFoundError("Image not found")
+    return asset
 
 
 async def _get_lesson_scoped(
     session: AsyncSession, *, organization_id: uuid.UUID, lesson_id: uuid.UUID
 ) -> Lesson:
     lesson = await session.get(Lesson, lesson_id)
-    if lesson is None or lesson.organization_id != organization_id:
+    if lesson is None:
         raise NotFoundError("Lesson not found")
-    return lesson
+    if lesson.organization_id == organization_id:
+        return lesson
+    if lesson.workspace_id is not None:
+        await get_workspace_access(
+            session,
+            organization_id=organization_id,
+            workspace_id=lesson.workspace_id,
+            permission="can_read",
+        )
+        return lesson
+    raise NotFoundError("Lesson not found")
 
 
 async def _get_or_create_draft_version(session: AsyncSession, lesson: Lesson) -> LessonVersion:
@@ -80,12 +151,41 @@ async def create_lesson(
     *,
     organization_id: uuid.UUID,
     actor_id: uuid.UUID,
+    course_id: uuid.UUID,
     title: str,
     description: str | None = None,
     tags: list[str] | None = None,
+    workspace_id: uuid.UUID | None = None,
 ) -> Lesson:
+    course = await session.get(Course, course_id)
+    if course is None:
+        raise NotFoundError("Course not found")
+    if course.organization_id == organization_id:
+        pass
+    elif course.workspace_id is not None:
+        await get_workspace_access(
+            session,
+            organization_id=organization_id,
+            workspace_id=course.workspace_id,
+            permission="can_write",
+        )
+    else:
+        raise NotFoundError("Course not found")
+
+    if workspace_id is not None and course.workspace_id is not None and workspace_id != course.workspace_id:
+        raise NotFoundError("Course not found")
+    if workspace_id is not None:
+        await get_workspace_access(
+            session,
+            organization_id=organization_id,
+            workspace_id=workspace_id,
+            permission="can_write",
+        )
+
     lesson = Lesson(
         organization_id=organization_id,
+        workspace_id=course.workspace_id or workspace_id,
+        course_id=course_id,
         title=title,
         description=description,
         tags=[t.strip().lower() for t in (tags or []) if t.strip()],
@@ -110,7 +210,8 @@ async def create_lesson(
         aggregate_id=lesson.id,
         actor_id=actor_id,
         organization_id=organization_id,
-        payload={"title": title},
+        workspace_id=lesson.workspace_id,
+        payload={"title": title, "course_id": str(course_id)},
     )
     return lesson
 
@@ -124,7 +225,17 @@ async def list_lessons(
     include_drafts: bool = True,
 ) -> tuple[list[Lesson], int]:
     """List lessons in tenant context. Drafts are admin-only content (AC-04)."""
-    conditions = [Lesson.organization_id == organization_id]
+    visible_workspaces = await list_workspaces(session, organization_id=organization_id)
+    workspace_ids = [ws.id for ws in visible_workspaces]
+    if workspace_ids:
+        conditions = [
+            or_(
+                Lesson.organization_id == organization_id,
+                Lesson.workspace_id.in_(workspace_ids),
+            )
+        ]
+    else:
+        conditions = [Lesson.organization_id == organization_id]
     if not include_drafts:
         conditions.append(Lesson.status == "published")
     total_result = await session.execute(
@@ -177,6 +288,7 @@ async def update_lesson(
         aggregate_id=lesson.id,
         actor_id=actor_id,
         organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
         payload={"fields": sorted(k for k in fields if k in allowed)},
     )
     return lesson
@@ -219,6 +331,7 @@ async def add_block(
         aggregate_id=lesson.id,
         actor_id=actor_id,
         organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
         payload={"change": "block_added", "block_type": block_type},
     )
     return block
@@ -255,7 +368,31 @@ async def delete_block(
         aggregate_id=lesson.id,
         actor_id=actor_id,
         organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
         payload={"change": "block_deleted", "block_id": str(block_id)},
+    )
+
+
+async def delete_lesson(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    lesson_id: uuid.UUID,
+) -> None:
+    lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
+    title = lesson.title
+    await session.delete(lesson)
+    await session.flush()
+    await emit_event(
+        session,
+        event_type="lesson.deleted",
+        aggregate_type="lesson",
+        aggregate_id=lesson_id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
+        payload={"title": title},
     )
 
 
@@ -327,6 +464,7 @@ async def publish_lesson(
         aggregate_id=lesson.id,
         actor_id=actor_id,
         organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
         payload={"version_number": draft.version_number},
     )
     return draft

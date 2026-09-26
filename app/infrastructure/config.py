@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     csv_max_rows: int = 10_000
     csv_auto_create_departments: bool = True
 
+    # Lesson images
+    lesson_image_max_file_size_bytes: int = 5 * 1024 * 1024
+    lesson_image_storage_path: str = "uploads/lesson-images"
+
     # Department tree
     departments_max_depth: int = 10
     departments_max_per_org: int = 500

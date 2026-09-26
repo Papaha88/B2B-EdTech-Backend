@@ -27,9 +27,23 @@ TEMPLATES: dict[str, str] = {
         "{activation_url}\n\n"
         "If you did not expect this invitation, ignore this email."
     ),
+    "workspace_invite": (
+        "Hello!\n\n"
+        "You have been invited to join the workspace '{workspace_name}' on EdTech LMS.\n"
+        "Accept the invitation using this link (valid for {ttl_hours} hours):\n\n"
+        "{accept_url}\n\n"
+        "If you did not expect this invitation, ignore this email."
+    ),
     "assignment_created": (
         "Hello {first_name}!\n\n"
         "A new lesson \"{lesson_title}\" has been assigned to you.\n"
+        "Due: {due_at}\nRequired: {is_required}\n\n"
+        "Open your dashboard to start learning."
+    ),
+    "course_assigned": (
+        "Hello {first_name}!\n\n"
+        "The course \"{course_title}\" has been assigned to you. "
+        "It contains {lesson_count} published lessons.\n"
         "Due: {due_at}\nRequired: {is_required}\n\n"
         "Open your dashboard to start learning."
     ),
@@ -84,7 +98,7 @@ async def enqueue_email(
         aggregate_id=task.id,
         actor_id=None,
         organization_id=organization_id,
-        payload={"template": template, "recipient_email": recipient_email},
+        payload={"template": template, "recipient_email": recipient_email, "email_task_id": str(task.id)},
     )
     return task
 
@@ -109,20 +123,46 @@ async def send_email(task: EmailTask) -> None:
     message["Subject"] = {
         "onboarding_invite": "Activate your EdTech LMS account",
         "assignment_created": "New lesson assigned to you",
+        "course_assigned": "New course assigned to you",
+        "workspace_invite": "You are invited to join a workspace on EdTech LMS",
     }[task.template]
     message.set_content(body)
 
-    await aiosmtplib.send(
-        message,
-        hostname=settings.smtp_host,
-        port=settings.smtp_port,
-        username=settings.smtp_user or None,
-        password=settings.smtp_password.get_secret_value() or None,
-        start_tls=settings.smtp_use_tls,
+    smtp_password = settings.smtp_password.get_secret_value()
+    logger.info(
+        "SMTP send starting: host=%s port=%s tls=%s user_configured=%s "
+        "password_configured=%s sender_email=%s sender_name=%s",
+        settings.smtp_host,
+        settings.smtp_port,
+        settings.smtp_use_tls,
+        bool(settings.smtp_user),
+        bool(smtp_password),
+        settings.smtp_sender_email,
+        settings.smtp_sender_name,
     )
+    try:
+        await aiosmtplib.send(
+            message,
+            hostname=settings.smtp_host,
+            port=settings.smtp_port,
+            username=settings.smtp_user or None,
+            password=smtp_password or None,
+            start_tls=settings.smtp_use_tls,
+        )
+    except Exception as exc:
+        logger.error(
+            "SMTP send failed: host=%s port=%s error_type=%s",
+            settings.smtp_host,
+            settings.smtp_port,
+            type(exc).__name__,
+        )
+        raise
+    logger.info("SMTP send completed: host=%s port=%s", settings.smtp_host, settings.smtp_port)
 
 
-async def process_pending_emails(session: AsyncSession, *, limit: int = 20) -> int:
+async def process_pending_emails(
+    session: AsyncSession, *, limit: int = 20, task_id: Any | None = None
+) -> int:
     """Worker loop body: send pending emails, mark sent or record errors.
 
     Failed tasks are skipped for a backoff window before being retried.
@@ -131,11 +171,13 @@ async def process_pending_emails(session: AsyncSession, *, limit: int = 20) -> i
     from app.infrastructure.db.base import utcnow
 
     now = utcnow()
+    query = select(EmailTask).where(EmailTask.status == "pending")
+    if task_id is not None:
+        query = query.where(EmailTask.id == task_id)
     result = await session.execute(
-        select(EmailTask)
-        .where(EmailTask.status == "pending")
-        .order_by(EmailTask.created_at)
+        query.order_by(EmailTask.created_at)
         .limit(limit)
+        .with_for_update(skip_locked=True)
     )
     tasks = list(result.scalars())
     sent = 0

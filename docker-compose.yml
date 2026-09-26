@@ -11,10 +11,16 @@ services:
       - CLICKHOUSE_HOST=clickhouse
       - CLICKHOUSE_PORT=9000
       - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=mailhog
-      - SMTP_PORT=1025
-      - SMTP_SENDER_EMAIL=no-reply@edtech.local
-      - JWT_SECRET=${JWT_SECRET:-dev-only-secret-change-me}
+      - SMTP_HOST=smtp.yandex.com
+      - SMTP_PORT=587
+      - SMTP_USE_TLS=true
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_SENDER_EMAIL=${SMTP_USER:-}
+      - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
+      - LESSON_IMAGE_STORAGE_PATH=/data/lesson-images
+    volumes:
+      - lesson_images:/data/lesson-images
     depends_on:
       postgres:
         condition: service_healthy
@@ -23,8 +29,6 @@ services:
       kafka:
         condition: service_healthy
       clickhouse:
-        condition: service_started
-      mailhog:
         condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
@@ -43,10 +47,13 @@ services:
       - CLICKHOUSE_HOST=clickhouse
       - CLICKHOUSE_PORT=9000
       - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=mailhog
-      - SMTP_PORT=1025
-      - SMTP_SENDER_EMAIL=no-reply@edtech.local
-      - JWT_SECRET=${JWT_SECRET:-dev-only-secret-change-me}
+      - SMTP_HOST=smtp.yandex.com
+      - SMTP_PORT=587
+      - SMTP_USE_TLS=true
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_SENDER_EMAIL=${SMTP_USER:-}
+      - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
     depends_on:
       postgres:
         condition: service_healthy
@@ -130,13 +137,8 @@ services:
         soft: 262144
         hard: 262144
 
-  mailhog:
-    image: mailhog/mailhog:v1.0.1
-    ports:
-      - "1025:1025"   # SMTP
-      - "8025:8025"   # Web UI
-
 volumes:
+  lesson_images:
   postgres_data:
   redis_data:
   zookeeper_data:

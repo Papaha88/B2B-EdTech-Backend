@@ -6,6 +6,8 @@ import uuid
 from typing import Annotated
 
 from litestar import Controller, delete, get, patch, post
+from litestar.connection import Request
+from litestar.response import Response
 from litestar.di import Provide
 from litestar.params import Body, Parameter
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +17,7 @@ from app.api.dtos import (
     BlockResponse,
     CreateLessonRequest,
     LessonResponse,
+    LessonImageResponse,
     LessonVersionResponse,
     PaginatedLessons,
     UpdateLessonRequest,
@@ -26,13 +29,18 @@ from app.lessons.service import (
     add_block,
     create_lesson,
     delete_block,
+    delete_lesson,
     get_lesson,
+    get_lesson_image,
     get_version,
     list_lessons,
     list_versions,
     publish_lesson,
     update_lesson,
+    upload_lesson_image,
 )
+from app.infrastructure.config import get_settings
+from app.lessons.storage import read_image
 from app.lessons.validation import strip_correct_answers
 from app.users.models import User
 
@@ -40,6 +48,8 @@ from app.users.models import User
 def _lesson_dto(lesson: Lesson) -> LessonResponse:
     return LessonResponse(
         id=lesson.id,
+        course_id=lesson.course_id,
+        workspace_id=lesson.workspace_id,
         title=lesson.title,
         description=lesson.description,
         status=lesson.status,
@@ -90,9 +100,11 @@ class LessonsController(Controller):
             session,
             organization_id=user.organization_id,
             actor_id=user.id,
+            course_id=data.course_id,
             title=data.title,
             description=data.description,
             tags=data.tags,
+            workspace_id=data.workspace_id,
         )
         return _lesson_dto(lesson)
 
@@ -128,6 +140,21 @@ class LessonsController(Controller):
         )
         return _lesson_dto(lesson)
 
+    @delete("/{lesson_id:uuid}")
+    async def remove(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> None:
+        await delete_lesson(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+        )
+
     @post("/{lesson_id:uuid}/blocks")
     async def add_block_endpoint(
         self,
@@ -146,6 +173,64 @@ class LessonsController(Controller):
             payload=data.payload,
         )
         return BlockResponse.model_validate(block, from_attributes=True)
+
+    @post("/{lesson_id:uuid}/images")
+    async def upload_image(
+        self,
+        request: Request,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        _admin: None = None,
+    ) -> LessonImageResponse:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            from app.api.errors import ValidationError
+
+            raise ValidationError(
+                "Image file is required", errors=[{"field": "file", "code": "FILE_REQUIRED"}]
+            )
+        content = await upload.read(get_settings().lesson_image_max_file_size_bytes + 1)
+        if not content:
+            from app.api.errors import ValidationError
+
+            raise ValidationError(
+                "Image file is empty", errors=[{"field": "file", "code": "EMPTY_FILE"}]
+            )
+        if len(content) > get_settings().lesson_image_max_file_size_bytes:
+            from app.api.errors import ValidationError
+
+            raise ValidationError(
+                "Image file is too large", errors=[{"field": "file", "code": "FILE_TOO_LARGE"}]
+            )
+        asset = await upload_lesson_image(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            lesson_id=lesson_id,
+            content=content,
+        )
+        return LessonImageResponse(
+            id=asset.id,
+            mime_type=asset.mime_type,
+            size_bytes=asset.size_bytes,
+            checksum=asset.checksum,
+            url=f"/api/v1/lessons/images/{asset.id}",
+        )
+
+    @get("/images/{asset_id:uuid}")
+    async def get_image(
+        self, session: AsyncSession, asset_id: uuid.UUID, user: User
+    ) -> Response[bytes]:
+        asset = await get_lesson_image(
+            session, organization_id=user.organization_id, asset_id=asset_id
+        )
+        return Response(
+            content=await read_image(asset.storage_key),
+            media_type=asset.mime_type,
+            headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
 
     @delete("/{lesson_id:uuid}/blocks/{block_id:uuid}")
     async def remove_block(
