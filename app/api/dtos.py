@@ -99,6 +99,7 @@ class WorkspaceMemberResponse(BaseModel):
     id: uuid.UUID
     workspace_id: uuid.UUID
     organization_id: uuid.UUID
+    organization_name: str
     can_read: bool
     can_write: bool
     can_assign: bool

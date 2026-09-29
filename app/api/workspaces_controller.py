@@ -24,6 +24,7 @@ from app.organizations.service import (
     add_organization_to_workspace,
     create_workspace,
     delete_workspace,
+    get_organization,
     list_workspaces,
     list_workspace_members,
     invite_organization_by_email,
@@ -95,7 +96,12 @@ class WorkspacesController(Controller):
             organization_id=user.organization_id,
             workspace_id=workspace_id,
         )
-        return [WorkspaceMemberResponse.model_validate(m, from_attributes=True) for m in members]
+        return [
+            WorkspaceMemberResponse.model_validate(
+                {**member.__dict__, "organization_name": organization_name}
+            )
+            for member, organization_name in members
+        ]
 
     @post("/{workspace_id:uuid}/members")
     async def add_member(
@@ -116,7 +122,10 @@ class WorkspacesController(Controller):
             can_write=data.can_write,
             can_assign=data.can_assign,
         )
-        return WorkspaceMemberResponse.model_validate(member, from_attributes=True)
+        organization = await get_organization(session, member.organization_id)
+        return WorkspaceMemberResponse.model_validate(
+            {**member.__dict__, "organization_name": organization.name}
+        )
 
     @post("/{workspace_id:uuid}/invite")
     async def invite_by_email(

@@ -263,12 +263,14 @@ async def list_workspace_members(
     *,
     organization_id: uuid.UUID,
     workspace_id: uuid.UUID,
-) -> list[WorkspaceMember]:
+) -> list[tuple[WorkspaceMember, str]]:
     await get_workspace_access(session, organization_id=organization_id, workspace_id=workspace_id)
     result = await session.execute(
-        select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id)
+        select(WorkspaceMember, Organization.name)
+        .join(Organization, Organization.id == WorkspaceMember.organization_id)
+        .where(WorkspaceMember.workspace_id == workspace_id)
     )
-    return list(result.scalars().all())
+    return list(result.all())
 
 
 async def add_organization_to_workspace(
