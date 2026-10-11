@@ -115,10 +115,14 @@ async def invite_employee(
         template="onboarding_invite",
         payload={
             "ttl_hours": settings.onboarding_token_ttl_hours,
+            "employee_first_name": user.first_name,
+            "organization_name": (await session.get(Organization, organization_id)).name,
             "encrypted_token": encrypt_onboarding_token(raw_token),
         },
         organization_id=organization_id,
     )
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="user.invited", target_type="user", target_id=user.id, changes={"status": user.status, "department_id": str(resolved_department_id) if resolved_department_id else None})
     await emit_event(
         session,
         event_type="user.invited",
@@ -159,6 +163,8 @@ async def activate_employee(
     user.status = "active"
     user.password_hash = hash_password(password)
 
+    from app.audit.service import record_action
+    await record_action(session, organization_id=user.organization_id, actor_id=user.id, action="user.activated", target_type="user", target_id=user.id, changes={"status": user.status})
     await emit_event(
         session,
         event_type="user.activated",
@@ -321,6 +327,11 @@ async def update_employee(
             updated_fields.append("department_id")
 
     if updated_fields:
+        from app.audit.service import record_action
+        safe_changes = {key: getattr(user, key) for key in updated_fields if key in {"status"}}
+        if department_changed:
+            safe_changes["department_id"] = str(getattr(user, "department_id", None)) if getattr(user, "department_id", None) else None
+        await record_action(session, organization_id=organization_id, actor_id=actor_id, action="user.updated", target_type="user", target_id=user.id, changes=safe_changes)
         await emit_event(
             session,
             event_type="user.updated",
@@ -342,7 +353,7 @@ async def update_employee(
             department_id=user.department_id,
             payload={
                 "old_department_id": str(old_department_id) if old_department_id else None,
-                "new_department_id": str(user.department_id) if user.department_id else None,
+                "new_department_id": str(getattr(user, "department_id", None)) if getattr(user, "department_id", None) else None,
             },
         )
     return user
@@ -359,6 +370,8 @@ async def delete_employee(
     email = user.email
     await session.delete(user)
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="user.deleted", target_type="user", target_id=employee_id, changes={"department_id": str(getattr(user, "department_id", None)) if getattr(user, "department_id", None) else None})
     await emit_event(
         session,
         event_type="user.deleted",
@@ -473,6 +486,8 @@ async def create_csv_import_job(
     )
     session.add(job)
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="csv_import.started", target_type="csv_import_job", target_id=job.id, changes={"status": job.status})
     await emit_event(
         session,
         event_type="csv_import.started",
@@ -594,6 +609,8 @@ async def process_csv_import_job(
                 error_message=exc.detail[:255],
             )
         )
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=None, actor_type="system", action="csv_import.completed", target_type="csv_import_job", target_id=job.id, changes={"status": job.status}, metadata={"created_rows": job.created_rows, "skipped_rows": job.skipped_rows, "error_rows": job.error_rows})
     await emit_event(
         session,
         event_type="csv_import.completed",

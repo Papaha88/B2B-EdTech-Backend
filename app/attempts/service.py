@@ -86,7 +86,7 @@ async def _load_attempt_context(
     attempt_id: uuid.UUID,
     actor_is_admin: bool = False,
 ) -> tuple[Attempt, Assignment, list[Block]]:
-    attempt = await session.get(Attempt, attempt_id)
+    attempt = (await session.execute(select(Attempt).where(Attempt.id == attempt_id).with_for_update())).scalar_one_or_none()
     if attempt is None:
         raise NotFoundError("Attempt not found")
     assignment = await session.get(Assignment, attempt.assignment_id)
@@ -167,6 +167,8 @@ async def submit_answer(
     )
     existing_answer = existing.scalar_one_or_none()
     if existing_answer is not None:
+        if existing_answer.block_id != block_id or existing_answer.answer_payload != answer_payload:
+            raise ConflictError("Idempotency key was already used for a different answer")
         return {
             "answer_id": str(existing_answer.id),
             "is_correct": existing_answer.is_correct,
@@ -190,12 +192,26 @@ async def submit_answer(
     if block.type == "question_single":
         selected = answer_payload.get("option_key")
         options = block.payload.get("options", {})
-        if selected not in options:
-            raise ValidationError(
-                "Answer must be one of the option keys",
-                errors=[{"field": "option_key", "code": "INVALID_OPTION_KEY"}],
-            )
+        if set(answer_payload) != {"option_key"} or not isinstance(selected, str) or selected not in options:
+            raise ValidationError("Answer must be one of the option keys", errors=[{"field": "option_key", "code": "INVALID_OPTION_KEY"}])
         is_correct = selected == block.payload.get("correct_option_key")
+    elif block.type == "question_multiple":
+        selected = answer_payload.get("option_keys")
+        options = block.payload.get("options", {})
+        if not isinstance(selected, list) or not selected or not all(isinstance(key, str) for key in selected) or len(selected) != len(set(selected)) or not set(selected).issubset(options) or set(answer_payload) != {"option_keys"}:
+            raise ValidationError("Answer must contain unique valid option keys", errors=[{"field": "option_keys", "code": "INVALID_OPTION_KEYS"}])
+        is_correct = set(selected) == set(block.payload.get("correct_option_keys", []))
+    elif block.type == "question_matching":
+        pairs = answer_payload.get("pairs")
+        left = {item["key"] for item in block.payload.get("left_items", [])}
+        right = {item["key"] for item in block.payload.get("right_items", [])}
+        if not isinstance(pairs, list) or len(pairs) != len(left) or set(answer_payload) != {"pairs"}:
+            raise ValidationError("Answer must provide every matching pair", errors=[{"field": "pairs", "code": "INVALID_PAIRS"}])
+        if not all(isinstance(p, dict) and set(p) == {"left_key", "right_key"} and isinstance(p["left_key"], str) and isinstance(p["right_key"], str) and p["left_key"] in left and p["right_key"] in right for p in pairs):
+            raise ValidationError("Answer contains invalid pair keys", errors=[{"field": "pairs", "code": "INVALID_PAIRS"}])
+        if len({p["left_key"] for p in pairs}) != len(left) or len({p["right_key"] for p in pairs}) != len(right):
+            raise ValidationError("Each matching item must be used exactly once", errors=[{"field": "pairs", "code": "DUPLICATE_PAIR_ITEMS"}])
+        is_correct = {p["left_key"]: p["right_key"] for p in pairs} == block.payload.get("correct_pairs")
 
     answer = AttemptAnswer(
         attempt_id=attempt_id,

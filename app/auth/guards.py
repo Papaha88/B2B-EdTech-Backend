@@ -10,13 +10,14 @@ from __future__ import annotations
 import uuid
 
 from litestar import Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AuthenticationError, AuthorizationError
 from app.assignments.models import Assignment, Attempt
 from app.auth.jwt_auth import AuthContext
 from app.lessons.models import Lesson
-from app.users.models import User
+from app.users.models import User, UserRoleAssignment
 
 
 async def get_current_user(session: AsyncSession, auth: AuthContext) -> User:
@@ -37,7 +38,7 @@ def require_roles(*roles: str):
     therefore executes before this checker.
     """
 
-    async def checker(user: User) -> None:
+    async def checker(user: User, session: AsyncSession) -> None:
         if user.role_code not in roles:
             raise AuthorizationError("Insufficient permissions")
 
@@ -45,6 +46,26 @@ def require_roles(*roles: str):
 
 
 require_admin = require_roles("admin")
+require_template_manager = require_roles("admin")
+
+
+def require_permissions(*permissions: str):
+    async def checker(user: User, session: AsyncSession) -> None:
+        if user.role_code == "admin":
+            return
+        from app.auth.permissions import ROLE_PERMISSIONS
+        if (department_id is None and workspace_id is None
+                and set(ROLE_PERMISSIONS.get(user.role_code, set())).intersection(permissions)):
+            return
+        result = await session.execute(select(UserRoleAssignment.permissions, UserRoleAssignment.role_code, UserRoleAssignment.department_id, UserRoleAssignment.workspace_id).where(UserRoleAssignment.organization_id == user.organization_id, UserRoleAssignment.user_id == user.id))
+        grants = list(result)
+        if not any((set(grant_permissions) | ROLE_PERMISSIONS.get(role_code, set())).intersection(permissions) and department_id is None and workspace_id is None for grant_permissions, role_code, department_id, workspace_id in grants):
+            raise AuthorizationError("Insufficient permissions")
+    return checker
+
+
+require_notification_template_management = require_permissions("notification_templates:manage")
+require_content_manager = require_permissions("lessons:manage", "courses:manage", "lessons:publish")
 require_employee_or_admin = require_roles("employee", "admin")
 
 
@@ -103,3 +124,5 @@ async def get_attempt_scoped(
     if employee_id is not None and attempt.employee_id != employee_id:
         raise NotFoundError("Attempt not found")
     return attempt
+
+require_content_manager = require_permissions('lessons:manage', 'courses:manage', 'lessons:publish')

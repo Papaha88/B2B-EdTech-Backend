@@ -30,6 +30,7 @@ from app.api.exception_handlers import (
     internal_error_handler,
 )
 from app.api.lessons_controller import LessonsController
+from app.api.expansion_controller import AuditController, NotificationTemplatesController, UserRolesController
 from app.api.users_controller import EmployeesController, MeController
 from app.api.workspaces_controller import WorkspacesController
 from app.api.catalog_controller import CatalogController
@@ -54,9 +55,17 @@ def _request_id_middleware(app: Any) -> Any:
 
     class RequestIdMiddleware(AbstractMiddleware):
         async def __call__(self, scope, receive, send):
-            if scope["type"] == "http":
-                scope["request_id"] = str(uuid.uuid4())
-            await self.app(scope, receive, send)
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            request_id = str(uuid.uuid4())
+            scope["request_id"] = request_id
+            from app.audit.service import set_request_id, reset_request_id
+            token = set_request_id(request_id)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                reset_request_id(token)
 
     return RequestIdMiddleware(app)
 
@@ -146,6 +155,9 @@ def create_app() -> Litestar:
             CatalogController,
             CoursesController,
             LessonsController,
+            NotificationTemplatesController,
+            UserRolesController,
+            AuditController,
             AssignmentsController,
             AttemptsController,
             DashboardController,

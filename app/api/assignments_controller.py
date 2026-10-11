@@ -10,6 +10,7 @@ from litestar.di import Provide
 from litestar.params import Body, Parameter
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.errors import NotFoundError
 from app.api.dtos import (
     AnswerRequest,
     AnswerResponse,
@@ -19,6 +20,7 @@ from app.api.dtos import (
     NextBlockResponse,
     PaginatedAssignments,
 )
+from app.lessons.models import Course, Lesson
 from app.assignments.service import (
     create_assignments,
     get_assignment,
@@ -31,6 +33,7 @@ from app.attempts.service import (
     submit_answer,
 )
 from app.auth.guards import load_user, require_admin
+from app.auth.permissions import check_permission, effective_roles
 from app.infrastructure.db.engine import get_db_session
 from app.users.models import User
 
@@ -40,7 +43,6 @@ class AssignmentsController(Controller):
     dependencies = {
         "session": Provide(get_db_session),
         "user": Provide(load_user),
-        "_admin": Provide(require_admin),
     }
     tags = ["assignments"]
 
@@ -52,15 +54,31 @@ class AssignmentsController(Controller):
         employee_id: Annotated[uuid.UUID | None, Parameter()] = None,
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
         offset: Annotated[int, Parameter(ge=0)] = 0,
+        department_id: Annotated[uuid.UUID | None, Parameter()] = None,
+        workspace_id: Annotated[uuid.UUID | None, Parameter()] = None,
     ) -> PaginatedAssignments:
-        # Employees always see only their own assignments
-        target_employee = employee_id if user.role_code == "admin" else user.id
+        roles = await effective_roles(session, user)
+        scoped_roles = {"department_manager", "observer"}.intersection(roles)
+        target_employee = employee_id if "admin" in roles else (None if scoped_roles else user.id)
+        if "admin" not in roles and scoped_roles:
+            if "department_manager" in roles and department_id is not None:
+                await check_permission(session, user, "assignments:read:department", department_id=department_id)
+            elif "observer" in roles:
+                if workspace_id is None:
+                    from app.api.errors import AuthorizationError
+                    raise AuthorizationError("A workspace scope is required")
+                await check_permission(session, user, "assignments:read", workspace_id=workspace_id)
+            else:
+                from app.api.errors import AuthorizationError
+                raise AuthorizationError("A department or workspace scope is required")
         assignments, total = await list_assignments(
             session,
             organization_id=user.organization_id,
             employee_id=target_employee,
             limit=limit,
             offset=offset,
+            department_id=department_id if "admin" not in roles and "department_manager" in roles else None,
+            workspace_id=workspace_id if "admin" not in roles and "observer" in roles else None,
         )
         return PaginatedAssignments(
             items=[AssignmentResponse.model_validate(a, from_attributes=True) for a in assignments],
@@ -75,8 +93,25 @@ class AssignmentsController(Controller):
         session: AsyncSession,
         user: User,
         data: Annotated[CreateAssignmentRequest, Body()],
-        _admin: None = None,
     ) -> list[AssignmentResponse]:
+        roles = await effective_roles(session, user)
+        if "admin" not in roles:
+            if not data.department_ids or data.employee_ids:
+                from app.api.errors import AuthorizationError
+                raise AuthorizationError("Delegated assignment creation requires department targets")
+            assignment_workspace_id = None
+            if data.lesson_id is not None:
+                lesson = await session.get(Lesson, data.lesson_id)
+                if lesson is None or lesson.organization_id != user.organization_id:
+                    raise NotFoundError("Lesson not found")
+                assignment_workspace_id = lesson.workspace_id
+            elif data.course_id is not None:
+                course = await session.get(Course, data.course_id)
+                if course is None or course.organization_id != user.organization_id:
+                    raise NotFoundError("Course not found")
+                assignment_workspace_id = course.workspace_id
+            for department_id in data.department_ids:
+                await check_permission(session, user, "assignments:create:department", department_id=department_id, workspace_id=assignment_workspace_id)
         created = await create_assignments(
             session,
             organization_id=user.organization_id,
@@ -97,12 +132,15 @@ class AssignmentsController(Controller):
         assignment_id: uuid.UUID,
         user: User,
     ) -> AssignmentResponse:
-        assignment = await get_assignment(
-            session,
-            organization_id=user.organization_id,
-            assignment_id=assignment_id,
-            employee_id=None if user.role_code == "admin" else user.id,
-        )
+        roles = await effective_roles(session, user)
+        if "admin" in roles:
+            employee_filter = None
+        elif "employee" in roles:
+            employee_filter = user.id
+        else:
+            from app.api.errors import AuthorizationError
+            raise AuthorizationError("Use the scoped assignments list")
+        assignment = await get_assignment(session, organization_id=user.organization_id, assignment_id=assignment_id, employee_id=employee_filter)
         return AssignmentResponse.model_validate(assignment, from_attributes=True)
 
     @post("/{assignment_id:uuid}/attempts")

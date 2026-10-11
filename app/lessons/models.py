@@ -76,6 +76,7 @@ class LessonVersion(UUIDPrimaryKeyMixin, Base):
         UUID(as_uuid=True), ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False, index=True
     )
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    draft_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(
         Enum("draft", "published", name="lesson_version_status"),
         default="draft",
@@ -115,6 +116,8 @@ class Block(UUIDPrimaryKeyMixin, Base):
             "image",
             "video_link",
             "question_single",
+            "question_multiple",
+            "question_matching",
             "definition_card",
             name="block_type",
         ),

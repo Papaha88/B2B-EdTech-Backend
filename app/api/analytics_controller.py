@@ -26,6 +26,7 @@ from app.api.dtos import (
     SubscriptionResponse,
 )
 from app.auth.guards import load_user, require_admin
+from app.auth.permissions import check_permission, effective_roles
 from app.infrastructure.db.engine import get_db_session
 from app.subscriptions.service import get_subscription, list_plans
 from app.users.models import User
@@ -36,7 +37,6 @@ class DashboardController(Controller):
     dependencies = {
         "session": Provide(get_db_session),
         "user": Provide(load_user),
-        "_admin": Provide(require_admin),
     }
     tags = ["dashboard"]
 
@@ -58,8 +58,9 @@ class DashboardController(Controller):
 
     @get("/admin")
     async def admin(
-        self, session: AsyncSession, user: User, _admin: None = None
+        self, session: AsyncSession, user: User
     ) -> AdminDashboardResponse:
+        await require_admin(user, session)
         data = await admin_dashboard(session, organization_id=user.organization_id)
         return AdminDashboardResponse(**data)
 
@@ -69,25 +70,25 @@ class AnalyticsController(Controller):
     dependencies = {
         "session": Provide(get_db_session),
         "user": Provide(load_user),
-        "_admin": Provide(require_admin),
     }
     tags = ["analytics"]
 
     @get("/lessons/{lesson_id:uuid}")
     async def lesson(
-        self, session: AsyncSession, lesson_id: uuid.UUID, user: User, _admin: None = None
+        self, session: AsyncSession, lesson_id: uuid.UUID, user: User
     ) -> dict:
-        return await lesson_analytics(
-            session, organization_id=user.organization_id, lesson_id=lesson_id
-        )
+        await require_admin(user, session)
+        return await lesson_analytics(session, organization_id=user.organization_id, lesson_id=lesson_id)
 
     @get("/departments")
-    async def departments(
-        self, session: AsyncSession, user: User, _admin: None = None
-    ) -> dict:
-        return await departments_rollup(
-            session, organization_id=user.organization_id
-        )
+    async def departments(self, session: AsyncSession, user: User, department_id: uuid.UUID | None = None) -> dict:
+        if user.role_code == "admin":
+            return await departments_rollup(session, organization_id=user.organization_id)
+        if department_id is None:
+            from app.api.errors import AuthorizationError
+            raise AuthorizationError("A department scope is required")
+        await check_permission(session, user, "analytics:read:department", department_id=department_id)
+        return await department_rollup(session, organization_id=user.organization_id, department_id=department_id)
 
     @get("/departments/{department_id:uuid}")
     async def department(
@@ -95,21 +96,21 @@ class AnalyticsController(Controller):
         session: AsyncSession,
         department_id: uuid.UUID,
         user: User,
-        _admin: None = None,
     ) -> dict:
-        return await department_rollup(
-            session,
-            organization_id=user.organization_id,
-            department_id=department_id,
-        )
+        if user.role_code != "admin":
+            await check_permission(session, user, "analytics:read:department", department_id=department_id)
+        return await department_rollup(session, organization_id=user.organization_id, department_id=department_id)
 
     @get("/employees/export")
     async def export(
-        self, session: AsyncSession, user: User, _admin: None = None
+        self, session: AsyncSession, user: User
     ) -> Response:
+        await require_admin(user, session)
         csv_content = await employees_report_csv(
             session, organization_id=user.organization_id
         )
+        from app.audit.service import record_action
+        await record_action(session, organization_id=user.organization_id, actor_id=user.id, action="data.exported", target_type="employee_report", target_id=user.organization_id)
         return Response(
             content=csv_content,
             media_type="text/csv",
@@ -132,6 +133,10 @@ class LeaderboardController(Controller):
         user: User,
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
     ) -> list[LeaderboardEntry]:
+        roles = await effective_roles(session, user)
+        if "admin" not in roles and user.role_code != "employee":
+            from app.api.errors import AuthorizationError
+            raise AuthorizationError("Leaderboard access is not granted")
         entries = await leaderboard(
             session, organization_id=user.organization_id, limit=limit
         )
@@ -149,7 +154,7 @@ class SubscriptionController(Controller):
 
     @get()
     async def current(
-        self, session: AsyncSession, user: User, _admin: None = None
+        self, session: AsyncSession, user: User
     ) -> SubscriptionResponse:
         data = await get_subscription(
             session, organization_id=user.organization_id, actor_id=user.id

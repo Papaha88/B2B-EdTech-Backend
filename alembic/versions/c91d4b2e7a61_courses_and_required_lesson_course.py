@@ -6,7 +6,7 @@ Create Date: 2026-09-23
 """
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import op, context
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
@@ -36,6 +36,8 @@ def upgrade() -> None:
         "fk_lessons_course_id_courses", "lessons", "courses", ["course_id"], ["id"], ondelete="RESTRICT"
     )
     op.create_index("ix_lessons_course_id", "lessons", ["course_id"])
+    if context.is_offline_mode():
+        return
     connection = op.get_bind()
     lessons = connection.execute(sa.text("SELECT id, organization_id, title, description, created_by FROM lessons WHERE course_id IS NULL")).mappings()
     for lesson in lessons:

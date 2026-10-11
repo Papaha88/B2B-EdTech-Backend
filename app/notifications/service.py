@@ -80,11 +80,35 @@ async def enqueue_email(
 ) -> EmailTask:
     if template not in TEMPLATES:
         raise ValueError(f"Unknown email template: {template}")
+    snapshot = None
+    if organization_id is not None and template in {"onboarding_invite", "assignment_created"}:
+        from app.notifications.templates import DEFAULTS
+        from app.notifications.models import NotificationTemplate
+        from sqlalchemy import select
+        override = (await session.execute(select(NotificationTemplate).where(NotificationTemplate.organization_id == organization_id, NotificationTemplate.template_key == template))).scalar_one_or_none()
+        if override is not None and not override.enabled:
+            task = EmailTask(organization_id=organization_id, recipient_email=recipient_email, template=template, payload={"suppressed": True, "template_version": override.version}, status="suppressed")
+            session.add(task)
+            await session.flush()
+            return task
+        default_subject, default_body = DEFAULTS[template]
+        values = {key: str(value) for key, value in payload.items() if key != "encrypted_token"}
+        if "employee_first_name" not in values and "first_name" in values:
+            values["employee_first_name"] = values["first_name"]
+        if template == "onboarding_invite":
+            values["activation_url"] = "{{ activation_url }}"
+        snapshot = {
+            "subject_template": override.subject_template if override else default_subject,
+            "body_text_template": override.body_text_template if override else default_body,
+            "body_html_template": override.body_html_template if override else None,
+            "values": values,
+            "version": override.version if override else 0,
+        }
     task = EmailTask(
         organization_id=organization_id,
         recipient_email=recipient_email,
         template=template,
-        payload=payload,
+        payload={**payload, "_template_snapshot": snapshot} if snapshot else payload,
     )
     session.add(task)
     await session.flush()
@@ -116,17 +140,31 @@ async def send_email(task: EmailTask) -> None:
             + "/api/v1/auth/activate?token="
             + decrypt_onboarding_token(encrypted_token)
         )
-    body = TEMPLATES[task.template].format(**payload)
+    snapshot = payload.pop("_template_snapshot", None)
+    if snapshot:
+        from app.notifications.templates import render
+        values = dict(snapshot["values"])
+        values.update(payload)
+        values["activation_url"] = payload.get("activation_url", values.get("activation_url", ""))
+        body = render(snapshot["body_text_template"], values)
+    else:
+        body = TEMPLATES[task.template].format(**payload)
     message = EmailMessage()
     message["From"] = f"{settings.smtp_sender_name} <{settings.smtp_sender_email}>"
     message["To"] = task.recipient_email
-    message["Subject"] = {
+    subject = render(snapshot["subject_template"], values) if snapshot else {
         "onboarding_invite": "Activate your EdTech LMS account",
         "assignment_created": "New lesson assigned to you",
         "course_assigned": "New course assigned to you",
         "workspace_invite": "You are invited to join a workspace on EdTech LMS",
     }[task.template]
+    if "\r" in subject or "\n" in subject:
+        raise ValueError("Rendered email subject contains invalid line breaks")
+    message["Subject"] = subject
     message.set_content(body)
+    if snapshot and snapshot.get("body_html_template"):
+        from app.notifications.templates import render_html
+        message.add_alternative(render_html(snapshot["body_html_template"], values), subtype="html")
 
     smtp_password = settings.smtp_password.get_secret_value()
     logger.info(

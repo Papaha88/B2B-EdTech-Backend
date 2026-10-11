@@ -129,6 +129,8 @@ async def register_organization(
     )
     session.add(subscription)
 
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization.id, actor_id=admin.id, action="organization.created", target_type="organization", target_id=organization.id, workspace_id=workspace.id, changes={"name": organization.name})
     await emit_event(
         session,
         event_type="organization.created",
@@ -220,6 +222,8 @@ async def create_workspace(
             can_assign=True,
         )
     )
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="workspace.created", target_type="workspace", target_id=workspace.id, workspace_id=workspace.id, changes={"name": workspace.name})
     await emit_event(
         session,
         event_type="workspace.created",
@@ -246,6 +250,8 @@ async def delete_workspace(
     name = workspace.name
     await session.delete(workspace)
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="workspace.deleted", target_type="workspace", target_id=workspace_id, workspace_id=workspace_id, changes={"name": name})
     await emit_event(
         session,
         event_type="workspace.deleted",
@@ -299,9 +305,12 @@ async def add_organization_to_workspace(
     )
     member = existing.scalar_one_or_none()
     if member is not None:
+        before = {"can_read": member.can_read, "can_write": member.can_write, "can_assign": member.can_assign}
         member.can_read = can_read
         member.can_write = can_write
         member.can_assign = can_assign
+        from app.audit.service import record_action
+        await record_action(session, organization_id=organization_id, actor_id=actor_id, action="workspace.member_updated", target_type="workspace_member", target_id=member.id, workspace_id=workspace_id, metadata={"target_organization_id": str(target_organization_id), "before": before, "after": {"can_read": can_read, "can_write": can_write, "can_assign": can_assign}})
         await emit_event(
             session,
             event_type="workspace.member_updated",
@@ -328,6 +337,8 @@ async def add_organization_to_workspace(
     )
     session.add(member)
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="workspace.member_added", target_type="workspace_member", target_id=member.id, workspace_id=workspace_id, metadata={"target_organization_id": str(target_organization_id), "can_read": can_read, "can_write": can_write, "can_assign": can_assign})
     await emit_event(
         session,
         event_type="workspace.member_added",

@@ -302,8 +302,25 @@ class UpdateLessonRequest(BaseModel):
     tags: list[str] | None = Field(default=None, max_length=20)
 
 
+class AssignRoleRequest(BaseModel):
+    role_code: Literal["admin", "employee", "methodist", "department_manager", "observer"]
+    department_id: uuid.UUID | None = None
+    workspace_id: uuid.UUID | None = None
+    permissions: list[str] = Field(default_factory=list, max_length=32)
+
+
+class BlockOrderRequest(BaseModel):
+    block_ids: list[uuid.UUID] = Field(min_length=0, max_length=500)
+    expected_version: int = Field(ge=1)
+
+
+class BlockOrderResponse(BaseModel):
+    blocks: list["BlockResponse"]
+    version: int
+
+
 class BlockRequest(BaseModel):
-    type: Literal["text", "image", "video_link", "question_single", "definition_card"]
+    type: Literal["text", "image", "video_link", "question_single", "question_multiple", "question_matching", "definition_card"]
     payload: dict[str, Any]
 
 
@@ -332,6 +349,7 @@ class LessonVersionResponse(BaseModel):
     status: str
     title: str
     published_at: datetime | None
+    draft_revision: int = 1
 
 
 class PaginatedLessons(BaseModel):

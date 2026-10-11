@@ -34,6 +34,12 @@ EVENT_TYPES = {
     "lesson.deleted",
     "lesson.published",
     "lesson.image_uploaded",
+    "lesson.block_order_changed",
+    "notification_template.updated",
+    "audit.action_recorded",
+    "user.role_assigned",
+    "user.role_revoked",
+
     "assignment.created",
     "attempt.started",
     "attempt.answer_submitted",
