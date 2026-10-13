@@ -321,7 +321,7 @@ async def create_assignments(
             department_id=source_department_id,
             payload={
                 "lesson_id": str(lesson_id),
-                "course_id": str(lesson.course_id),
+                "course_id": str(lesson.course_id) if lesson.course_id else None,
                 "employee_id": str(employee_id),
                 "is_required": is_required,
                 **(

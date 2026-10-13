@@ -289,7 +289,7 @@ class LessonResponse(BaseModel):
 
 
 class CreateLessonRequest(BaseModel):
-    course_id: uuid.UUID
+    course_id: uuid.UUID | None = None
     workspace_id: uuid.UUID | None = None
     title: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)

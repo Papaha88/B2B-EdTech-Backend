@@ -153,40 +153,47 @@ async def create_lesson(
     *,
     organization_id: uuid.UUID,
     actor_id: uuid.UUID,
-    course_id: uuid.UUID,
     title: str,
+    course_id: uuid.UUID | None = None,
     description: str | None = None,
     tags: list[str] | None = None,
     workspace_id: uuid.UUID | None = None,
 ) -> Lesson:
-    course = await session.get(Course, course_id)
-    if course is None:
-        raise NotFoundError("Course not found")
-    if course.organization_id == organization_id:
-        pass
-    elif course.workspace_id is not None:
-        await get_workspace_access(
-            session,
-            organization_id=organization_id,
-            workspace_id=course.workspace_id,
-            permission="can_write",
-        )
-    else:
-        raise NotFoundError("Course not found")
+    resolved_workspace_id = workspace_id
 
-    if workspace_id is not None and course.workspace_id is not None and workspace_id != course.workspace_id:
-        raise NotFoundError("Course not found")
-    if workspace_id is not None:
-        await get_workspace_access(
-            session,
-            organization_id=organization_id,
-            workspace_id=workspace_id,
-            permission="can_write",
-        )
+    if course_id is not None:
+        course = await session.get(Course, course_id)
+        if course is None:
+            raise NotFoundError("Course not found")
+        if course.organization_id == organization_id:
+            pass
+        elif course.workspace_id is not None:
+            await get_workspace_access(
+                session,
+                organization_id=organization_id,
+                workspace_id=course.workspace_id,
+                permission="can_write",
+            )
+        else:
+            raise NotFoundError("Course not found")
+
+        if workspace_id is not None and course.workspace_id is not None and workspace_id != course.workspace_id:
+            raise NotFoundError("Course not found")
+        # Inherit the course workspace when the caller did not pass one.
+        resolved_workspace_id = course.workspace_id or workspace_id
+    else:
+        # Standalone lesson (no course): still validate workspace access if one was given.
+        if workspace_id is not None:
+            await get_workspace_access(
+                session,
+                organization_id=organization_id,
+                workspace_id=workspace_id,
+                permission="can_write",
+            )
 
     lesson = Lesson(
         organization_id=organization_id,
-        workspace_id=course.workspace_id or workspace_id,
+        workspace_id=resolved_workspace_id,
         course_id=course_id,
         title=title,
         description=description,
