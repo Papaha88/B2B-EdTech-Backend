@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 revision = "d3a4b5c6e7f8"
-down_revision = "b2b_add_workspace_invitations"
+down_revision = ("c91d4b2e7a61", "b2b_add_workspace_invitations")
 branch_labels = None
 depends_on = None
 
