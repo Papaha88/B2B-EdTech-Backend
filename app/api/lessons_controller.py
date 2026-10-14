@@ -60,6 +60,7 @@ def _lesson_dto(lesson: Lesson) -> LessonResponse:
         status=lesson.status,
         tags=lesson.tags or [],
         duration_seconds=lesson.duration_seconds,
+        retry_on_incorrect=lesson.retry_on_incorrect,
         current_version_id=lesson.current_version_id,
     )
 
@@ -116,6 +117,7 @@ class LessonsController(Controller):
             description=data.description,
             tags=data.tags,
             workspace_id=data.workspace_id,
+            retry_on_incorrect=data.retry_on_incorrect,
         )
         return _lesson_dto(lesson)
 
@@ -366,6 +368,7 @@ class LessonsController(Controller):
             "status": version.status,
             "title": version.title,
             "published_at": version.published_at.isoformat() if version.published_at else None,
+            "retry_on_incorrect": version.retry_on_incorrect,
             "blocks": [
                 {
                     "id": str(b.id),

@@ -103,8 +103,8 @@ Route handlers остаются тонкими: parsing/validation запрос�
 | Сущность | Назначение |
 |---|---|
 | `Course` | Контейнер для уроков. `organization_id`, `workspace_id`, `title`, `description`. |
-| `Lesson` | Логический микроурок. `organization_id`, `workspace_id`, `course_id` (**nullable** — урок может быть самостоятельным), `title`, `description`, `status` (draft/published/archived), `current_version_id`, `tags`, `duration_seconds`. |
-| `LessonVersion` | Неизменяемый снимок контента. `lesson_id`, `version_number`, `status` (draft/published), `draft_revision`, `title`, `description`, `duration_seconds`, `published_at`. |
+| `Lesson` | Логический микроурок. `organization_id`, `workspace_id`, `course_id` (**nullable** — урок может быть самостоятельным), `title`, `description`, `status` (draft/published/archived), `current_version_id`, `tags`, `duration_seconds`, `retry_on_incorrect` (bool — разрешить переответ на неправильный вопрос во время попытки). |
+| `LessonVersion` | Неизменяемый снимок контента. `lesson_id`, `version_number`, `status` (draft/published), `draft_revision`, `title`, `description`, `duration_seconds`, `retry_on_incorrect` (снапшот настройки на момент публикации — попытка ведёт себя по версии, на которую она зафиксирована), `published_at`. |
 | `Block` | Типизированный элемент урока. `lesson_version_id`, `type`, `position` (unique per version), `payload` (JSONB). |
 | `Asset` | Метаданные загруженного изображения. `storage_key`, `mime_type`, `size_bytes`, `checksum` (SHA-256). |
 
@@ -232,10 +232,11 @@ Permission checks выполняются на каждом защищённом 
 1. Employee открывает assignment; создаётся или возвращается активная attempt.
 2. Attempt фиксирует `lesson_version_id`.
 3. Клиент запрашивает блоки последовательно; правильные ответы удалены из payload.
-4. Ответ валидируется по snapshot версии; результат сохраняется с `idempotency_key`.
-5. После последнего блока сервер рассчитывает `progress_percent` и `score_percent`.
-6. Attempt → `completed`; assignment → соответствующий статус.
-7. События `attempt.started`, `attempt.answer_submitted`, `attempt.completed`.
+4. Ответ валидируется по snapshot версии; результат сохраняется с `idempotency_key`. Сервер немедленно возвращает `is_correct`.
+5. **Retry на неправильный ответ**: если `retry_on_incorrect=True` на версии урока, сотрудник может повторно отправить ответ на тот же блок (новый `idempotency_key`) — предыдущий ответ заменяется, `is_correct` пересчитывается. Разрешён только retry неправильных ответов на вопросы; правильные ответы и контентные блоки переответить нельзя. `get_next_block` возвращает первый неотвеченный **или** неправильно отвеченный вопросный блок, пока не останется ни одного. Score при завершении считается по финальному состоянию ответов.
+6. После последнего блока сервер рассчитывает `progress_percent` и `score_percent`.
+7. Attempt → `completed`; assignment → соответствующий статус.
+8. События `attempt.started`, `attempt.answer_submitted` (payload включает `retried: bool`), `attempt.completed`.
 
 ### 7.8. Review пройденного урока
 

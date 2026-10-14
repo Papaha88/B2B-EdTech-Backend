@@ -126,6 +126,7 @@ async def _get_or_create_draft_version(session: AsyncSession, lesson: Lesson) ->
         status="draft",
         title=latest_version.title if latest_version else lesson.title,
         description=latest_version.description if latest_version else lesson.description,
+        retry_on_incorrect=latest_version.retry_on_incorrect if latest_version else lesson.retry_on_incorrect,
     )
     session.add(draft)
     await session.flush()
@@ -158,6 +159,7 @@ async def create_lesson(
     description: str | None = None,
     tags: list[str] | None = None,
     workspace_id: uuid.UUID | None = None,
+    retry_on_incorrect: bool = False,
 ) -> Lesson:
     resolved_workspace_id = workspace_id
 
@@ -200,6 +202,7 @@ async def create_lesson(
         tags=[t.strip().lower() for t in (tags or []) if t.strip()],
         status="draft",
         created_by=actor_id,
+        retry_on_incorrect=retry_on_incorrect,
     )
     session.add(lesson)
     await session.flush()
@@ -212,6 +215,7 @@ async def create_lesson(
             status="draft",
             title=title,
             description=description,
+            retry_on_incorrect=retry_on_incorrect,
         )
     )
     await emit_event(
@@ -279,7 +283,7 @@ async def update_lesson(
     fields: dict[str, Any],
 ) -> Lesson:
     lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
-    allowed = {"title", "description", "tags"}
+    allowed = {"title", "description", "tags", "retry_on_incorrect"}
     for key, value in fields.items():
         if key in allowed and value is not None:
             if key == "tags":
@@ -293,6 +297,8 @@ async def update_lesson(
         draft.title = lesson.title
     if fields.get("description") is not None:
         draft.description = lesson.description
+    if fields.get("retry_on_incorrect") is not None:
+        draft.retry_on_incorrect = lesson.retry_on_incorrect
     draft.draft_revision += 1
     from app.audit.service import record_action
     await record_action(session, organization_id=organization_id, actor_id=actor_id, action="lesson.updated", target_type="lesson", target_id=lesson.id, workspace_id=lesson.workspace_id, changes={"title": lesson.title} if "title" in fields else {})
@@ -509,6 +515,7 @@ async def publish_lesson(
     lesson.title = draft.title
     if draft.description is not None:
         lesson.description = draft.description
+    lesson.retry_on_incorrect = draft.retry_on_incorrect
 
     from app.audit.service import record_action
     await record_action(session, organization_id=organization_id, actor_id=actor_id, action="lesson.published", target_type="lesson", target_id=lesson.id, workspace_id=lesson.workspace_id, changes={"version": draft.version_number, "title": lesson.title})

@@ -110,7 +110,12 @@ async def get_next_block(
     attempt_id: uuid.UUID,
     actor_is_admin: bool = False,
 ) -> dict[str, Any] | None:
-    """Return the first unanswered block, without correct answers."""
+    """Return the first unanswered block, without correct answers.
+
+    When the pinned version has ``retry_on_incorrect`` enabled, the first
+    incorrectly answered question block is also returned so the player can
+    re-attempt it before advancing. ``None`` means ready to complete.
+    """
     attempt, assignment, blocks = await _load_attempt_context(
         session,
         organization_id=organization_id,
@@ -120,12 +125,28 @@ async def get_next_block(
     )
     if attempt.status != "in_progress":
         raise ConflictError("Attempt is already completed")
+    version = await session.get(LessonVersion, attempt.lesson_version_id)
+    retry_on = version is not None and version.retry_on_incorrect
     answered_result = await session.execute(
-        select(AttemptAnswer.block_id).where(AttemptAnswer.attempt_id == attempt_id)
+        select(AttemptAnswer.block_id, AttemptAnswer.is_correct).where(
+            AttemptAnswer.attempt_id == attempt_id
+        )
     )
-    answered = {row[0] for row in answered_result}
+    answered: dict[uuid.UUID, bool | None] = {row[0]: row[1] for row in answered_result}
     for block in blocks:
         if block.id not in answered:
+            return {
+                "block_id": str(block.id),
+                "type": block.type,
+                "position": block.position,
+                "payload": strip_correct_answers(block.payload, block.type),
+                "total_blocks": len(blocks),
+            }
+        if (
+            retry_on
+            and block.type in {"question_single", "question_multiple", "question_matching"}
+            and answered[block.id] is False
+        ):
             return {
                 "block_id": str(block.id),
                 "type": block.type,
@@ -147,7 +168,12 @@ async def submit_answer(
     idempotency_key: str,
     actor_is_admin: bool = False,
 ) -> dict[str, Any]:
-    """Validate the answer server-side against the version snapshot."""
+    """Validate the answer server-side against the version snapshot.
+
+    When the pinned lesson version has ``retry_on_incorrect`` enabled, an
+    incorrectly answered question block may be re-answered while the attempt
+    is in progress; the previous answer is replaced in place.
+    """
     attempt, assignment, blocks = await _load_attempt_context(
         session,
         organization_id=organization_id,
@@ -173,20 +199,45 @@ async def submit_answer(
             "answer_id": str(existing_answer.id),
             "is_correct": existing_answer.is_correct,
             "duplicate": True,
+            "retried": False,
         }
 
     block = next((b for b in blocks if b.id == block_id), None)
     if block is None:
         raise NotFoundError("Block not found in this attempt's lesson version")
 
-    # Enforce linear order: only the first unanswered block may be answered
-    answered_result = await session.execute(
-        select(AttemptAnswer.block_id).where(AttemptAnswer.attempt_id == attempt_id)
+    # A retry re-answers a block that already has an answer. It is allowed
+    # only when the pinned version enables retry_on_incorrect, the block is
+    # a question and the previous answer was incorrect. New answers must
+    # follow the linear order (first unanswered block only).
+    block_answer_result = await session.execute(
+        select(AttemptAnswer).where(
+            AttemptAnswer.attempt_id == attempt_id,
+            AttemptAnswer.block_id == block_id,
+        )
     )
-    answered = {row[0] for row in answered_result}
-    next_block = next((b for b in blocks if b.id not in answered), None)
-    if next_block is None or next_block.id != block.id:
-        raise ConflictError("Blocks must be answered in order")
+    block_answer = block_answer_result.scalar_one_or_none()
+    retried = block_answer is not None
+
+    if retried:
+        version = await session.get(LessonVersion, attempt.lesson_version_id)
+        retry_allowed = (
+            version is not None
+            and version.retry_on_incorrect
+            and block.type in {"question_single", "question_multiple", "question_matching"}
+            and block_answer.is_correct is False
+        )
+        if not retry_allowed:
+            raise ConflictError("Blocks must be answered in order")
+    else:
+        # Enforce linear order: only the first unanswered block may be answered
+        answered_result = await session.execute(
+            select(AttemptAnswer.block_id).where(AttemptAnswer.attempt_id == attempt_id)
+        )
+        answered = {row[0] for row in answered_result}
+        next_block = next((b for b in blocks if b.id not in answered), None)
+        if next_block is None or next_block.id != block.id:
+            raise ConflictError("Blocks must be answered in order")
 
     is_correct: bool | None = None
     if block.type == "question_single":
@@ -213,17 +264,27 @@ async def submit_answer(
             raise ValidationError("Each matching item must be used exactly once", errors=[{"field": "pairs", "code": "DUPLICATE_PAIR_ITEMS"}])
         is_correct = {p["left_key"]: p["right_key"] for p in pairs} == block.payload.get("correct_pairs")
 
-    answer = AttemptAnswer(
-        attempt_id=attempt_id,
-        block_id=block_id,
-        answer_payload=answer_payload,
-        is_correct=is_correct,
-        idempotency_key=idempotency_key,
-    )
-    session.add(answer)
+    if retried:
+        from app.infrastructure.db.base import utcnow
+
+        block_answer.answer_payload = answer_payload
+        block_answer.is_correct = is_correct
+        block_answer.idempotency_key = idempotency_key
+        block_answer.answered_at = utcnow()
+        answer = block_answer
+    else:
+        answer = AttemptAnswer(
+            attempt_id=attempt_id,
+            block_id=block_id,
+            answer_payload=answer_payload,
+            is_correct=is_correct,
+            idempotency_key=idempotency_key,
+        )
+        session.add(answer)
     await session.flush()
 
-    # Recompute progress server-side
+    # Recompute progress server-side (a retry does not change the answered
+    # count, but recomputing keeps the value consistent)
     answered_count = (
         await session.execute(
             select(func.count())
@@ -244,9 +305,10 @@ async def submit_answer(
             "block_id": str(block_id),
             "block_type": block.type,
             "is_correct": is_correct,
+            "retried": retried,
         },
     )
-    return {"answer_id": str(answer.id), "is_correct": is_correct, "duplicate": False}
+    return {"answer_id": str(answer.id), "is_correct": is_correct, "duplicate": False, "retried": retried}
 
 
 async def review_attempt(

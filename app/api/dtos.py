@@ -285,6 +285,7 @@ class LessonResponse(BaseModel):
     status: str
     tags: list[str]
     duration_seconds: int | None
+    retry_on_incorrect: bool = False
     current_version_id: uuid.UUID | None
 
 
@@ -294,12 +295,14 @@ class CreateLessonRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
     tags: list[str] = Field(default_factory=list, max_length=20)
+    retry_on_incorrect: bool = False
 
 
 class UpdateLessonRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
     tags: list[str] | None = Field(default=None, max_length=20)
+    retry_on_incorrect: bool | None = None
 
 
 class AssignRoleRequest(BaseModel):
@@ -350,6 +353,7 @@ class LessonVersionResponse(BaseModel):
     title: str
     published_at: datetime | None
     draft_revision: int = 1
+    retry_on_incorrect: bool = False
 
 
 class PaginatedLessons(BaseModel):
@@ -429,6 +433,7 @@ class AnswerResponse(BaseModel):
     answer_id: str
     is_correct: bool | None
     duplicate: bool
+    retried: bool = False
 
 
 class NextBlockResponse(BaseModel):
