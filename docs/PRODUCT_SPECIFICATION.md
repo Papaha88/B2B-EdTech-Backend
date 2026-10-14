@@ -237,6 +237,16 @@ Permission checks выполняются на каждом защищённом 
 6. Attempt → `completed`; assignment → соответствующий статус.
 7. События `attempt.started`, `attempt.answer_submitted`, `attempt.completed`.
 
+### 7.8. Review пройденного урока
+
+1. Employee открывает завершённую попытку через `GET /attempts/{id}/review`.
+2. Возвращаются все блоки версии урока (в порядке position), полный payload каждого блока (включая правильные ответы — попытка финальна, раскрытие корректно) и ответ пользователя на каждый блок (`answer_payload`, `is_correct`, `answered_at`).
+3. Для контентных блоков (text, image, video_link, definition_card) `is_correct = null`.
+4. Также возвращаются `score_percent`, `progress_percent`, `started_at`, `completed_at`.
+5. Незавершённая попытка → `409 ConflictError`.
+6. Доступ: владелец попытки или admin (те же проверки, что у остальных attempt-эндпоинтов).
+7. Cross-tenant доступ → `404 NotFoundError` (без раскрытия существования).
+
 ---
 
 ## 8. Типы блоков и валидация
@@ -345,6 +355,7 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `GET` | `/attempts/{id}/next-block` | owner/admin | Следующий блок |
 | `POST` | `/attempts/{id}/answers` | owner/admin | Ответ |
 | `POST` | `/attempts/{id}/complete` | owner/admin | Завершить |
+| `GET` | `/attempts/{id}/review` | owner/admin | Review завершённой попытки: все блоки, ответы пользователя, правильные ответы |
 
 ### 9.6. Analytics, Dashboard, Leaderboard
 

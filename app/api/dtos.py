@@ -439,6 +439,32 @@ class NextBlockResponse(BaseModel):
     total_blocks: int
 
 
+class ReviewBlockAnswer(BaseModel):
+    answer_payload: dict[str, Any]
+    is_correct: bool | None
+    answered_at: str | None
+
+
+class ReviewBlock(BaseModel):
+    block_id: str
+    type: str
+    position: int
+    payload: dict[str, Any]
+    answer: ReviewBlockAnswer | None
+
+
+class AttemptReviewResponse(BaseModel):
+    attempt_id: str
+    assignment_id: str
+    status: str
+    score_percent: int | None
+    progress_percent: int
+    started_at: str | None
+    completed_at: str | None
+    lesson_version_id: str
+    blocks: list[ReviewBlock]
+
+
 # --- Analytics / dashboard ---
 
 

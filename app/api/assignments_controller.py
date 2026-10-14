@@ -16,6 +16,7 @@ from app.api.dtos import (
     AnswerResponse,
     AssignmentResponse,
     AttemptResponse,
+    AttemptReviewResponse,
     CreateAssignmentRequest,
     NextBlockResponse,
     PaginatedAssignments,
@@ -29,6 +30,7 @@ from app.assignments.service import (
 from app.attempts.service import (
     complete_attempt,
     get_next_block,
+    review_attempt,
     start_or_continue_attempt,
     submit_answer,
 )
@@ -221,3 +223,19 @@ class AttemptsController(Controller):
             actor_is_admin=user.role_code == "admin",
         )
         return AttemptResponse.model_validate(attempt, from_attributes=True)
+
+    @get("/{attempt_id:uuid}/review")
+    async def review(
+        self,
+        session: AsyncSession,
+        attempt_id: uuid.UUID,
+        user: User,
+    ) -> AttemptReviewResponse:
+        review = await review_attempt(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            attempt_id=attempt_id,
+            actor_is_admin=user.role_code == "admin",
+        )
+        return AttemptReviewResponse(**review)

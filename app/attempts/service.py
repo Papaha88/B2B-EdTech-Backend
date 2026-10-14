@@ -249,6 +249,79 @@ async def submit_answer(
     return {"answer_id": str(answer.id), "is_correct": is_correct, "duplicate": False}
 
 
+async def review_attempt(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    actor_is_admin: bool = False,
+) -> dict[str, Any]:
+    """Return a completed attempt with all blocks and the user's answers.
+
+    Unlike the player (one block at a time, correct answers stripped), the
+    review shows the full picture after completion: every block in order,
+    the user's selected answer, whether it was correct, and — for question
+    blocks — the correct answer from the pinned lesson version.
+    """
+    attempt = (
+        await session.execute(select(Attempt).where(Attempt.id == attempt_id))
+    ).scalar_one_or_none()
+    if attempt is None:
+        raise NotFoundError("Attempt not found")
+    assignment = await session.get(Assignment, attempt.assignment_id)
+    if assignment is None or assignment.organization_id != organization_id:
+        raise NotFoundError("Attempt not found")
+    if attempt.employee_id != actor_id and actor_is_admin is False:
+        raise NotFoundError("Attempt not found")
+
+    if attempt.status != "completed":
+        raise ConflictError("Only completed attempts can be reviewed")
+
+    blocks_result = await session.execute(
+        select(Block)
+        .where(Block.lesson_version_id == attempt.lesson_version_id)
+        .order_by(Block.position)
+    )
+    blocks = list(blocks_result.scalars())
+
+    answers_result = await session.execute(
+        select(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt_id)
+    )
+    answers_by_block: dict[uuid.UUID, AttemptAnswer] = {
+        a.block_id: a for a in answers_result.scalars()
+    }
+
+    return {
+        "attempt_id": str(attempt.id),
+        "assignment_id": str(attempt.assignment_id),
+        "status": attempt.status,
+        "score_percent": attempt.score_percent,
+        "progress_percent": attempt.progress_percent,
+        "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+        "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
+        "lesson_version_id": str(attempt.lesson_version_id),
+        "blocks": [
+            {
+                "block_id": str(b.id),
+                "type": b.type,
+                "position": b.position,
+                "payload": b.payload,
+                "answer": (
+                    {
+                        "answer_payload": ans.answer_payload,
+                        "is_correct": ans.is_correct,
+                        "answered_at": ans.answered_at.isoformat() if ans.answered_at else None,
+                    }
+                    if (ans := answers_by_block.get(b.id)) is not None
+                    else None
+                ),
+            }
+            for b in blocks
+        ],
+    }
+
+
 async def complete_attempt(
     session: AsyncSession,
     *,
