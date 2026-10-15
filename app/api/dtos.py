@@ -363,6 +363,61 @@ class PaginatedLessons(BaseModel):
     offset: int
 
 
+# --- Lesson reviews ---
+
+
+class SubmitReviewRequest(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    comment: str | None = Field(default=None, max_length=5000)
+
+
+class ReviewResponse(BaseModel):
+    """Semi-anonymous review as seen by admin/methodist — no employee_id.
+
+    ``extra="forbid"`` ensures any accidental inclusion of employee_id in the
+    source dict causes a loud ValidationError rather than silent suppression.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    rating: int
+    comment: str | None
+    created_at: str | None
+    updated_at: str | None
+
+
+class PaginatedReviews(BaseModel):
+    items: list[ReviewResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class ReviewSummaryResponse(BaseModel):
+    lesson_id: str
+    average_rating: float | None
+    total_reviews: int
+    distribution: dict[str, int]
+
+
+class MyReviewResponse(BaseModel):
+    """Employee's own review — includes lesson title."""
+    id: str
+    lesson_id: str
+    lesson_title: str
+    rating: int
+    comment: str | None
+    created_at: str | None
+    updated_at: str | None
+
+
+class PaginatedMyReviews(BaseModel):
+    items: list[MyReviewResponse]
+    total: int
+    limit: int
+    offset: int
+
+
 # --- Assignments / attempts ---
 
 

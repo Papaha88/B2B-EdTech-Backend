@@ -81,6 +81,7 @@ class TestEventEnvelope:
             "attempt.completed",
             "notification.requested",
             "subscription.viewed",
+            "lesson.review_submitted",
         }
         assert expected == EVENT_TYPES
 

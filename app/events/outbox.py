@@ -51,6 +51,7 @@ EVENT_TYPES = {
     "workspace.member_updated",
     "workspace.deleted",
     "workspace.invited",
+    "lesson.review_submitted",
 }
 
 

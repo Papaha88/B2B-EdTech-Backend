@@ -22,6 +22,10 @@ from app.api.dtos import (
     LessonImageResponse,
     LessonVersionResponse,
     PaginatedLessons,
+    PaginatedReviews,
+    ReviewResponse,
+    ReviewSummaryResponse,
+    SubmitReviewRequest,
     UpdateLessonRequest,
 )
 from app.auth.guards import load_user
@@ -381,3 +385,83 @@ class LessonsController(Controller):
                 for b in version.blocks
             ],
         }
+
+    # --- Reviews ---
+
+    @post("/{lesson_id:uuid}/review")
+    async def submit_review_endpoint(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        data: Annotated[SubmitReviewRequest, Body()],
+    ) -> ReviewResponse:
+        from app.reviews.service import submit_review
+
+        review = await submit_review(
+            session,
+            organization_id=user.organization_id,
+            employee_id=user.id,
+            lesson_id=lesson_id,
+            rating=data.rating,
+            comment=data.comment,
+        )
+        return ReviewResponse(
+            id=str(review.id),
+            rating=review.rating,
+            comment=review.comment,
+            created_at=review.created_at.isoformat() if review.created_at else None,
+            updated_at=review.updated_at.isoformat() if review.updated_at else None,
+        )
+
+    @get("/{lesson_id:uuid}/reviews")
+    async def list_reviews(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+        limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
+        offset: Annotated[int, Parameter(ge=0)] = 0,
+    ) -> PaginatedReviews:
+        from app.reviews.service import list_lesson_reviews
+
+        # Reviews are only visible for published lessons (or to admin/methodist).
+        lesson = await get_lesson(session, organization_id=user.organization_id, lesson_id=lesson_id)
+        if lesson.status != "published" and user.role_code not in {"admin", "methodist"}:
+            from app.api.errors import NotFoundError
+            raise NotFoundError("Lesson not found")
+
+        items, total = await list_lesson_reviews(
+            session,
+            organization_id=user.organization_id,
+            lesson_id=lesson_id,
+            limit=limit,
+            offset=offset,
+        )
+        return PaginatedReviews(
+            items=[ReviewResponse(**item) for item in items],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    @get("/{lesson_id:uuid}/reviews/summary")
+    async def review_summary(
+        self,
+        session: AsyncSession,
+        lesson_id: uuid.UUID,
+        user: User,
+    ) -> ReviewSummaryResponse:
+        from app.reviews.service import get_review_summary
+
+        lesson = await get_lesson(session, organization_id=user.organization_id, lesson_id=lesson_id)
+        if lesson.status != "published" and user.role_code not in {"admin", "methodist"}:
+            from app.api.errors import NotFoundError
+            raise NotFoundError("Lesson not found")
+
+        summary = await get_review_summary(
+            session,
+            organization_id=user.organization_id,
+            lesson_id=lesson_id,
+        )
+        return ReviewSummaryResponse(**summary)

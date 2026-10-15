@@ -22,6 +22,7 @@ from app.assignments.models import Assignment, Attempt, AttemptAnswer
 from app.events.models import OutboxEvent
 from app.notifications.models import EmailTask, NotificationTemplate
 from app.audit.models import AuditRecord
+from app.reviews.models import LessonReview
 
 __all__ = [
     "Base",
@@ -49,4 +50,5 @@ __all__ = [
     "EmailTask",
     "NotificationTemplate",
     "AuditRecord",
+    "LessonReview",
 ]

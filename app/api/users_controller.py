@@ -15,7 +15,9 @@ from app.api.dtos import (
     CsvImportJobDetailResponse,
     CsvImportJobResponse,
     InviteEmployeeRequest,
+    PaginatedMyReviews,
     PaginatedUsers,
+    MyReviewResponse,
     UpdateEmployeeRequest,
     UpdateMeRequest,
     UserResponse,
@@ -74,6 +76,30 @@ class MeController(Controller):
                 payload={"fields": updated_fields},
             )
         return (await users_to_responses(session, organization_id=user.organization_id, users=[user]))[0]
+
+    @get("/reviews")
+    async def my_reviews(
+        self,
+        session: AsyncSession,
+        user: User,
+        limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
+        offset: Annotated[int, Parameter(ge=0)] = 0,
+    ) -> PaginatedMyReviews:
+        from app.reviews.service import list_my_reviews
+
+        items, total = await list_my_reviews(
+            session,
+            organization_id=user.organization_id,
+            employee_id=user.id,
+            limit=limit,
+            offset=offset,
+        )
+        return PaginatedMyReviews(
+            items=[MyReviewResponse(**item) for item in items],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
 
 
 class EmployeesController(Controller):

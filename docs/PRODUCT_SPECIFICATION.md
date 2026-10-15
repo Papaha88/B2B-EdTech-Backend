@@ -344,6 +344,10 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `POST` | `/lessons/{id}/publish` | lessons:publish | Опубликовать |
 | `GET` | `/lessons/{id}/versions` | lessons:manage | История версий |
 | `GET` | `/lessons/{id}/versions/{n}` | context | Конкретная версия (с блоками) |
+| `POST` | `/lessons/{id}/review` | employee (completed) | Оставить отзыв (1-5 звёзд + комментарий) |
+| `GET` | `/lessons/{id}/reviews` | admin/methodist | Список отзывов (полу-анонимные — без employee_id) |
+| `GET` | `/lessons/{id}/reviews/summary` | admin/methodist | Агрегат: средний рейтинг, распределение |
+| `GET` | `/me/reviews` | authenticated | Свои отзывы (с названием урока) |
 
 ### 9.5. Assignments & Attempts
 
@@ -508,7 +512,7 @@ HTTP request
 
 **Notifications:** `notification.requested`, `notification_template.updated`
 
-**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`
+**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`
 
 **Workspaces:** `workspace.created`, `workspace.member_added`, `workspace.member_updated`, `workspace.deleted`, `workspace.invited`
 
