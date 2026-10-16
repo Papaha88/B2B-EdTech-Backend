@@ -33,6 +33,13 @@ EVENT_TYPES = {
     "lesson.updated",
     "lesson.deleted",
     "lesson.published",
+    "lesson.image_uploaded",
+    "lesson.block_order_changed",
+    "notification_template.updated",
+    "audit.action_recorded",
+    "user.role_assigned",
+    "user.role_revoked",
+
     "assignment.created",
     "attempt.started",
     "attempt.answer_submitted",
@@ -44,6 +51,9 @@ EVENT_TYPES = {
     "workspace.member_updated",
     "workspace.deleted",
     "workspace.invited",
+    "lesson.review_submitted",
+    "ai.session.started",
+    "ai.session.completed",
 }
 
 

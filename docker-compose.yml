@@ -11,13 +11,19 @@ services:
       - CLICKHOUSE_HOST=clickhouse
       - CLICKHOUSE_PORT=9000
       - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=smtp.yandex.ru
+      - SMTP_HOST=smtp.yandex.com
       - SMTP_PORT=587
       - SMTP_USE_TLS=true
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_SENDER_EMAIL=${SMTP_USER:-}
       - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
+      - AI_API_KEY=${AI_API_KEY:-}
+      - AI_BASE_URL=${AI_BASE_URL:-https://api.a6api.com/v1}
+      - AI_MODEL=${AI_MODEL:-glm-5.3}
+      - LESSON_IMAGE_STORAGE_PATH=/data/lesson-images
+    volumes:
+      - lesson_images:/data/lesson-images
     depends_on:
       postgres:
         condition: service_healthy
@@ -44,7 +50,7 @@ services:
       - CLICKHOUSE_HOST=clickhouse
       - CLICKHOUSE_PORT=9000
       - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=smtp.yandex.ru
+      - SMTP_HOST=smtp.yandex.com
       - SMTP_PORT=587
       - SMTP_USE_TLS=true
       - SMTP_USER=${SMTP_USER:-}
@@ -135,6 +141,7 @@ services:
         hard: 262144
 
 volumes:
+  lesson_images:
   postgres_data:
   redis_data:
   zookeeper_data:

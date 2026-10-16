@@ -81,9 +81,22 @@ class Settings(BaseSettings):
     csv_max_rows: int = 10_000
     csv_auto_create_departments: bool = True
 
+    # Lesson images
+    lesson_image_max_file_size_bytes: int = 5 * 1024 * 1024
+    lesson_image_storage_path: str = "uploads/lesson-images"
+
     # Department tree
     departments_max_depth: int = 10
     departments_max_per_org: int = 500
+
+    # AI agent (OpenAI-compatible API via A6API)
+    ai_api_key: SecretStr = Field(default=SecretStr(""))
+    ai_base_url: str = "https://api.a6api.com/v1"
+    ai_model: str = "glm-5.3"
+    ai_max_turns: int = 20
+    ai_max_tokens: int = 4096
+    ai_temperature: float = 0.4
+    ai_request_timeout: int = 120  # per-LLM-call timeout (seconds)
 
     # Rate limiting (auth endpoints), attempts per window
     rate_limit_attempts: int = 10

@@ -15,7 +15,9 @@ from app.departments.models import Department
 from app.events.outbox import emit_event
 from app.lessons.models import Course, Lesson
 from app.notifications.service import enqueue_email
+from app.organizations.service import get_workspace_access
 from app.users.models import User
+from app.organizations.models import Organization
 
 MAX_ASSIGNED_EMPLOYEES = 500
 
@@ -117,6 +119,8 @@ async def create_assignments(
         course = course_result.scalar_one_or_none()
         if course is None:
             raise NotFoundError("Course not found")
+        if course.workspace_id is not None:
+            await get_workspace_access(session, organization_id=organization_id, workspace_id=course.workspace_id, permission="can_assign")
         lesson_result = await session.execute(
             select(Lesson)
             .where(
@@ -203,6 +207,8 @@ async def create_assignments(
     lesson = await session.get(Lesson, lesson_id)
     if lesson is None or lesson.organization_id != organization_id:
         raise NotFoundError("Lesson not found")
+    if lesson.workspace_id is not None:
+        await get_workspace_access(session, organization_id=organization_id, workspace_id=lesson.workspace_id, permission="can_assign")
     if lesson.status != "published" or lesson.current_version_id is None:
         raise ValidationError(
             "Only published lessons can be assigned",
@@ -285,6 +291,8 @@ async def create_assignments(
         )
         session.add(assignment)
         await session.flush()  # assign id before emitting the event
+        from app.audit.service import record_action
+        await record_action(session, organization_id=organization_id, actor_id=actor_id, action="assignment.created", target_type="assignment", target_id=assignment.id, changes={"status": assignment.status, "department_id": str(source_department_by_employee.get(employee_id)) if source_department_by_employee.get(employee_id) else None})
         created.append(assignment)
 
         if _send_email:
@@ -294,13 +302,15 @@ async def create_assignments(
                 template="assignment_created",
                 payload={
                     "first_name": employee.first_name,
+                    "employee_first_name": employee.first_name,
+                    "organization_name": (await session.get(Organization, organization_id)).name,
                     "lesson_title": lesson.title,
                     "due_at": str(due_at or "no deadline"),
                     "is_required": "yes" if is_required else "no",
                 },
                 organization_id=organization_id,
             )
-        source_department_id = source_department_by_employee.get(employee_id)
+        source_department_id = source_department_by_employee.get(employee_id) or employee.department_id
         await emit_event(
             session,
             event_type="assignment.created",
@@ -311,7 +321,7 @@ async def create_assignments(
             department_id=source_department_id,
             payload={
                 "lesson_id": str(lesson_id),
-                "course_id": str(lesson.course_id),
+                "course_id": str(lesson.course_id) if lesson.course_id else None,
                 "employee_id": str(employee_id),
                 "is_required": is_required,
                 **(
@@ -332,13 +342,21 @@ async def list_assignments(
     employee_id: uuid.UUID | None,
     limit: int,
     offset: int,
+    department_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID | None = None,
 ) -> tuple[list[Assignment], int]:
     query = select(Assignment).where(Assignment.organization_id == organization_id)
-    count_query = (
-        select(func.count())
-        .select_from(Assignment)
-        .where(Assignment.organization_id == organization_id)
-    )
+    count_query = select(func.count()).select_from(Assignment).where(Assignment.organization_id == organization_id)
+    if workspace_id is not None:
+        query = query.join(Lesson, Assignment.lesson_id == Lesson.id).where(Lesson.workspace_id == workspace_id)
+        count_query = count_query.join(Lesson, Assignment.lesson_id == Lesson.id).where(Lesson.workspace_id == workspace_id)
+    if department_id is not None:
+        department = await session.execute(select(Department).where(Department.id == department_id, Department.organization_id == organization_id))
+        node = department.scalar_one_or_none()
+        if node is None:
+            raise NotFoundError("Department not found")
+        query = query.join(User, Assignment.employee_id == User.id).join(Department, User.department_id == Department.id).where(Department.path.like(node.path + "%"))
+        count_query = count_query.join(User, Assignment.employee_id == User.id).join(Department, User.department_id == Department.id).where(Department.path.like(node.path + "%"))
     if employee_id is not None:
         query = query.where(Assignment.employee_id == employee_id)
         count_query = count_query.where(Assignment.employee_id == employee_id)

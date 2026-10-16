@@ -161,6 +161,8 @@ async def _create_node(
     )
     session.add(department)
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="department.created", target_type="department", target_id=department.id, department_id=department.id, changes={"name": name, "parent_id": str(department.parent_id) if department.parent_id else None})
     await emit_event(
         session,
         event_type="department.created",
@@ -236,8 +238,11 @@ async def rename_department(
         raise DepartmentNameExistsError(
             "A department with this name already exists among siblings"
         )
+    old_name = department.name
     department.name = name
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="department.updated", target_type="department", target_id=department.id, changes={"name": {"before": old_name, "after": name}})
     await emit_event(
         session,
         event_type="department.updated",
@@ -345,6 +350,8 @@ async def move_department(
     affected_nodes = bulk.rowcount or 0
     # parent_id is set on the ORM object (a Core UPDATE would not sync it)
     moved.parent_id = new_parent_id
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="department.moved", target_type="department", target_id=moved.id, changes={"parent_id": {"before": str(old_parent_id) if old_parent_id else None, "after": str(new_parent_id) if new_parent_id else None}})
     # The raw bulk UPDATE bypasses the ORM identity map: sync every other
     # in-session department of the moved subtree so subsequent reads in the
     # same transaction see the rewritten paths/depths instead of stale ones.
@@ -393,6 +400,8 @@ async def archive_department(
         return department  # idempotent
     department.status = "archived"
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="department.archived", target_type="department", target_id=department.id, changes={"status": "archived"})
     await emit_event(
         session,
         event_type="department.archived",
@@ -431,6 +440,8 @@ async def restore_department(
             raise ParentArchivedError("Parent department is archived")
     department.status = "active"
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="department.restored", target_type="department", target_id=department.id, changes={"status": "active"})
     await emit_event(
         session,
         event_type="department.updated",
@@ -478,6 +489,8 @@ async def delete_department(
     name = department.name
     await session.delete(department)
     await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="department.deleted", target_type="department", target_id=department_id, changes={"name": name})
     await emit_event(
         session,
         event_type="department.deleted",

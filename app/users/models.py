@@ -11,13 +11,16 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
     Text,
+    JSON,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.infrastructure.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, utcnow
@@ -31,6 +34,20 @@ class Role(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     code: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
     description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+
+
+class UserRoleAssignment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "user_role_assignments"
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_code: Mapped[str] = mapped_column(String(32), ForeignKey("roles.code", ondelete="CASCADE"), nullable=False)
+    department_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("departments.id", ondelete="CASCADE"), nullable=True)
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=True)
+    permissions: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    __table_args__ = (
+        UniqueConstraint("user_id", "role_code", "department_id", "workspace_id", name="uq_user_role_scope"),
+        Index("uq_user_role_scope_nulls", "user_id", "role_code", text("COALESCE(department_id, '00000000-0000-0000-0000-000000000000'::uuid)"), text("COALESCE(workspace_id, '00000000-0000-0000-0000-000000000000'::uuid)"), unique=True),
+    )
 
 
 class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):

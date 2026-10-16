@@ -15,12 +15,15 @@ from app.api.dtos import (
     CsvImportJobDetailResponse,
     CsvImportJobResponse,
     InviteEmployeeRequest,
+    PaginatedMyReviews,
     PaginatedUsers,
+    MyReviewResponse,
     UpdateEmployeeRequest,
     UpdateMeRequest,
     UserResponse,
 )
 from app.auth.guards import load_user, require_admin
+from app.auth.permissions import check_permission, grants_for
 from app.events.outbox import emit_event
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import get_db_session
@@ -74,14 +77,34 @@ class MeController(Controller):
             )
         return (await users_to_responses(session, organization_id=user.organization_id, users=[user]))[0]
 
+    @get("/reviews")
+    async def my_reviews(
+        self,
+        session: AsyncSession,
+        user: User,
+        limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
+        offset: Annotated[int, Parameter(ge=0)] = 0,
+    ) -> PaginatedMyReviews:
+        from app.reviews.service import list_my_reviews
+
+        items, total = await list_my_reviews(
+            session,
+            organization_id=user.organization_id,
+            employee_id=user.id,
+            limit=limit,
+            offset=offset,
+        )
+        return PaginatedMyReviews(
+            items=[MyReviewResponse(**item) for item in items],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
 
 class EmployeesController(Controller):
     path = "/employees"
-    dependencies = {
-        "session": Provide(get_db_session),
-        "user": Provide(load_user),
-        "_admin": Provide(require_admin),
-    }
+    dependencies = {"session": Provide(get_db_session), "user": Provide(load_user)}
     tags = ["employees"]
 
     @get()
@@ -92,13 +115,14 @@ class EmployeesController(Controller):
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
         offset: Annotated[int, Parameter(ge=0)] = 0,
         department_id: Annotated[uuid.UUID | None, Parameter()] = None,
-        _admin: None = None,
     ) -> PaginatedUsers:
+        if user.role_code != "admin":
+            from app.api.errors import AuthorizationError
+            if department_id is None:
+                raise AuthorizationError("A department scope is required")
+            await check_permission(session, user, "employees:read:department", department_id=department_id)
         employees, total = await list_employees(
-            session,
-            organization_id=user.organization_id,
-            limit=limit,
-            offset=offset,
+            session, organization_id=user.organization_id, limit=limit, offset=offset,
             department_id=department_id,
         )
         items = await users_to_responses(
@@ -117,8 +141,8 @@ class EmployeesController(Controller):
         session: AsyncSession,
         user: User,
         data: Annotated[InviteEmployeeRequest, Body()],
-        _admin: None = None,
     ) -> UserResponse:
+        await require_admin(user, session)
         employee, _token = await invite_employee(
             session,
             organization_id=user.organization_id,
@@ -134,11 +158,12 @@ class EmployeesController(Controller):
 
     @get("/{employee_id:uuid}")
     async def get_one(
-        self, session: AsyncSession, employee_id: uuid.UUID, user: User, _admin: None = None
+        self, session: AsyncSession, employee_id: uuid.UUID, user: User
     ) -> UserResponse:
-        employee = await get_employee(
-            session, organization_id=user.organization_id, employee_id=employee_id
-        )
+        employee = await get_employee(session, organization_id=user.organization_id, employee_id=employee_id)
+        if user.role_code != "admin":
+            await check_permission(session, user, "employees:read:department", department_id=employee.department_id)
+
         return (await users_to_responses(session, organization_id=user.organization_id, users=[employee]))[0]
 
     @patch("/{employee_id:uuid}")
@@ -148,8 +173,8 @@ class EmployeesController(Controller):
         employee_id: uuid.UUID,
         user: User,
         data: Annotated[UpdateEmployeeRequest, Body()],
-        _admin: None = None,
     ) -> UserResponse:
+        await require_admin(user, session)
         employee = await update_employee(
             session,
             organization_id=user.organization_id,
@@ -165,8 +190,8 @@ class EmployeesController(Controller):
         session: AsyncSession,
         employee_id: uuid.UUID,
         user: User,
-        _admin: None = None,
     ) -> None:
+        await require_admin(user, session)
         await delete_employee(
             session,
             organization_id=user.organization_id,
@@ -176,8 +201,9 @@ class EmployeesController(Controller):
 
     @post("/imports")
     async def import_csv(
-        self, request: Request, session: AsyncSession, user: User, _admin: None = None
+        self, request: Request, session: AsyncSession, user: User
     ) -> CsvImportJobResponse:
+        await require_admin(user, session)
         settings = get_settings()
         form = await request.form()
         upload = form.get("file")
@@ -205,8 +231,9 @@ class EmployeesController(Controller):
 
     @get("/imports/{job_id:uuid}")
     async def import_status(
-        self, session: AsyncSession, job_id: uuid.UUID, user: User, _admin: None = None
+        self, session: AsyncSession, job_id: uuid.UUID, user: User
     ) -> CsvImportJobDetailResponse:
+        await require_admin(user, session)
         job, errors = await get_csv_import_job(
             session, organization_id=user.organization_id, job_id=job_id
         )

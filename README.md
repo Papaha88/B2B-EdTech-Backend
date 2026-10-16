@@ -1,8 +1,10 @@
-# B2B EdTech LMS Backend (MVP)
+# B2B EdTech LMS Backend
 
 Multi-tenant платформа для корпоративного обучения сотрудников через короткие линейные микроуроки.
 
 **Стек:** Python 3.14, Litestar, PostgreSQL (SQLAlchemy + Alembic), Kafka (transactional outbox), ClickHouse (analytics read model), Redis, Yandex SMTP.
+
+> Полная спецификация продукта: [`docs/PRODUCT_SPECIFICATION.md`](docs/PRODUCT_SPECIFICATION.md) — стек, доменная модель, все эндпоинты, роли, события, архитектура и кодинг-конвенции.
 
 ## Быстрый старт (Docker)
 
@@ -15,17 +17,18 @@ docker compose up -d --build
 | Сервис | Порт | Назначение |
 |---|---|---|
 | `api` | 8000 | Litestar REST API (`/api/v1`) |
-| `workers` | — | Outbox publisher, Kafka-triggered SMTP sender, email retry poller, analytics consumer |
+| `workers` | — | Outbox publisher, Kafka-triggered SMTP sender, email retry poller, CSV import, analytics consumer |
 | `postgres` | 5432 | Source of truth (users, lessons, assignments, attempts) |
 | `kafka` | 9092 | Domain events (topic `edtech.domain.events`) |
 | `clickhouse` | 8123/9000 | Аналитические события (batch insert) |
 | `redis` | 6379 | Rate limiting / cache (зарезервировано) |
+
 Для отправки писем укажите `SMTP_USER` и `SMTP_PASSWORD` в `.env` (для Яндекс ID с двухфакторной аутентификацией используйте пароль приложения). API и worker используют Yandex SMTP (`smtp.yandex.ru:587`, STARTTLS); отправитель берется из `SMTP_USER`.
 
 Миграции применяются автоматически при старте `api` (`alembic upgrade head`).
 
-Health check: `GET http://localhost:8000/api/v1/health`
-OpenAPI schema: `http://localhost:8000/api/v1/schema/openapi.json`
+Health check: `GET http://localhost:8000/api/v1/health`  
+OpenAPI schema: `http://localhost:8000/api/v1/schema/openapi.json`  
 Swagger UI: `http://localhost:8000/api/v1/schema/swagger/` — кнопка Authorize принимает JWT access token из `POST /api/v1/auth/login` (без префикса `Bearer `)
 
 ## Локальная разработка (без Docker)
@@ -62,6 +65,9 @@ curl -X POST http://localhost:8000/api/v1/courses -H "Authorization: Bearer $TOK
 # Укажите id курса из ответа в $COURSE_ID
 curl -X POST http://localhost:8000/api/v1/lessons -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d "{\"course_id\":\"$COURSE_ID\",\"title\":\"Safety Basics\"}"
+# Самостоятельный урок (без курса) — course_id можно опустить
+curl -X POST http://localhost:8000/api/v1/lessons -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"title":"Fire Safety Quick Brief"}'
 curl -X POST http://localhost:8000/api/v1/lessons/$LESSON_ID/blocks \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"type":"question_single","payload":{"prompt":"2+2?","options":{"a":"4","b":"5"},"correct_option_key":"a"}}'
@@ -82,18 +88,19 @@ curl -X POST http://localhost:8000/api/v1/assignments -H "Authorization: Bearer 
 ```
 app/
   api/                 # Litestar controllers, DTOs, exception mapping
-  auth/                # JWT, password hashing, guards/permissions
+  auth/                # JWT, Argon2 hashing, guards/permissions (RBAC+ABAC)
   organizations/       # organization/workspace/membership/subscription
   departments/         # department tree (adjacency + materialized path)
-  users/               # employees, invitations, CSV import
+  users/               # employees, invitations, CSV import, onboarding
   courses/             # tenant-scoped course administration
-  lessons/             # lessons, versions, blocks, MDX validation
-  assignments/         # assignment lifecycle
+  lessons/             # lessons, versions, blocks, MDX validation, image storage
+  assignments/         # assignment lifecycle (employee / department)
   attempts/            # player, answers, progress and scoring
   analytics/           # dashboards, leaderboard, CSV report, ClickHouse
-  events/              # outbox, Kafka publisher
-  notifications/       # email tasks, SMTP
-  subscriptions/       # plans
+  events/              # transactional outbox, Kafka publisher
+  notifications/       # email tasks, SMTP, editable templates
+  subscriptions/       # plans (Free, Starter, Team)
+  audit/               # AuditRecord, request_id correlation
   infrastructure/      # config, db engine, workers
 ```
 
@@ -104,6 +111,7 @@ app/
 - **Outbox**: состояние + событие сохраняются в одной транзакции PostgreSQL; отдельный publisher доставляет в Kafka; consumers идемпотентны по `event_id`.
 - **Сервер — источник истины**: порядок блоков, правильность ответов, progress, score и completion рассчитываются только на сервере; `correct_option_key` никогда не отдаётся клиенту.
 - **Идемпотентность**: повторный ответ с тем же `idempotency_key` не дублирует результат; повторный CSV-импорт не создаёт дубликаты сотрудников.
+- **Audit log**: неизменяемый журнал бизнес-действий с tenant и department scope.
 
 ## Департаменты (древовидные)
 
@@ -137,24 +145,6 @@ curl http://localhost:8000/api/v1/analytics/departments -H "Authorization: *****
 ```bash
 uv run pytest
 ```
-
-## Решения по открытым вопросам спецификации
-
-| Вопрос | Решение MVP |
-|---|---|
-| Канонический вход | email + organization slug + password |
-| ORM / миграции | SQLAlchemy 2 (async) + Alembic |
-| Object storage | Не входит в MVP; `assets` — только метаданные, граница в `app/lessons` |
-| Лимиты upload/CSV | CSV ≤ 5 MB / 10 000 строк (конфигурируется) |
-| Формула duration | Детерминированная v1: текст ~900 зн/мин, вопрос 30с, определение 10с, картинка 5с |
-| Попытки | Одна активная attempt на assignment |
-| Новая версия урока | Существующее назначение продолжает ссылаться на зафиксированную версию |
-| Leaderboard scope | Организация (tenant) |
-| Подтверждение email | Не требуется до первого login (MVP) |
-| Kafka | topic `edtech.domain.events`, key = organization_id, at-least-once, DLQ-политика на уровне инфраструктуры |
-| ClickHouse | БД `edtech_analytics`, таблица `events` (MergeTree), батч-запись из consumer |
-| SMTP | Yandex SMTP (`smtp.yandex.ru:587`, STARTTLS) |
-| SLA | p95 ≤ 1s для CRUD; тяжёлые операции асинхронны |
 
 ## Переменные окружения
 

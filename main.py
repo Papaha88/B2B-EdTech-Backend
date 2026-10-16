@@ -20,7 +20,7 @@ from app.api.analytics_controller import (
     SubscriptionController,
 )
 from app.api.assignments_controller import AssignmentsController, AttemptsController
-from app.api.auth_controller import activate, login, refresh, register
+from app.api.auth_controller import activate, login, onboarding_organization, refresh, register
 from app.api.departments_controller import DepartmentsController
 from app.api.courses_controller import CoursesController
 from app.api.errors import AppError
@@ -30,9 +30,11 @@ from app.api.exception_handlers import (
     internal_error_handler,
 )
 from app.api.lessons_controller import LessonsController
+from app.api.expansion_controller import AuditController, NotificationTemplatesController, UserRolesController
 from app.api.users_controller import EmployeesController, MeController
 from app.api.workspaces_controller import WorkspacesController
 from app.api.catalog_controller import CatalogController
+from app.api.ai_controller import AiController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
@@ -54,9 +56,17 @@ def _request_id_middleware(app: Any) -> Any:
 
     class RequestIdMiddleware(AbstractMiddleware):
         async def __call__(self, scope, receive, send):
-            if scope["type"] == "http":
-                scope["request_id"] = str(uuid.uuid4())
-            await self.app(scope, receive, send)
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            request_id = str(uuid.uuid4())
+            scope["request_id"] = request_id
+            from app.audit.service import set_request_id, reset_request_id
+            token = set_request_id(request_id)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                reset_request_id(token)
 
     return RequestIdMiddleware(app)
 
@@ -92,7 +102,7 @@ def create_app() -> Litestar:
     # from authentication in jwt_auth still work without a token.
     openapi_config = OpenAPIConfig(
         title=settings.app_name,
-        version="1.0.0",
+        version="1.0.1",
         components=[
             Components(
                 security_schemes={
@@ -119,6 +129,7 @@ def create_app() -> Litestar:
         "/api/v1/auth/login",
         "/api/v1/auth/register",
         "/api/v1/auth/activate",
+        "/api/v1/auth/organization",
         "/api/v1/auth/refresh",
     )
 
@@ -136,6 +147,7 @@ def create_app() -> Litestar:
             register,
             login,
             activate,
+            onboarding_organization,
             refresh,
             MeController,
             EmployeesController,
@@ -144,6 +156,9 @@ def create_app() -> Litestar:
             CatalogController,
             CoursesController,
             LessonsController,
+            NotificationTemplatesController,
+            UserRolesController,
+            AuditController,
             AssignmentsController,
             AttemptsController,
             DashboardController,
@@ -151,6 +166,7 @@ def create_app() -> Litestar:
             LeaderboardController,
             SubscriptionController,
             PlansController,
+            AiController,
         ],
         path=settings.api_prefix,
         cors_config=cors,

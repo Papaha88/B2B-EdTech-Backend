@@ -45,6 +45,14 @@ class ActivateRequest(BaseModel):
     _pw = field_validator("password")(validate_password)
 
 
+class OnboardingOrganizationRequest(BaseModel):
+    token: str
+
+
+class OnboardingOrganizationResponse(BaseModel):
+    organization_slug: str
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
 
@@ -91,6 +99,7 @@ class WorkspaceMemberResponse(BaseModel):
     id: uuid.UUID
     workspace_id: uuid.UUID
     organization_id: uuid.UUID
+    organization_name: str
     can_read: bool
     can_write: bool
     can_assign: bool
@@ -269,32 +278,52 @@ class LessonResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    course_id: uuid.UUID
+    course_id: uuid.UUID | None
     workspace_id: uuid.UUID | None = None
     title: str
     description: str | None
     status: str
     tags: list[str]
     duration_seconds: int | None
+    retry_on_incorrect: bool = False
     current_version_id: uuid.UUID | None
 
 
 class CreateLessonRequest(BaseModel):
-    course_id: uuid.UUID
+    course_id: uuid.UUID | None = None
     workspace_id: uuid.UUID | None = None
     title: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
     tags: list[str] = Field(default_factory=list, max_length=20)
+    retry_on_incorrect: bool = False
 
 
 class UpdateLessonRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=5000)
     tags: list[str] | None = Field(default=None, max_length=20)
+    retry_on_incorrect: bool | None = None
+
+
+class AssignRoleRequest(BaseModel):
+    role_code: Literal["admin", "employee", "methodist", "department_manager", "observer"]
+    department_id: uuid.UUID | None = None
+    workspace_id: uuid.UUID | None = None
+    permissions: list[str] = Field(default_factory=list, max_length=32)
+
+
+class BlockOrderRequest(BaseModel):
+    block_ids: list[uuid.UUID] = Field(min_length=0, max_length=500)
+    expected_version: int = Field(ge=1)
+
+
+class BlockOrderResponse(BaseModel):
+    blocks: list["BlockResponse"]
+    version: int
 
 
 class BlockRequest(BaseModel):
-    type: Literal["text", "image", "video_link", "question_single", "definition_card"]
+    type: Literal["text", "image", "video_link", "question_single", "question_multiple", "question_matching", "definition_card"]
     payload: dict[str, Any]
 
 
@@ -307,6 +336,14 @@ class BlockResponse(BaseModel):
     payload: dict[str, Any]
 
 
+class LessonImageResponse(BaseModel):
+    id: uuid.UUID
+    mime_type: str
+    size_bytes: int
+    checksum: str
+    url: str
+
+
 class LessonVersionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -315,10 +352,117 @@ class LessonVersionResponse(BaseModel):
     status: str
     title: str
     published_at: datetime | None
+    draft_revision: int = 1
+    retry_on_incorrect: bool = False
 
 
 class PaginatedLessons(BaseModel):
     items: list[LessonResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+# --- Lesson reviews ---
+
+
+class SubmitReviewRequest(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    comment: str | None = Field(default=None, max_length=5000)
+
+
+class ReviewResponse(BaseModel):
+    """Semi-anonymous review as seen by admin/methodist — no employee_id.
+
+    ``extra="forbid"`` ensures any accidental inclusion of employee_id in the
+    source dict causes a loud ValidationError rather than silent suppression.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    rating: int
+    comment: str | None
+    created_at: str | None
+    updated_at: str | None
+
+
+class PaginatedReviews(BaseModel):
+    items: list[ReviewResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class ReviewSummaryResponse(BaseModel):
+    lesson_id: str
+    average_rating: float | None
+    total_reviews: int
+    distribution: dict[str, int]
+
+
+class MyReviewResponse(BaseModel):
+    """Employee's own review — includes lesson title."""
+    id: str
+    lesson_id: str
+    lesson_title: str
+    rating: int
+    comment: str | None
+    created_at: str | None
+    updated_at: str | None
+
+
+class PaginatedMyReviews(BaseModel):
+    items: list[MyReviewResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+# --- AI agent ---
+
+
+class AiExecuteRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=10000)
+
+
+class AiActionLogResponse(BaseModel):
+    turn: int
+    tool_name: str
+    arguments: dict[str, Any]
+    result: dict[str, Any] | None
+    error: str | None
+    created_at: str | None
+
+
+class AiSessionResponse(BaseModel):
+    id: str
+    status: str
+    model: str
+    prompt: str
+    turns: int
+    total_tokens: int
+    summary: str | None
+    error: str | None
+    created_at: str | None
+    completed_at: str | None
+
+
+class AiSessionDetailResponse(BaseModel):
+    id: str
+    status: str
+    model: str
+    prompt: str
+    turns: int
+    total_tokens: int
+    summary: str | None
+    error: str | None
+    created_at: str | None
+    completed_at: str | None
+    actions: list[AiActionLogResponse]
+
+
+class PaginatedAiSessions(BaseModel):
+    items: list[AiSessionResponse]
     total: int
     limit: int
     offset: int
@@ -394,6 +538,7 @@ class AnswerResponse(BaseModel):
     answer_id: str
     is_correct: bool | None
     duplicate: bool
+    retried: bool = False
 
 
 class NextBlockResponse(BaseModel):
@@ -402,6 +547,32 @@ class NextBlockResponse(BaseModel):
     position: int
     payload: dict[str, Any]
     total_blocks: int
+
+
+class ReviewBlockAnswer(BaseModel):
+    answer_payload: dict[str, Any]
+    is_correct: bool | None
+    answered_at: str | None
+
+
+class ReviewBlock(BaseModel):
+    block_id: str
+    type: str
+    position: int
+    payload: dict[str, Any]
+    answer: ReviewBlockAnswer | None
+
+
+class AttemptReviewResponse(BaseModel):
+    attempt_id: str
+    assignment_id: str
+    status: str
+    score_percent: int | None
+    progress_percent: int
+    started_at: str | None
+    completed_at: str | None
+    lesson_version_id: str
+    blocks: list[ReviewBlock]
 
 
 # --- Analytics / dashboard ---

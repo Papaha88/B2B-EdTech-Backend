@@ -64,6 +64,12 @@ class TestEventEnvelope:
             "lesson.updated",
             "lesson.published",
             "lesson.deleted",
+            "lesson.image_uploaded",
+            "lesson.block_order_changed",
+            "notification_template.updated",
+            "audit.action_recorded",
+            "user.role_assigned",
+            "user.role_revoked",
             "workspace.created",
             "workspace.member_added",
             "workspace.member_updated",
@@ -75,6 +81,9 @@ class TestEventEnvelope:
             "attempt.completed",
             "notification.requested",
             "subscription.viewed",
+            "lesson.review_submitted",
+            "ai.session.started",
+            "ai.session.completed",
         }
         assert expected == EVENT_TYPES
 
@@ -121,3 +130,69 @@ class TestOnboardingTokenEnvelope:
         encrypted = encrypt_onboarding_token(raw_token)
         assert raw_token not in encrypted
         assert decrypt_onboarding_token(encrypted) == raw_token
+
+
+class TestOnboardingOrganizationLookup:
+    async def test_returns_slug_without_consuming_token(self, session, organization, admin) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from app.auth.security import generate_onboarding_token
+        from app.users.models import OnboardingToken, User
+        from app.users.service import get_onboarding_organization_slug
+
+        employee = User(
+            organization_id=organization.id,
+            email=f"employee-{uuid.uuid4().hex}@test.local",
+            first_name="Test",
+            last_name="Employee",
+            status="pending",
+            role_code="employee",
+        )
+        session.add(employee)
+        await session.flush()
+        raw_token, token_hash = generate_onboarding_token()
+        onboarding_token = OnboardingToken(
+            user_id=employee.id,
+            token_hash=token_hash,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        session.add(onboarding_token)
+        await session.flush()
+
+        slug = await get_onboarding_organization_slug(session, raw_token=raw_token)
+
+        assert slug == organization.slug
+        assert onboarding_token.used_at is None
+
+    async def test_rejects_expired_token(self, session, organization) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        import pytest
+
+        from app.api.errors import NotFoundError
+        from app.auth.security import generate_onboarding_token
+        from app.users.models import OnboardingToken, User
+        from app.users.service import get_onboarding_organization_slug
+
+        employee = User(
+            organization_id=organization.id,
+            email=f"employee-{uuid.uuid4().hex}@test.local",
+            first_name="Test",
+            last_name="Employee",
+            status="pending",
+            role_code="employee",
+        )
+        session.add(employee)
+        await session.flush()
+        raw_token, token_hash = generate_onboarding_token()
+        session.add(
+            OnboardingToken(
+                user_id=employee.id,
+                token_hash=token_hash,
+                expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+            )
+        )
+        await session.flush()
+
+        with pytest.raises(NotFoundError):
+            await get_onboarding_organization_slug(session, raw_token=raw_token)

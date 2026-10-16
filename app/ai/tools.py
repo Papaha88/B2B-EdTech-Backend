@@ -1,0 +1,650 @@
+"""Tool definitions (OpenAI function-calling schema) and executors.
+
+Each executor creates its own DB session (the SSE generator cannot rely on
+the request-scoped session — see Litestar streaming lifecycle) and calls
+the existing service-layer function, which enforces tenant isolation,
+validation, outbox events and audit as usual.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import string
+import uuid
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.infrastructure.db.engine import get_session_factory
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Tool definitions (OpenAI function-calling format)
+# ---------------------------------------------------------------------------
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    # --- Read tools ---
+    {
+        "type": "function",
+        "function": {
+            "name": "list_departments",
+            "description": "List all departments in the organization with their IDs, names, paths and employee counts. Use this to find department IDs for assignments.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_employees",
+            "description": "List employees, optionally filtered by department subtree. Returns id, email, first_name, last_name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "department_id": {"type": "string", "description": "Optional department ID to filter by subtree"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_courses",
+            "description": "List existing courses in the organization.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_lessons",
+            "description": "List existing lessons, optionally filtered by course or status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "course_id": {"type": "string", "description": "Optional course ID"},
+                    "status": {"type": "string", "enum": ["draft", "published", "archived"], "description": "Optional status filter"},
+                },
+                "required": [],
+            },
+        },
+    },
+    # --- Write tools ---
+    {
+        "type": "function",
+        "function": {
+            "name": "create_course",
+            "description": "Create a new course.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Course title"},
+                    "description": {"type": "string", "description": "Optional course description"},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_lesson",
+            "description": "Create a new lesson (draft). After creating, add blocks, then publish. The lesson can be standalone (no course) or belong to a course.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Lesson title"},
+                    "course_id": {"type": "string", "description": "Optional course ID to attach the lesson to"},
+                    "description": {"type": "string", "description": "Optional lesson description"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags"},
+                    "retry_on_incorrect": {"type": "boolean", "description": "If true, employees can re-answer incorrect questions during the attempt. Default false."},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_text_block",
+            "description": "Add a text content block to a lesson draft. Content is sanitized HTML/markdown (allowed tags: p, br, strong, em, ul, ol, li, h1-h4, blockquote, code, pre, a).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string", "description": "Lesson ID"},
+                    "content": {"type": "string", "description": "Text content (HTML or markdown subset)"},
+                },
+                "required": ["lesson_id", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_single_choice",
+            "description": "Add a single-choice question block. The employee picks one option.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "prompt": {"type": "string", "description": "Question text"},
+                    "options": {"type": "object", "description": "Mapping of short keys to option labels, e.g. {\"a\": \"Paris\", \"b\": \"London\"}", "additionalProperties": {"type": "string"}},
+                    "correct_key": {"type": "string", "description": "The key of the correct option"},
+                },
+                "required": ["lesson_id", "prompt", "options", "correct_key"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_multiple_choice",
+            "description": "Add a multiple-choice question block. The employee picks several options.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "options": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Mapping of keys to labels"},
+                    "correct_keys": {"type": "array", "items": {"type": "string"}, "description": "Keys of all correct options"},
+                },
+                "required": ["lesson_id", "prompt", "options", "correct_keys"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_matching",
+            "description": "Add a matching question block. The employee matches left items to right items. Provide left and right as arrays of labels; correct_pairs maps each left label to the correct right label.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "left": {"type": "array", "items": {"type": "string"}, "description": "Left-side labels, e.g. [\"France\", \"Germany\"]"},
+                    "right": {"type": "array", "items": {"type": "string"}, "description": "Right-side labels, e.g. [\"Paris\", \"Berlin\"]"},
+                    "correct_pairs": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Maps each left label to the correct right label"},
+                },
+                "required": ["lesson_id", "prompt", "left", "right", "correct_pairs"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_definition",
+            "description": "Add a definition card block (term + definition).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "term": {"type": "string"},
+                    "definition": {"type": "string"},
+                },
+                "required": ["lesson_id", "term", "definition"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_video_block",
+            "description": "Add a video link block. URL must be HTTPS from youtube.com, youtu.be, vimeo.com, or rutube.ru.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "url": {"type": "string", "description": "Video URL (HTTPS, allowed providers only)"},
+                },
+                "required": ["lesson_id", "url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "publish_lesson",
+            "description": "Publish a lesson. The lesson must have at least one block and a non-empty title. After publishing, the lesson can be assigned to employees.",
+            "parameters": {
+                "type": "object",
+                "properties": {"lesson_id": {"type": "string"}},
+                "required": ["lesson_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "assign_lesson",
+            "description": "Assign a published lesson to employees and/or departments. At least one of employee_ids or department_ids must be provided. Department assignment expands to all active employees in the subtree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "employee_ids": {"type": "array", "items": {"type": "string"}, "description": "Employee IDs to assign"},
+                    "department_ids": {"type": "array", "items": {"type": "string"}, "description": "Department IDs (subtree expanded)"},
+                    "is_required": {"type": "boolean", "description": "Whether the assignment is mandatory. Default true."},
+                    "due_at": {"type": "string", "description": "Optional due date (ISO 8601)"},
+                },
+                "required": ["lesson_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "assign_course",
+            "description": "Assign all published lessons in a course to employees and/or departments.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "course_id": {"type": "string"},
+                    "employee_ids": {"type": "array", "items": {"type": "string"}},
+                    "department_ids": {"type": "array", "items": {"type": "string"}},
+                    "is_required": {"type": "boolean", "description": "Default true."},
+                    "due_at": {"type": "string", "description": "Optional due date (ISO 8601)"},
+                },
+                "required": ["course_id"],
+            },
+        },
+    },
+]
+
+
+# ---------------------------------------------------------------------------
+# Tool executors
+# ---------------------------------------------------------------------------
+
+def _ok(**data) -> dict[str, Any]:
+    return {"success": True, **data}
+
+
+def _err(msg: str) -> dict[str, Any]:
+    return {"success": False, "error": msg}
+
+
+def _uuid_arg(args: dict[str, Any], key: str) -> uuid.UUID | None:
+    """Extract and validate a UUID from tool arguments. Returns None if missing."""
+    raw = args.get(key)
+    if raw is None:
+        return None
+    try:
+        return uuid.UUID(raw)
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid {key}: {raw!r}")
+
+
+def _gen_keys(n: int, prefix: str = "") -> list[str]:
+    """Generate stable single-char keys for matching blocks (a, b, ..., z, l1, l2, ...)."""
+    keys: list[str] = []
+    for i in range(n):
+        if i < 26:
+            keys.append(string.ascii_lowercase[i])
+        else:
+            keys.append(f"{prefix}{i}")
+    return keys
+
+
+async def execute_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Execute a tool call against the service layer.
+
+    Creates its own DB session (independent of any request lifecycle) so
+    that each action commits atomically — if the SSE stream is interrupted,
+    completed actions remain committed.
+    """
+    factory = get_session_factory()
+    try:
+        async with factory() as session:
+            result = await _dispatch(
+                session, tool_name, arguments,
+                organization_id=organization_id, actor_id=actor_id,
+            )
+            await session.commit()
+            return result
+    except Exception as exc:
+        logger.exception("Tool %s failed", tool_name)
+        return _err(str(exc)[:500])
+
+
+async def _dispatch(
+    session: AsyncSession,
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+) -> dict[str, Any]:
+    handler = _TOOL_HANDLERS.get(tool_name)
+    if handler is None:
+        return _err("Unknown tool")
+    return await handler(session, args, organization_id=organization_id, actor_id=actor_id)
+
+
+# --- Read tool handlers ---
+
+async def _list_departments(session, args, *, organization_id, actor_id):
+    from app.departments.models import Department
+    from app.users.models import User
+
+    stmt = (
+        select(Department, func.count(User.id).label("emp_count"))
+        .outerjoin(User, (User.department_id == Department.id) & (User.status == "active"))
+        .where(Department.organization_id == organization_id, Department.status == "active")
+        .group_by(Department)
+        .order_by(Department.path)
+    )
+    result = await session.execute(stmt)
+    items = [
+        {"id": str(d.id), "name": d.name, "path": d.path, "employees": emp_count}
+        for d, emp_count in result.all()
+    ]
+    return _ok(departments=items)
+
+
+async def _list_employees(session, args, *, organization_id, actor_id):
+    from app.departments.models import Department
+    from app.users.models import User
+
+    dept_id = args.get("department_id")
+    stmt = select(User).where(
+        User.organization_id == organization_id, User.status == "active"
+    )
+    if dept_id:
+        try:
+            did = uuid.UUID(dept_id)
+        except (ValueError, TypeError):
+            return _err("Invalid department_id")
+        dept = await session.get(Department, did)
+        if dept is None or dept.organization_id != organization_id:
+            return _err("Department not found")
+        stmt = stmt.where(User.department_id == did)
+    result = await session.execute(stmt.order_by(User.first_name, User.last_name))
+    return _ok(employees=[
+        {"id": str(u.id), "email": u.email, "first_name": u.first_name, "last_name": u.last_name}
+        for u in result.scalars()
+    ])
+
+
+async def _list_courses(session, args, *, organization_id, actor_id):
+    from app.lessons.models import Course
+
+    result = await session.execute(
+        select(Course).where(Course.organization_id == organization_id).order_by(Course.created_at)
+    )
+    return _ok(courses=[
+        {"id": str(c.id), "title": c.title, "description": c.description}
+        for c in result.scalars()
+    ])
+
+
+async def _list_lessons(session, args, *, organization_id, actor_id):
+    from app.lessons.models import Course, Lesson
+
+    stmt = select(Lesson).where(Lesson.organization_id == organization_id)
+    if args.get("course_id"):
+        try:
+            cid = uuid.UUID(args["course_id"])
+        except (ValueError, TypeError):
+            return _err("Invalid course_id")
+        course = await session.get(Course, cid)
+        if course is None or course.organization_id != organization_id:
+            return _err("Course not found")
+        stmt = stmt.where(Lesson.course_id == cid)
+    if args.get("status"):
+        stmt = stmt.where(Lesson.status == args["status"])
+    result = await session.execute(stmt.order_by(Lesson.created_at))
+    return _ok(lessons=[
+        {"id": str(l.id), "title": l.title, "status": l.status, "course_id": str(l.course_id) if l.course_id else None}
+        for l in result.scalars()
+    ])
+
+
+# --- Write tool handlers ---
+
+async def _create_course(session, args, *, organization_id, actor_id):
+    from app.courses.service import create_course
+
+    course = await create_course(
+        session, organization_id=organization_id, actor_id=actor_id,
+        title=args["title"], description=args.get("description"),
+    )
+    await session.flush()
+    return _ok(course_id=str(course.id), title=course.title)
+
+
+async def _create_lesson(session, args, *, organization_id, actor_id):
+    from app.lessons.service import create_lesson
+
+    course_id = None
+    if args.get("course_id"):
+        try:
+            course_id = uuid.UUID(args["course_id"])
+        except (ValueError, TypeError):
+            return _err("Invalid course_id")
+
+    lesson = await create_lesson(
+        session, organization_id=organization_id, actor_id=actor_id,
+        title=args["title"], course_id=course_id,
+        description=args.get("description"), tags=args.get("tags"),
+        retry_on_incorrect=args.get("retry_on_incorrect", False),
+    )
+    await session.flush()
+    return _ok(lesson_id=str(lesson.id), title=lesson.title)
+
+
+async def _add_text_block(session, args, *, organization_id, actor_id):
+    from app.lessons.service import add_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    block = await add_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+        block_type="text", payload={"content": args["content"]},
+    )
+    await session.flush()
+    return _ok(block_id=str(block.id), position=block.position)
+
+
+async def _add_single_choice(session, args, *, organization_id, actor_id):
+    from app.lessons.service import add_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    block = await add_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+        block_type="question_single",
+        payload={
+            "prompt": args["prompt"],
+            "options": args["options"],
+            "correct_option_key": args["correct_key"],
+        },
+    )
+    await session.flush()
+    return _ok(block_id=str(block.id), position=block.position)
+
+
+async def _add_multiple_choice(session, args, *, organization_id, actor_id):
+    from app.lessons.service import add_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    block = await add_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+        block_type="question_multiple",
+        payload={
+            "prompt": args["prompt"],
+            "options": args["options"],
+            "correct_option_keys": args["correct_keys"],
+        },
+    )
+    await session.flush()
+    return _ok(block_id=str(block.id), position=block.position)
+
+
+async def _add_matching(session, args, *, organization_id, actor_id):
+    """Transform LLM-friendly labels into the internal key-based schema."""
+    from app.lessons.service import add_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+
+    left_labels: list[str] = args["left"]
+    right_labels: list[str] = args["right"]
+    correct_pairs_labels: dict[str, str] = args["correct_pairs"]
+
+    left_keys = _gen_keys(len(left_labels))
+    right_keys = _gen_keys(len(right_labels))
+
+    left_map = dict(zip(left_labels, left_keys))
+    right_map = dict(zip(right_labels, right_keys))
+
+    left_items = [{"key": k, "label": lbl} for lbl, k in zip(left_labels, left_keys)]
+    right_items = [{"key": k, "label": lbl} for lbl, k in zip(right_labels, right_keys)]
+    correct_pairs = {
+        left_map[lbl]: right_map[rlbl]
+        for lbl, rlbl in correct_pairs_labels.items()
+        if lbl in left_map and rlbl in right_map
+    }
+
+    block = await add_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+        block_type="question_matching",
+        payload={
+            "prompt": args["prompt"],
+            "left_items": left_items,
+            "right_items": right_items,
+            "correct_pairs": correct_pairs,
+        },
+    )
+    await session.flush()
+    return _ok(block_id=str(block.id), position=block.position)
+
+
+async def _add_definition(session, args, *, organization_id, actor_id):
+    from app.lessons.service import add_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    block = await add_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+        block_type="definition_card",
+        payload={"term": args["term"], "definition": args["definition"]},
+    )
+    await session.flush()
+    return _ok(block_id=str(block.id), position=block.position)
+
+
+async def _add_video_block(session, args, *, organization_id, actor_id):
+    from app.lessons.service import add_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    block = await add_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+        block_type="video_link", payload={"url": args["url"]},
+    )
+    await session.flush()
+    return _ok(block_id=str(block.id), position=block.position)
+
+
+async def _publish_lesson(session, args, *, organization_id, actor_id):
+    from app.lessons.service import publish_lesson
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    version = await publish_lesson(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+    )
+    await session.flush()
+    return _ok(lesson_id=str(lesson_id), version_number=version.version_number)
+
+
+async def _assign_lesson(session, args, *, organization_id, actor_id):
+    from app.assignments.service import create_assignments
+
+    employee_ids = [uuid.UUID(e) for e in args.get("employee_ids", [])]
+    department_ids = [uuid.UUID(d) for d in args.get("department_ids", [])]
+    if not employee_ids and not department_ids:
+        return _err("At least one of employee_ids or department_ids is required")
+
+    from datetime import datetime
+    due_at_raw = args.get("due_at")
+    due_at = datetime.fromisoformat(due_at_raw) if due_at_raw else None
+
+    created = await create_assignments(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=uuid.UUID(args["lesson_id"]),
+        employee_ids=employee_ids, department_ids=department_ids,
+        due_at=due_at,
+        is_required=args.get("is_required", True),
+    )
+    await session.flush()
+    return _ok(lesson_id=args["lesson_id"], assignments_count=len(created))
+
+
+async def _assign_course(session, args, *, organization_id, actor_id):
+    from app.assignments.service import create_assignments
+
+    employee_ids = [uuid.UUID(e) for e in args.get("employee_ids", [])]
+    department_ids = [uuid.UUID(d) for d in args.get("department_ids", [])]
+    if not employee_ids and not department_ids:
+        return _err("At least one of employee_ids or department_ids is required")
+
+    from datetime import datetime
+    due_at_raw = args.get("due_at")
+    due_at = datetime.fromisoformat(due_at_raw) if due_at_raw else None
+
+    created = await create_assignments(
+        session, organization_id=organization_id, actor_id=actor_id,
+        course_id=uuid.UUID(args["course_id"]),
+        employee_ids=employee_ids, department_ids=department_ids,
+        due_at=due_at,
+        is_required=args.get("is_required", True),
+    )
+    await session.flush()
+    return _ok(course_id=args["course_id"], assignments_count=len(created))
+
+
+# --- Registry ---
+
+_TOOL_HANDLERS = {
+    "list_departments": _list_departments,
+    "list_employees": _list_employees,
+    "list_courses": _list_courses,
+    "list_lessons": _list_lessons,
+    "create_course": _create_course,
+    "create_lesson": _create_lesson,
+    "add_text_block": _add_text_block,
+    "add_single_choice": _add_single_choice,
+    "add_multiple_choice": _add_multiple_choice,
+    "add_matching": _add_matching,
+    "add_definition": _add_definition,
+    "add_video_block": _add_video_block,
+    "publish_lesson": _publish_lesson,
+    "assign_lesson": _assign_lesson,
+    "assign_course": _assign_course,
+}

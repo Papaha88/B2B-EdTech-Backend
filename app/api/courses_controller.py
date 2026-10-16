@@ -17,9 +17,11 @@ from app.api.dtos import (
     UpdateCourseRequest,
 )
 from app.auth.guards import load_user, require_admin
+from app.auth.permissions import check_permission, grants_for, effective_roles, ROLE_PERMISSIONS
 from app.courses.service import (
     create_course,
     delete_course,
+    get_course,
     list_courses,
     update_course,
 )
@@ -32,7 +34,6 @@ class CoursesController(Controller):
     dependencies = {
         "session": Provide(get_db_session),
         "user": Provide(load_user),
-        "_admin": Provide(require_admin),
     }
     tags = ["courses"]
 
@@ -43,11 +44,24 @@ class CoursesController(Controller):
         user: User,
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
         offset: Annotated[int, Parameter(ge=0)] = 0,
-        _admin: None = None,
     ) -> PaginatedCourses:
-        courses, total = await list_courses(
-            session, organization_id=user.organization_id, limit=limit, offset=offset
-        )
+        scoped_workspaces = None
+        roles = await effective_roles(session, user)
+        if "admin" not in roles:
+            grants = await grants_for(session, user)
+            if "methodist" in roles:
+                await check_permission(session, user, "courses:manage")
+            else:
+                if not grants:
+                    from app.api.errors import AuthorizationError
+                    raise AuthorizationError("Course read access is not granted")
+                scoped_grants = [g for g in grants if "courses:read" in (set(g.permissions or ()) | ROLE_PERMISSIONS.get(g.role_code, set()))]
+                if not scoped_grants:
+                    from app.api.errors import AuthorizationError
+                    raise AuthorizationError("Course read access is not granted")
+                scopes = {g.workspace_id for g in scoped_grants}
+                scoped_workspaces = [] if None in scopes else list(scopes)
+        courses, total = await list_courses(session, organization_id=user.organization_id, limit=limit, offset=offset, workspace_ids=scoped_workspaces)
         return PaginatedCourses(
             items=[CourseResponse.model_validate(c, from_attributes=True) for c in courses],
             total=total,
@@ -61,8 +75,9 @@ class CoursesController(Controller):
         session: AsyncSession,
         user: User,
         data: Annotated[CreateCourseRequest, Body()],
-        _admin: None = None,
     ) -> CourseResponse:
+        if user.role_code != "admin":
+            await check_permission(session, user, "courses:manage", workspace_id=data.workspace_id)
         course = await create_course(
             session,
             organization_id=user.organization_id,
@@ -80,8 +95,10 @@ class CoursesController(Controller):
         course_id: uuid.UUID,
         user: User,
         data: Annotated[UpdateCourseRequest, Body()],
-        _admin: None = None,
     ) -> CourseResponse:
+        course = await get_course(session, organization_id=user.organization_id, course_id=course_id)
+        if user.role_code != "admin":
+            await check_permission(session, user, "courses:manage", workspace_id=course.workspace_id)
         course = await update_course(
             session,
             organization_id=user.organization_id,
@@ -97,8 +114,8 @@ class CoursesController(Controller):
         session: AsyncSession,
         course_id: uuid.UUID,
         user: User,
-        _admin: None = None,
     ) -> None:
+        await require_admin(user, session)
         await delete_course(
             session,
             organization_id=user.organization_id,

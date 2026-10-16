@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -54,6 +55,10 @@ class Lesson(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     cover_asset_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Allow re-answering an incorrect question block while the attempt is in
+    # progress. Snapshotted onto LessonVersion at publish time so the pinned
+    # version controls retry behavior for existing assignments.
+    retry_on_incorrect: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     status: Mapped[str] = mapped_column(
         Enum("draft", "published", "archived", name="lesson_status"),
@@ -76,6 +81,7 @@ class LessonVersion(UUIDPrimaryKeyMixin, Base):
         UUID(as_uuid=True), ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False, index=True
     )
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    draft_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(
         Enum("draft", "published", name="lesson_version_status"),
         default="draft",
@@ -84,6 +90,7 @@ class LessonVersion(UUIDPrimaryKeyMixin, Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retry_on_incorrect: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -115,6 +122,8 @@ class Block(UUIDPrimaryKeyMixin, Base):
             "image",
             "video_link",
             "question_single",
+            "question_multiple",
+            "question_matching",
             "definition_card",
             name="block_type",
         ),
