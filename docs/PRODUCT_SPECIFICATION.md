@@ -37,6 +37,7 @@ Multi-tenant платформа для корпоративного обучен
 | Пароли | Argon2 (argon2-cffi) |
 | Контент-санитизация | bleach + tinycss2 |
 | Менеджер пакетов | uv |
+| AI-агент | OpenAI-compatible API (A6API), `glm-5.3`, streaming SSE, tool-calling |
 | Контейнеризация | Docker Compose (api + workers + postgres + kafka + clickhouse + redis) |
 | CI | GitHub Actions (build & push Docker image) |
 | Тесты | pytest + pytest-asyncio |
@@ -61,6 +62,8 @@ app/
   notifications/       # email tasks, SMTP, editable templates
   subscriptions/       # plans (Free, Starter, Team)
   audit/               # AuditRecord, request_id correlation
+  reviews/             # semi-anonymous lesson reviews
+  ai/                  # AI agent: client, tools, streaming loop, sessions
   infrastructure/      # config, db engine, background workers
 ```
 
@@ -394,6 +397,14 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `GET` | `/subscription` | admin | Текущий план и лимиты |
 | `GET` | `/plans` | authenticated | Free, Starter, Team |
 
+### 9.11. AI Agent
+
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `POST` | `/ai/execute` | admin | SSE-stream: natural-language → tool-calling → actions |
+| `GET` | `/ai/sessions` | admin | История AI-сессий |
+| `GET` | `/ai/sessions/{id}` | admin | Детали сессии + action log |
+
 ### 9.9. Workspaces
 
 | Method | Path | Permission | Назначение |
@@ -429,6 +440,8 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 ## 10. Event-driven архитектура
 
 Платформа построена на event-driven подходе: каждое значимое бизнес-действие порождает доменное событие, которое проходит предсказуемый жизненный цикл и драйвит асинхронные side-эффекты (аналитика, уведомления, аудит). Это развязывает синхронный HTTP-запрос от тяжёлых фоновых операций и обеспечивает наблюдаемость и воспроизводимость состояния.
+
+AI-агент интегрирован в этот пайплайн: его действия идут через существующие service-функции (каждая эмитит outbox event как обычно), а сессии агента эмитят собственные события `ai.session.started` / `ai.session.completed`, которые автоматически попадают в ClickHouse через существующий analytics consumer.
 
 ### 10.1. Transactional outbox pattern
 
@@ -512,7 +525,7 @@ HTTP request
 
 **Notifications:** `notification.requested`, `notification_template.updated`
 
-**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`
+**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`
 
 **Workspaces:** `workspace.created`, `workspace.member_added`, `workspace.member_updated`, `workspace.deleted`, `workspace.invited`
 

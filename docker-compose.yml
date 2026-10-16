@@ -18,6 +18,9 @@ services:
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_SENDER_EMAIL=${SMTP_USER:-}
       - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
+      - AI_API_KEY=${AI_API_KEY:-}
+      - AI_BASE_URL=${AI_BASE_URL:-https://api.a6api.com/v1}
+      - AI_MODEL=${AI_MODEL:-glm-5.3}
       - LESSON_IMAGE_STORAGE_PATH=/data/lesson-images
     volumes:
       - lesson_images:/data/lesson-images

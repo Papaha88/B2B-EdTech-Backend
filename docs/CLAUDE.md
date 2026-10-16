@@ -1,8 +1,7 @@
-
 # B2B EdTech LMS Backend — Product Specification
 
-**Версия:** 2.0
-**Дата:** 2026-10-13
+**Версия:** 2.0  
+**Дата:** 2026-10-13  
 **Язык API:** English identifiers; пользовательский контент может быть на русском
 
 ---
@@ -26,21 +25,22 @@ Multi-tenant платформа для корпоративного обучен
 
 ## 2. Технологический стек
 
-| Слой                              | Технология                                                   |
-| ------------------------------------- | ---------------------------------------------------------------------- |
-| Язык                              | Python 3.14                                                            |
-| Web-фреймворк                | Litestar 2.24 (`[jwt, standard]`), REST/JSON, async                  |
-| БД (source of truth)                | PostgreSQL 17 + SQLAlchemy 2 (async) + Alembic                         |
-| Очередь событий         | Kafka (Confluent, topic`edtech.domain.events`)                       |
-| Аналитика (read model)       | ClickHouse (ReplacingMergeTree, batch-insert)                          |
-| Кэш / rate-limit                   | Redis 7                                                                |
-| Почта                            | Yandex SMTP через aiosmtplib (STARTTLS)                           |
-| Пароли                          | Argon2 (argon2-cffi)                                                   |
-| Контент-санитизация | bleach + tinycss2                                                      |
-| Менеджер пакетов       | uv                                                                     |
-| Контейнеризация        | Docker Compose (api + workers + postgres + kafka + clickhouse + redis) |
-| CI                                    | GitHub Actions (build & push Docker image)                             |
-| Тесты                            | pytest + pytest-asyncio                                                |
+| Слой | Технология |
+|---|---|
+| Язык | Python 3.14 |
+| Web-фреймворк | Litestar 2.24 (`[jwt, standard]`), REST/JSON, async |
+| БД (source of truth) | PostgreSQL 17 + SQLAlchemy 2 (async) + Alembic |
+| Очередь событий | Kafka (Confluent, topic `edtech.domain.events`) |
+| Аналитика (read model) | ClickHouse (ReplacingMergeTree, batch-insert) |
+| Кэш / rate-limit | Redis 7 |
+| Почта | Yandex SMTP через aiosmtplib (STARTTLS) |
+| Пароли | Argon2 (argon2-cffi) |
+| Контент-санитизация | bleach + tinycss2 |
+| Менеджер пакетов | uv |
+| AI-агент | OpenAI-compatible API (A6API), `glm-5.3`, streaming SSE, tool-calling |
+| Контейнеризация | Docker Compose (api + workers + postgres + kafka + clickhouse + redis) |
+| CI | GitHub Actions (build & push Docker image) |
+| Тесты | pytest + pytest-asyncio |
 
 ---
 
@@ -62,6 +62,8 @@ app/
   notifications/       # email tasks, SMTP, editable templates
   subscriptions/       # plans (Free, Starter, Team)
   audit/               # AuditRecord, request_id correlation
+  reviews/             # semi-anonymous lesson reviews
+  ai/                  # AI agent: client, tools, streaming loop, sessions
   infrastructure/      # config, db engine, background workers
 ```
 
@@ -73,58 +75,58 @@ Route handlers остаются тонкими: parsing/validation запрос�
 
 ### 4.1. Organization и Workspaces
 
-| Сущность    | Назначение                                                                                                                                                                                                                                 |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Organization`    | Компания и основной tenant данных.`id`, `name`, `slug` (unique), `status` (active/suspended).                                                                                                                         |
-| `Workspace`       | Учебное пространство.`kind` = `organization` (автоматически при регистрации) или `cross_organization` (явно созданное для совместного использования). |
-| `WorkspaceMember` | Членство организации в workspace с правами`can_read`, `can_write`, `can_assign`.                                                                                                                                   |
-| `Plan`            | Тариф: Free, Starter, Team.`max_employees`, `price_monthly_usd`.                                                                                                                                                                            |
-| `Subscription`    | Подписка организации на план. Одна на организацию.                                                                                                                                                         |
+| Сущность | Назначение |
+|---|---|
+| `Organization` | Компания и основной tenant данных. `id`, `name`, `slug` (unique), `status` (active/suspended). |
+| `Workspace` | Учебное пространство. `kind` = `organization` (автоматически при регистрации) или `cross_organization` (явно созданное для совместного использования). |
+| `WorkspaceMember` | Членство организации в workspace с правами `can_read`, `can_write`, `can_assign`. |
+| `Plan` | Тариф: Free, Starter, Team. `max_employees`, `price_monthly_usd`. |
+| `Subscription` | Подписка организации на план. Одна на организацию. |
 
 ### 4.2. Пользователи и роли
 
-| Сущность                      | Назначение                                                                                                                                                                   |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `User`                              | Пользователь.`organization_id`, `email` (unique per tenant), `role_code`, `status` (pending/active/blocked), `department_id`.                                    |
-| `Role`                              | Системная роль:`admin`, `employee`, `methodist`, `department_manager`, `observer`.                                                                              |
-| `UserRoleAssignment`                | Назначаемая роль с scope: department, workspace и/или дополнительные permissions. Пользователь может иметь несколько. |
-| `OnboardingToken`                   | Одноразовый токен активации (hashed, TTL 72ч).                                                                                                               |
-| `CsvImportJob` / `CsvImportError` | Асинхронный импорт сотрудников со статусом и построчными ошибками.                                                           |
+| Сущность | Назначение |
+|---|---|
+| `User` | Пользователь. `organization_id`, `email` (unique per tenant), `role_code`, `status` (pending/active/blocked), `department_id`. |
+| `Role` | Системная роль: `admin`, `employee`, `methodist`, `department_manager`, `observer`. |
+| `UserRoleAssignment` | Назначаемая роль с scope: department, workspace и/или дополнительные permissions. Пользователь может иметь несколько. |
+| `OnboardingToken` | Одноразовый токен активации (hashed, TTL 72ч). |
+| `CsvImportJob` / `CsvImportError` | Асинхронный импорт сотрудников со статусом и построчными ошибками. |
 
 ### 4.3. Департаменты
 
-| Сущность | Назначение                                                                                                                                                                                                                        |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Department`   | Узел дерева.`organization_id`, `parent_id` (adjacency list, source of truth), `path` (materialized path из ID, производный кэш), `depth`, `status` (active/archived), `name` (unique among siblings). |
+| Сущность | Назначение |
+|---|---|
+| `Department` | Узел дерева. `organization_id`, `parent_id` (adjacency list, source of truth), `path` (materialized path из ID, производный кэш), `depth`, `status` (active/archived), `name` (unique among siblings). |
 
 Структурные мутации (create/move/delete/restore) сериализуются per-tenant advisory-локом `pg_advisory_xact_lock`. Лимиты: глубина ≤ 10, узлов ≤ 500 (конфигурируется).
 
 ### 4.4. Курсы и уроки
 
-| Сущность  | Назначение                                                                                                                                                                                                                                                                                         |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Course`        | Контейнер для уроков.`organization_id`, `workspace_id`, `title`, `description`.                                                                                                                                                                                                    |
-| `Lesson`        | Логический микроурок.`organization_id`, `workspace_id`, `course_id` (**nullable** — урок может быть самостоятельным), `title`, `description`, `status` (draft/published/archived), `current_version_id`, `tags`, `duration_seconds`. |
-| `LessonVersion` | Неизменяемый снимок контента.`lesson_id`, `version_number`, `status` (draft/published), `draft_revision`, `title`, `description`, `duration_seconds`, `published_at`.                                                                                              |
-| `Block`         | Типизированный элемент урока.`lesson_version_id`, `type`, `position` (unique per version), `payload` (JSONB).                                                                                                                                                              |
-| `Asset`         | Метаданные загруженного изображения.`storage_key`, `mime_type`, `size_bytes`, `checksum` (SHA-256).                                                                                                                                                                 |
+| Сущность | Назначение |
+|---|---|
+| `Course` | Контейнер для уроков. `organization_id`, `workspace_id`, `title`, `description`. |
+| `Lesson` | Логический микроурок. `organization_id`, `workspace_id`, `course_id` (**nullable** — урок может быть самостоятельным), `title`, `description`, `status` (draft/published/archived), `current_version_id`, `tags`, `duration_seconds`, `retry_on_incorrect` (bool — разрешить переответ на неправильный вопрос во время попытки). |
+| `LessonVersion` | Неизменяемый снимок контента. `lesson_id`, `version_number`, `status` (draft/published), `draft_revision`, `title`, `description`, `duration_seconds`, `retry_on_incorrect` (снапшот настройки на момент публикации — попытка ведёт себя по версии, на которую она зафиксирована), `published_at`. |
+| `Block` | Типизированный элемент урока. `lesson_version_id`, `type`, `position` (unique per version), `payload` (JSONB). |
+| `Asset` | Метаданные загруженного изображения. `storage_key`, `mime_type`, `size_bytes`, `checksum` (SHA-256). |
 
 ### 4.5. Назначения и попытки
 
-| Сущность  | Назначение                                                                                                                                                                                                                                                |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Assignment`    | Назначение версии урока сотруднику.`employee_id`, `lesson_id`, `lesson_version_id`, `due_at`, `is_required`, `status` (assigned/in_progress/completed/expired). Unique: `(employee_id, lesson_id, lesson_version_id)`. |
-| `Attempt`       | Попытка прохождения.`assignment_id`, `lesson_version_id`, `status` (in_progress/completed/abandoned), `progress_percent`, `score_percent`. Одна активная attempt на assignment (partial unique index).                    |
-| `AttemptAnswer` | Ответ на блок.`attempt_id`, `block_id`, `answer_payload`, `is_correct`, `idempotency_key`. Unique: `(attempt_id, block_id)` и `(attempt_id, idempotency_key)`.                                                                            |
+| Сущность | Назначение |
+|---|---|
+| `Assignment` | Назначение версии урока сотруднику. `employee_id`, `lesson_id`, `lesson_version_id`, `due_at`, `is_required`, `status` (assigned/in_progress/completed/expired). Unique: `(employee_id, lesson_id, lesson_version_id)`. |
+| `Attempt` | Попытка прохождения. `assignment_id`, `lesson_version_id`, `status` (in_progress/completed/abandoned), `progress_percent`, `score_percent`. Одна активная attempt на assignment (partial unique index). |
+| `AttemptAnswer` | Ответ на блок. `attempt_id`, `block_id`, `answer_payload`, `is_correct`, `idempotency_key`. Unique: `(attempt_id, block_id)` и `(attempt_id, idempotency_key)`. |
 
 ### 4.6. События и аудит
 
-| Сущность         | Назначение                                                                                                                                                                                                                                    |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OutboxEvent`          | Domain event envelope.`event_id` (unique), `event_type`, `event_version`, `occurred_at`, `actor_id`, `organization_id`, `workspace_id`, `department_id`, `aggregate_type`, `aggregate_id`, `payload`, `status`, `attempts`.   |
-| `AuditRecord`          | Неизменяемая запись бизнес-действия.`organization_id`, `actor_user_id`, `actor_type`, `action`, `target_type`, `target_id`, `occurred_at`, `request_id`, `changes` (JSONB), `department_scope_ids`. |
-| `EmailTask`            | Задача отправки email.`recipient_email`, `template`, `payload`, `status`, `attempts`.                                                                                                                                           |
-| `NotificationTemplate` | Настраиваемый шаблон письма.`(organization_id, template_key)` unique, `subject_template`, `body_text_template`, `body_html_template`, `enabled`, `version`.                                                        |
+| Сущность | Назначение |
+|---|---|
+| `OutboxEvent` | Domain event envelope. `event_id` (unique), `event_type`, `event_version`, `occurred_at`, `actor_id`, `organization_id`, `workspace_id`, `department_id`, `aggregate_type`, `aggregate_id`, `payload`, `status`, `attempts`. |
+| `AuditRecord` | Неизменяемая запись бизнес-действия. `organization_id`, `actor_user_id`, `actor_type`, `action`, `target_type`, `target_id`, `occurred_at`, `request_id`, `changes` (JSONB), `department_scope_ids`. |
+| `EmailTask` | Задача отправки email. `recipient_email`, `template`, `payload`, `status`, `attempts`. |
+| `NotificationTemplate` | Настраиваемый шаблон письма. `(organization_id, template_key)` unique, `subject_template`, `body_text_template`, `body_html_template`, `enabled`, `version`. |
 
 ---
 
@@ -132,13 +134,13 @@ Route handlers остаются тонкими: parsing/validation запрос�
 
 ### 5.1. Системные роли
 
-| Роль               | Базовые permissions                                                                                               |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `admin`              | `*` — полное управление организацией                                                      |
-| `employee`           | `profile:read:self`, `assignments:read:self`, `lessons:take`                                                       |
-| `methodist`          | `lessons:manage`, `courses:manage`, `courses:read`                                                                 |
+| Роль | Базовые permissions |
+|---|---|
+| `admin` | `*` — полное управление организацией |
+| `employee` | `profile:read:self`, `assignments:read:self`, `lessons:take` |
+| `methodist` | `lessons:manage`, `courses:manage`, `courses:read` |
 | `department_manager` | `employees:read:department`, `assignments:read:department`, `analytics:read:department`, `audit:read:department` |
-| `observer`           | `courses:read`, `assignments:read`, `analytics:read`                                                               |
+| `observer` | `courses:read`, `assignments:read`, `analytics:read` |
 
 Пользователь может иметь несколько ролей через `UserRoleAssignment`. Эффективные права вычисляются детерминированно по permissions и scopes. Deny/ограничения tenant isolation всегда имеют приоритет.
 
@@ -233,31 +235,41 @@ Permission checks выполняются на каждом защищённом 
 1. Employee открывает assignment; создаётся или возвращается активная attempt.
 2. Attempt фиксирует `lesson_version_id`.
 3. Клиент запрашивает блоки последовательно; правильные ответы удалены из payload.
-4. Ответ валидируется по snapshot версии; результат сохраняется с `idempotency_key`.
-5. После последнего блока сервер рассчитывает `progress_percent` и `score_percent`.
-6. Attempt → `completed`; assignment → соответствующий статус.
-7. События `attempt.started`, `attempt.answer_submitted`, `attempt.completed`.
+4. Ответ валидируется по snapshot версии; результат сохраняется с `idempotency_key`. Сервер немедленно возвращает `is_correct`.
+5. **Retry на неправильный ответ**: если `retry_on_incorrect=True` на версии урока, сотрудник может повторно отправить ответ на тот же блок (новый `idempotency_key`) — предыдущий ответ заменяется, `is_correct` пересчитывается. Разрешён только retry неправильных ответов на вопросы; правильные ответы и контентные блоки переответить нельзя. `get_next_block` возвращает первый неотвеченный **или** неправильно отвеченный вопросный блок, пока не останется ни одного. Score при завершении считается по финальному состоянию ответов.
+6. После последнего блока сервер рассчитывает `progress_percent` и `score_percent`.
+7. Attempt → `completed`; assignment → соответствующий статус.
+8. События `attempt.started`, `attempt.answer_submitted` (payload включает `retried: bool`), `attempt.completed`.
+
+### 7.8. Review пройденного урока
+
+1. Employee открывает завершённую попытку через `GET /attempts/{id}/review`.
+2. Возвращаются все блоки версии урока (в порядке position), полный payload каждого блока (включая правильные ответы — попытка финальна, раскрытие корректно) и ответ пользователя на каждый блок (`answer_payload`, `is_correct`, `answered_at`).
+3. Для контентных блоков (text, image, video_link, definition_card) `is_correct = null`.
+4. Также возвращаются `score_percent`, `progress_percent`, `started_at`, `completed_at`.
+5. Незавершённая попытка → `409 ConflictError`.
+6. Доступ: владелец попытки или admin (те же проверки, что у остальных attempt-эндпоинтов).
+7. Cross-tenant доступ → `404 NotFoundError` (без раскрытия существования).
 
 ---
 
 ## 8. Типы блоков и валидация
 
-| Тип                | Payload                                                        | Валидация                                                               |
-| --------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `text`              | `content`                                                    | Непустая строка; sanitize через bleach (whitelist тегов) |
-| `image`             | `asset_id`, `alt`                                          | UUID-формат; alt sanitize                                                  |
-| `video_link`        | `url`                                                        | Только HTTPS; whitelist хостов: youtube, youtu.be, vimeo, rutube     |
-| `question_single`   | `prompt`, `options` (dict 2–10), `correct_option_key`   | key ∈ options; sanitize                                                         |
-| `question_multiple` | `prompt`, `options`, `correct_option_keys` (list)        | Непустой unique subset;`scoring_policy: exact_set_v1`                  |
-| `question_matching` | `prompt`, `left_items`, `right_items`, `correct_pairs` | 2–10 items, one-to-one mapping;`matching_policy: one_to_one_v1`               |
-| `definition_card`   | `term`, `definition`                                       | Непустые; sanitize                                                       |
+| Тип | Payload | Валидация |
+|---|---|---|
+| `text` | `content` | Непустая строка; sanitize через bleach (whitelist тегов) |
+| `image` | `asset_id`, `alt` | UUID-формат; alt sanitize |
+| `video_link` | `url` | Только HTTPS; whitelist хостов: youtube, youtu.be, vimeo, rutube |
+| `question_single` | `prompt`, `options` (dict 2–10), `correct_option_key` | key ∈ options; sanitize |
+| `question_multiple` | `prompt`, `options`, `correct_option_keys` (list) | Непустой unique subset; `scoring_policy: exact_set_v1` |
+| `question_matching` | `prompt`, `left_items`, `right_items`, `correct_pairs` | 2–10 items, one-to-one mapping; `matching_policy: one_to_one_v1` |
+| `definition_card` | `term`, `definition` | Непустые; sanitize |
 
 **Санитизация MDX/HTML**: `bleach.clean()` с whitelist: `p, br, strong, em, ul, ol, li, h1-h4, blockquote, code, pre, a`. Атрибуты — только `href, title` для `<a>`. Strip=True.
 
 **Защита ответов**: `strip_correct_answers()` удаляет `correct_option_key`, `correct_option_keys`, `correct_pairs` из payload перед отдачей ученику.
 
 **Формула длительности** (детерминированная v1):
-
 - text: ~900 зн/мин (1/15 сек на символ)
 - question_*: 30 сек
 - definition_card: 10 сек
@@ -273,126 +285,139 @@ Permission checks выполняются на каждом защищённом 
 
 ### 9.1. Auth
 
-| Method   | Path                   | Назначение                                  |
-| -------- | ---------------------- | ----------------------------------------------------- |
-| `POST` | `/auth/register`     | Регистрация организации + admin |
-| `POST` | `/auth/login`        | Login (email + organization slug + password)          |
-| `POST` | `/auth/activate`     | Активация по onboarding token              |
-| `POST` | `/auth/organization` | Onboarding: создать организацию     |
-| `POST` | `/auth/refresh`      | Обновление JWT                              |
-| `GET`  | `/health`            | Health check                                          |
+| Method | Path | Назначение |
+|---|---|---|
+| `POST` | `/auth/register` | Регистрация организации + admin |
+| `POST` | `/auth/login` | Login (email + organization slug + password) |
+| `POST` | `/auth/activate` | Активация по onboarding token |
+| `POST` | `/auth/organization` | Onboarding: создать организацию |
+| `POST` | `/auth/refresh` | Обновление JWT |
+| `GET` | `/health` | Health check |
 
 Auth-эндпоинты защищены rate limit (10 запросов/мин).
 
 ### 9.2. Users
 
-| Method    | Path                        | Permission    | Назначение                        |
-| --------- | --------------------------- | ------------- | ------------------------------------------- |
-| `GET`   | `/me`                     | authenticated | Профиль                              |
-| `PATCH` | `/me`                     | authenticated | Редактирование профиля |
-| `GET`   | `/employees`              | admin/manager | Список (фильтр по department) |
-| `POST`  | `/employees`              | admin         | Приглашение                      |
-| `GET`   | `/employees/{id}`         | admin/manager | Карточка                            |
-| `PATCH` | `/employees/{id}`         | admin         | Изменение                          |
-| `POST`  | `/employees/imports`      | admin         | CSV-импорт                            |
-| `GET`   | `/employees/imports/{id}` | admin         | Статус job                            |
-| `GET`   | `/employees/export`       | admin         | CSV-отчёт                              |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/me` | authenticated | Профиль |
+| `PATCH` | `/me` | authenticated | Редактирование профиля |
+| `GET` | `/employees` | admin/manager | Список (фильтр по department) |
+| `POST` | `/employees` | admin | Приглашение |
+| `GET` | `/employees/{id}` | admin/manager | Карточка |
+| `PATCH` | `/employees/{id}` | admin | Изменение |
+| `POST` | `/employees/imports` | admin | CSV-импорт |
+| `GET` | `/employees/imports/{id}` | admin | Статус job |
+| `GET` | `/employees/export` | admin | CSV-отчёт |
 
 ### 9.3. Departments
 
-| Method     | Path                            | Назначение                                                   |
-| ---------- | ------------------------------- | ---------------------------------------------------------------------- |
-| `GET`    | `/departments`                | Плоский список (фильтры: parent, archived, search) |
-| `GET`    | `/departments/tree`           | Всё дерево одним ответом                          |
-| `POST`   | `/departments`                | Создать узел                                                |
-| `GET`    | `/departments/{id}`           | Узел + счётчики                                            |
-| `PATCH`  | `/departments/{id}`           | Переименовать                                             |
-| `POST`   | `/departments/{id}/move`      | Переместить поддерево                              |
-| `POST`   | `/departments/{id}/archive`   | Архивировать                                               |
-| `POST`   | `/departments/{id}/restore`   | Восстановить                                               |
-| `DELETE` | `/departments/{id}`           | Удалить пустой лист                                   |
-| `GET`    | `/departments/{id}/employees` | Сотрудники поддерева                                |
-| `GET`    | `/departments/{id}/subtree`   | Поддерево с пагинацией                             |
+| Method | Path | Назначение |
+|---|---|---|
+| `GET` | `/departments` | Плоский список (фильтры: parent, archived, search) |
+| `GET` | `/departments/tree` | Всё дерево одним ответом |
+| `POST` | `/departments` | Создать узел |
+| `GET` | `/departments/{id}` | Узел + счётчики |
+| `PATCH` | `/departments/{id}` | Переименовать |
+| `POST` | `/departments/{id}/move` | Переместить поддерево |
+| `POST` | `/departments/{id}/archive` | Архивировать |
+| `POST` | `/departments/{id}/restore` | Восстановить |
+| `DELETE` | `/departments/{id}` | Удалить пустой лист |
+| `GET` | `/departments/{id}/employees` | Сотрудники поддерева |
+| `GET` | `/departments/{id}/subtree` | Поддерево с пагинацией |
 
 ### 9.4. Courses & Lessons
 
-| Method     | Path                                | Permission      | Назначение                                                   |
-| ---------- | ----------------------------------- | --------------- | ---------------------------------------------------------------------- |
-| `GET`    | `/courses`                        | courses:read    | Список                                                           |
-| `POST`   | `/courses`                        | courses:manage  | Создать                                                         |
-| `PATCH`  | `/courses/{id}`                   | courses:manage  | Изменить                                                       |
-| `DELETE` | `/courses/{id}`                   | admin           | Удалить (без уроков)                                   |
-| `GET`    | `/lessons`                        | authenticated   | Список (scoped)                                                  |
-| `POST`   | `/lessons`                        | lessons:manage  | Создать (с курсом или самостоятельный) |
-| `GET`    | `/lessons/{id}`                   | context         | Метаданные                                                   |
-| `PATCH`  | `/lessons/{id}`                   | lessons:manage  | Изменить метаданные                                  |
-| `DELETE` | `/lessons/{id}`                   | lessons:manage  | Удалить                                                         |
-| `POST`   | `/lessons/{id}/blocks`            | lessons:manage  | Добавить блок                                              |
-| `PATCH`  | `/lessons/{id}/blocks/order`      | lessons:manage  | Reorder блоков                                                   |
-| `DELETE` | `/lessons/{id}/blocks/{block_id}` | lessons:manage  | Удалить блок                                                |
-| `POST`   | `/lessons/{id}/images`            | lessons:manage  | Загрузить изображение                              |
-| `GET`    | `/lessons/images/{asset_id}`      | context         | Получить изображение                                |
-| `POST`   | `/lessons/{id}/publish`           | lessons:publish | Опубликовать                                               |
-| `GET`    | `/lessons/{id}/versions`          | lessons:manage  | История версий                                            |
-| `GET`    | `/lessons/{id}/versions/{n}`      | context         | Конкретная версия (с блоками)                  |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/courses` | courses:read | Список |
+| `POST` | `/courses` | courses:manage | Создать |
+| `PATCH` | `/courses/{id}` | courses:manage | Изменить |
+| `DELETE` | `/courses/{id}` | admin | Удалить (без уроков) |
+| `GET` | `/lessons` | authenticated | Список (scoped) |
+| `POST` | `/lessons` | lessons:manage | Создать (с курсом или самостоятельный) |
+| `GET` | `/lessons/{id}` | context | Метаданные |
+| `PATCH` | `/lessons/{id}` | lessons:manage | Изменить метаданные |
+| `DELETE` | `/lessons/{id}` | lessons:manage | Удалить |
+| `POST` | `/lessons/{id}/blocks` | lessons:manage | Добавить блок |
+| `PATCH` | `/lessons/{id}/blocks/order` | lessons:manage | Reorder блоков |
+| `DELETE` | `/lessons/{id}/blocks/{block_id}` | lessons:manage | Удалить блок |
+| `POST` | `/lessons/{id}/images` | lessons:manage | Загрузить изображение |
+| `GET` | `/lessons/images/{asset_id}` | context | Получить изображение |
+| `POST` | `/lessons/{id}/publish` | lessons:publish | Опубликовать |
+| `GET` | `/lessons/{id}/versions` | lessons:manage | История версий |
+| `GET` | `/lessons/{id}/versions/{n}` | context | Конкретная версия (с блоками) |
+| `POST` | `/lessons/{id}/review` | employee (completed) | Оставить отзыв (1-5 звёзд + комментарий) |
+| `GET` | `/lessons/{id}/reviews` | admin/methodist | Список отзывов (полу-анонимные — без employee_id) |
+| `GET` | `/lessons/{id}/reviews/summary` | admin/methodist | Агрегат: средний рейтинг, распределение |
+| `GET` | `/me/reviews` | authenticated | Свои отзывы (с названием урока) |
 
 ### 9.5. Assignments & Attempts
 
-| Method   | Path                           | Permission    | Назначение                                       |
-| -------- | ------------------------------ | ------------- | ---------------------------------------------------------- |
-| `GET`  | `/assignments`               | authenticated | Свои или admin filter                               |
-| `POST` | `/assignments`               | admin/assign  | Назначить (lesson/course + employees/departments) |
-| `GET`  | `/assignments/{id}`          | owner/admin   | Статус и прогресс                           |
-| `POST` | `/assignments/{id}/attempts` | owner/admin   | Начать/продолжить attempt                  |
-| `GET`  | `/attempts/{id}/next-block`  | owner/admin   | Следующий блок                                |
-| `POST` | `/attempts/{id}/answers`     | owner/admin   | Ответ                                                 |
-| `POST` | `/attempts/{id}/complete`    | owner/admin   | Завершить                                         |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/assignments` | authenticated | Свои или admin filter |
+| `POST` | `/assignments` | admin/assign | Назначить (lesson/course + employees/departments) |
+| `GET` | `/assignments/{id}` | owner/admin | Статус и прогресс |
+| `POST` | `/assignments/{id}/attempts` | owner/admin | Начать/продолжить attempt |
+| `GET` | `/attempts/{id}/next-block` | owner/admin | Следующий блок |
+| `POST` | `/attempts/{id}/answers` | owner/admin | Ответ |
+| `POST` | `/attempts/{id}/complete` | owner/admin | Завершить |
+| `GET` | `/attempts/{id}/review` | owner/admin | Review завершённой попытки: все блоки, ответы пользователя, правильные ответы |
 
 ### 9.6. Analytics, Dashboard, Leaderboard
 
-| Method  | Path                            | Permission    | Назначение                                            |
-| ------- | ------------------------------- | ------------- | --------------------------------------------------------------- |
-| `GET` | `/dashboard/employee`         | employee      | Назначения, progress, score                           |
-| `GET` | `/dashboard/admin`            | admin         | Сводка по организации                        |
-| `GET` | `/analytics/lessons/{id}`     | admin         | Assigned/completed/accuracy                                     |
-| `GET` | `/analytics/departments`      | admin         | Свёртка по корневым департаментам |
-| `GET` | `/analytics/departments/{id}` | admin         | Поддерево + разбивка по детям           |
-| `GET` | `/analytics/employees/export` | admin         | CSV-отчёт                                                  |
-| `GET` | `/leaderboard`                | authenticated | Рейтинг (tenant scope)                                   |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/dashboard/employee` | employee | Назначения, progress, score |
+| `GET` | `/dashboard/admin` | admin | Сводка по организации |
+| `GET` | `/analytics/lessons/{id}` | admin | Assigned/completed/accuracy |
+| `GET` | `/analytics/departments` | admin | Свёртка по корневым департаментам |
+| `GET` | `/analytics/departments/{id}` | admin | Поддерево + разбивка по детям |
+| `GET` | `/analytics/employees/export` | admin | CSV-отчёт |
+| `GET` | `/leaderboard` | authenticated | Рейтинг (tenant scope) |
 
 ### 9.7. Notification Templates, Roles, Audit
 
-| Method     | Path                                       | Permission       | Назначение                                     |
-| ---------- | ------------------------------------------ | ---------------- | -------------------------------------------------------- |
-| `GET`    | `/notification-templates`                | templates:manage | Список                                             |
-| `GET`    | `/notification-templates/{key}`          | templates:manage | Деталь + переменные                      |
-| `PUT`    | `/notification-templates/{key}`          | templates:manage | Валидация + новая версия             |
-| `POST`   | `/notification-templates/{key}/preview`  | templates:manage | Preview без отправки                          |
-| `GET`    | `/users/roles`                           | admin            | Роли пользователя                        |
-| `POST`   | `/users/{employee_id}/roles/{role_code}` | admin            | Назначить роль                              |
-| `DELETE` | `/users/{employee_id}/roles/{role_code}` | admin            | Отозвать роль                                |
-| `GET`    | `/audit-log`                             | admin/manager    | Журнал (фильтры, cursor-пагинация) |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/notification-templates` | templates:manage | Список |
+| `GET` | `/notification-templates/{key}` | templates:manage | Деталь + переменные |
+| `PUT` | `/notification-templates/{key}` | templates:manage | Валидация + новая версия |
+| `POST` | `/notification-templates/{key}/preview` | templates:manage | Preview без отправки |
+| `GET` | `/users/roles` | admin | Роли пользователя |
+| `POST` | `/users/{employee_id}/roles/{role_code}` | admin | Назначить роль |
+| `DELETE` | `/users/{employee_id}/roles/{role_code}` | admin | Отозвать роль |
+| `GET` | `/audit-log` | admin/manager | Журнал (фильтры, cursor-пагинация) |
 
 ### 9.8. Subscriptions & Plans
 
-| Method  | Path              | Permission    | Назначение                    |
-| ------- | ----------------- | ------------- | --------------------------------------- |
-| `GET` | `/subscription` | admin         | Текущий план и лимиты |
-| `GET` | `/plans`        | authenticated | Free, Starter, Team                     |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/subscription` | admin | Текущий план и лимиты |
+| `GET` | `/plans` | authenticated | Free, Starter, Team |
+
+### 9.11. AI Agent
+
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `POST` | `/ai/execute` | admin | SSE-stream: natural-language → tool-calling → actions |
+| `GET` | `/ai/sessions` | admin | История AI-сессий |
+| `GET` | `/ai/sessions/{id}` | admin | Детали сессии + action log |
 
 ### 9.9. Workspaces
 
-| Method     | Path                                       | Permission | Назначение                        |
-| ---------- | ------------------------------------------ | ---------- | ------------------------------------------- |
-| `GET`    | `/workspaces`                            | admin      | Список                                |
-| `POST`   | `/workspaces`                            | admin      | Создать                              |
-| `GET`    | `/workspaces/{id}`                       | admin      | Деталь                                |
-| `PATCH`  | `/workspaces/{id}`                       | admin      | Изменить                            |
-| `POST`   | `/workspaces/{id}/members`               | admin      | Добавить организацию     |
-| `PATCH`  | `/workspaces/{id}/members/{org_id}`      | admin      | Изменить права                 |
-| `DELETE` | `/workspaces/{id}/members/{org_id}`      | admin      | Удалить                              |
-| `POST`   | `/workspaces/{id}/invitations`           | admin      | Пригласить организацию |
-| `POST`   | `/workspaces/invitations/{token}/accept` | admin      | Принять приглашение       |
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/workspaces` | admin | Список |
+| `POST` | `/workspaces` | admin | Создать |
+| `GET` | `/workspaces/{id}` | admin | Деталь |
+| `PATCH` | `/workspaces/{id}` | admin | Изменить |
+| `POST` | `/workspaces/{id}/members` | admin | Добавить организацию |
+| `PATCH` | `/workspaces/{id}/members/{org_id}` | admin | Изменить права |
+| `DELETE` | `/workspaces/{id}/members/{org_id}` | admin | Удалить |
+| `POST` | `/workspaces/{id}/invitations` | admin | Пригласить организацию |
+| `POST` | `/workspaces/invitations/{token}/accept` | admin | Принять приглашение |
 
 ### 9.10. Формат ошибок
 
@@ -415,6 +440,8 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 ## 10. Event-driven архитектура
 
 Платформа построена на event-driven подходе: каждое значимое бизнес-действие порождает доменное событие, которое проходит предсказуемый жизненный цикл и драйвит асинхронные side-эффекты (аналитика, уведомления, аудит). Это развязывает синхронный HTTP-запрос от тяжёлых фоновых операций и обеспечивает наблюдаемость и воспроизводимость состояния.
+
+AI-агент интегрирован в этот пайплайн: его действия идут через существующие service-функции (каждая эмитит outbox event как обычно), а сессии агента эмитят собственные события `ai.session.started` / `ai.session.completed`, которые автоматически попадают в ClickHouse через существующий analytics consumer.
 
 ### 10.1. Transactional outbox pattern
 
@@ -498,7 +525,7 @@ HTTP request
 
 **Notifications:** `notification.requested`, `notification_template.updated`
 
-**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`
+**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`
 
 **Workspaces:** `workspace.created`, `workspace.member_added`, `workspace.member_updated`, `workspace.deleted`, `workspace.invited`
 
@@ -562,15 +589,15 @@ ClickHouse-схема: таблица `events` (`ReplacingMergeTree`, ORDER BY `
 
 ### 10.8. Delivery guarantees
 
-| Свойство  | Гарантия                                                                                                                                                                                  |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Atomicity         | Состояние + событие + audit record сохраняются в одной PostgreSQL-транзакции. Rollback не оставляет ни события, ни аудита. |
-| Delivery          | At-least-once через outbox publisher. Kafka producer —`acks="all"`, `enable_idempotence=True`.                                                                                          |
-| Ordering          | Key =`organization_id` → события одной организации идут в одну Kafka-партицию, сохраняя порядок.                                        |
-| Dedup             | Consumers идемпотентны по`event_id`: ClickHouse — `ReplacingMergeTree` + in-process set; notifications — по `email_task_id`.                                              |
-| Retry             | Publisher: max 5 попыток →`failed`. Email: max 3 попытки, backoff 30с. CSV: stale recovery через 10 мин.                                                                |
-| Failure isolation | Отказ Kafka, ClickHouse или SMTP не откатывает пользовательскую транзакцию и не блокирует HTTP-запрос.                            |
-| DLQ               | Topic`edtech.domain.dlq` для сообщений, превысивших лимит попыток (инфраструктурная политика).                                       |
+| Свойство | Гарантия |
+|---|---|
+| Atomicity | Состояние + событие + audit record сохраняются в одной PostgreSQL-транзакции. Rollback не оставляет ни события, ни аудита. |
+| Delivery | At-least-once через outbox publisher. Kafka producer — `acks="all"`, `enable_idempotence=True`. |
+| Ordering | Key = `organization_id` → события одной организации идут в одну Kafka-партицию, сохраняя порядок. |
+| Dedup | Consumers идемпотентны по `event_id`: ClickHouse — `ReplacingMergeTree` + in-process set; notifications — по `email_task_id`. |
+| Retry | Publisher: max 5 попыток → `failed`. Email: max 3 попытки, backoff 30с. CSV: stale recovery через 10 мин. |
+| Failure isolation | Отказ Kafka, ClickHouse или SMTP не откатывает пользовательскую транзакцию и не блокирует HTTP-запрос. |
+| DLQ | Topic `edtech.domain.dlq` для сообщений, превысивших лимит попыток (инфраструктурная политика). |
 
 ### 10.9. Audit log и события
 
@@ -592,13 +619,13 @@ Audit record (`AuditRecord`) — отдельная transactional business recor
 
 5 конкурентных лупов в `app/infrastructure/workers/runner.py`:
 
-| Worker                          | Назначение                                                                          |
-| ------------------------------- | --------------------------------------------------------------------------------------------- |
-| `outbox_publisher_loop`       | Публикация pending outbox events в Kafka                                           |
-| `email_worker_loop`           | Отправка писем с retry/backoff (max 3 попытки, 30с backoff)             |
-| `notifications_consumer_loop` | Kafka → SMTP                                                                                 |
-| `csv_import_worker_loop`      | Обработка CSV jobs (восстановление stale jobs через 10 мин)    |
-| `analytics_consumer_loop`     | Kafka → ClickHouse батчами (500 events / 5с), in-process дедуп по`event_id` |
+| Worker | Назначение |
+|---|---|
+| `outbox_publisher_loop` | Публикация pending outbox events в Kafka |
+| `email_worker_loop` | Отправка писем с retry/backoff (max 3 попытки, 30с backoff) |
+| `notifications_consumer_loop` | Kafka → SMTP |
+| `csv_import_worker_loop` | Обработка CSV jobs (восстановление stale jobs через 10 мин) |
+| `analytics_consumer_loop` | Kafka → ClickHouse батчами (500 events / 5с), in-process дедуп по `event_id` |
 
 ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates collapsed at merge time.
 
@@ -609,7 +636,6 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 Источник истины для progress и score — PostgreSQL. ClickHouse — read model для аналитики.
 
 Метрики:
-
 - Активные сотрудники, уроки по статусам, назначения, завершённые.
 - Средний progress, средний accuracy (по проверяемым блокам).
 - Детализация по employee для урока.
@@ -618,7 +644,6 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 - CSV-отчёт с колонкой `department_path`.
 
 Правила:
-
 - `progress_percent` = завершённые блоки / общее × 100.
 - `accuracy_percent` — по проверяемым вопросным блокам; уроки без вопросов не дают искусственный accuracy.
 - `completed` фиксируется только сервером.
@@ -674,21 +699,21 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 
 Все настройки — через environment variables (`.env`). См. `.env.example`.
 
-| Группа | Ключевые переменные                                                         |
-| ------------ | --------------------------------------------------------------------------------------------- |
-| App          | `ENVIRONMENT`, `DEBUG`, `API_PREFIX` (`/api/v1`), `CORS_ORIGINS`                    |
-| PostgreSQL   | `DATABASE_URL` (asyncpg), pool size/overflow                                                |
-| Redis        | `REDIS_URL`                                                                                 |
-| JWT          | `JWT_SECRET`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, `JWT_REFRESH_TOKEN_EXPIRE_DAYS`        |
-| Kafka        | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC_DOMAIN_EVENTS`                                    |
-| ClickHouse   | `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` (9000), `CLICKHOUSE_DATABASE`                      |
-| SMTP         | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS`              |
-| Departments  | `DEPARTMENTS_MAX_DEPTH` (10), `DEPARTMENTS_MAX_PER_ORG` (500)                             |
-| CSV          | `CSV_MAX_FILE_SIZE_BYTES` (5 MB), `CSV_MAX_ROWS` (10000), `CSV_AUTO_CREATE_DEPARTMENTS` |
-| Images       | `LESSON_IMAGE_MAX_FILE_SIZE_BYTES` (5 MB), `LESSON_IMAGE_STORAGE_PATH`                    |
-| Rate limit   | `RATE_LIMIT_ATTEMPTS` (10), `RATE_LIMIT_WINDOW_SECONDS` (60)                              |
-| Workers      | `WORKER_POLL_INTERVAL`, `EMAIL_MAX_RETRIES` (3), `EMAIL_RETRY_BACKOFF_SECONDS` (30)     |
-| Onboarding   | `ONBOARDING_TOKEN_TTL_HOURS` (72), `PUBLIC_BASE_URL`                                      |
+| Группа | Ключевые переменные |
+|---|---|
+| App | `ENVIRONMENT`, `DEBUG`, `API_PREFIX` (`/api/v1`), `CORS_ORIGINS` |
+| PostgreSQL | `DATABASE_URL` (asyncpg), pool size/overflow |
+| Redis | `REDIS_URL` |
+| JWT | `JWT_SECRET`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, `JWT_REFRESH_TOKEN_EXPIRE_DAYS` |
+| Kafka | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC_DOMAIN_EVENTS` |
+| ClickHouse | `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` (9000), `CLICKHOUSE_DATABASE` |
+| SMTP | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS` |
+| Departments | `DEPARTMENTS_MAX_DEPTH` (10), `DEPARTMENTS_MAX_PER_ORG` (500) |
+| CSV | `CSV_MAX_FILE_SIZE_BYTES` (5 MB), `CSV_MAX_ROWS` (10000), `CSV_AUTO_CREATE_DEPARTMENTS` |
+| Images | `LESSON_IMAGE_MAX_FILE_SIZE_BYTES` (5 MB), `LESSON_IMAGE_STORAGE_PATH` |
+| Rate limit | `RATE_LIMIT_ATTEMPTS` (10), `RATE_LIMIT_WINDOW_SECONDS` (60) |
+| Workers | `WORKER_POLL_INTERVAL`, `EMAIL_MAX_RETRIES` (3), `EMAIL_RETRY_BACKOFF_SECONDS` (30) |
+| Onboarding | `ONBOARDING_TOKEN_TTL_HOURS` (72), `PUBLIC_BASE_URL` |
 
 В production `JWT_SECRET` должен быть установлен в реальный секрет (валидируется при `ENVIRONMENT=production`).
 
@@ -704,15 +729,15 @@ docker compose up -d --build
 
 Сервисы:
 
-| Сервис   | Порт  | Назначение                                                                   |
-| -------------- | --------- | -------------------------------------------------------------------------------------- |
-| `api`        | 8000      | Litestar REST API (`/api/v1`)                                                        |
-| `workers`    | —        | Outbox publisher, email sender, notifications consumer, CSV import, analytics consumer |
-| `postgres`   | 5432      | Source of truth                                                                        |
-| `kafka`      | 9092      | Domain events                                                                          |
-| `clickhouse` | 8123/9000 | Analytics read model                                                                   |
-| `redis`      | 6379      | Rate limiting / cache                                                                  |
-| `zookeeper`  | 2181      | Kafka coordination                                                                     |
+| Сервис | Порт | Назначение |
+|---|---|---|
+| `api` | 8000 | Litestar REST API (`/api/v1`) |
+| `workers` | — | Outbox publisher, email sender, notifications consumer, CSV import, analytics consumer |
+| `postgres` | 5432 | Source of truth |
+| `kafka` | 9092 | Domain events |
+| `clickhouse` | 8123/9000 | Analytics read model |
+| `redis` | 6379 | Rate limiting / cache |
+| `zookeeper` | 2181 | Kafka coordination |
 
 Миграции применяются автоматически при старте `api` (`alembic upgrade head`).
 
@@ -731,7 +756,6 @@ uv run pytest
 ```
 
 Покрытие:
-
 - Unit: progress, score, versioning, permissions, tenant context, CSV path parsing, block validation.
 - Integration (PostgreSQL): миграции, транзакции, repositories, дерево департаментов, advisory lock.
 - API: регистрация, login, employee CRUD, CSV job, lessons, assignments, attempts.

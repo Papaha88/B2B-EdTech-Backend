@@ -418,6 +418,56 @@ class PaginatedMyReviews(BaseModel):
     offset: int
 
 
+# --- AI agent ---
+
+
+class AiExecuteRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=10000)
+
+
+class AiActionLogResponse(BaseModel):
+    turn: int
+    tool_name: str
+    arguments: dict[str, Any]
+    result: dict[str, Any] | None
+    error: str | None
+    created_at: str | None
+
+
+class AiSessionResponse(BaseModel):
+    id: str
+    status: str
+    model: str
+    prompt: str
+    turns: int
+    total_tokens: int
+    summary: str | None
+    error: str | None
+    created_at: str | None
+    completed_at: str | None
+
+
+class AiSessionDetailResponse(BaseModel):
+    id: str
+    status: str
+    model: str
+    prompt: str
+    turns: int
+    total_tokens: int
+    summary: str | None
+    error: str | None
+    created_at: str | None
+    completed_at: str | None
+    actions: list[AiActionLogResponse]
+
+
+class PaginatedAiSessions(BaseModel):
+    items: list[AiSessionResponse]
+    total: int
+    limit: int
+    offset: int
+
+
 # --- Assignments / attempts ---
 
 

@@ -15,6 +15,7 @@ dependencies = [
     "cryptography>=44.0.0",
     "email-validator>=2.2.0",
     "litestar[jwt,standard]>=2.24.0",
+    "openai>=1.50.0",
     "psycopg2-binary>=2.9",
     "pydantic>=2.11.0",
     "pydantic-settings>=2.10.0",

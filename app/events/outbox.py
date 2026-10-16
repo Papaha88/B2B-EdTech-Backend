@@ -52,6 +52,8 @@ EVENT_TYPES = {
     "workspace.deleted",
     "workspace.invited",
     "lesson.review_submitted",
+    "ai.session.started",
+    "ai.session.completed",
 }
 
 
