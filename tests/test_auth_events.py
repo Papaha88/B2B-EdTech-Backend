@@ -76,6 +76,7 @@ class TestEventEnvelope:
             "workspace.invited",
             "workspace.deleted",
             "assignment.created",
+            "assignment.revoked",
             "attempt.started",
             "attempt.answer_submitted",
             "attempt.completed",

@@ -28,6 +28,14 @@ NOTIFICATION_RULES: dict[str, dict[str, Any]] = {
         "enrich": ["lesson_title"],
         "payload_fields": ["employee_id", "lesson_id"],
     },
+    "assignment.revoked": {
+        "type": "lesson_unassigned",
+        "recipient_strategy": "event_employee",
+        "title": "Назначение отменено",
+        "body_template": "Урок «{lesson_title}» больше не назначен вам",
+        "enrich": ["lesson_title"],
+        "payload_fields": ["employee_id", "lesson_id"],
+    },
     "attempt.completed": {
         "type": "lesson_completed",
         "recipient_strategy": "event_actor",

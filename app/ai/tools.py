@@ -252,6 +252,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "revoke_assignment",
+            "description": "Revoke (unassign) a lesson from an employee. The assignment must not be completed. Use list_lessons + list_employees to find the assignment_id if needed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "assignment_id": {"type": "string", "description": "The assignment ID to revoke"},
+                },
+                "required": ["assignment_id"],
+            },
+        },
+    },
 ]
 
 
@@ -629,6 +643,20 @@ async def _assign_course(session, args, *, organization_id, actor_id):
     return _ok(course_id=args["course_id"], assignments_count=len(created))
 
 
+async def _revoke_assignment(session, args, *, organization_id, actor_id):
+    from app.assignments.service import revoke_assignment
+
+    assignment_id = _uuid_arg(args, "assignment_id")
+    if assignment_id is None:
+        return _err("assignment_id is required")
+    revoked = await revoke_assignment(
+        session, organization_id=organization_id, actor_id=actor_id,
+        assignment_id=assignment_id,
+    )
+    await session.flush()
+    return _ok(assignment_id=str(revoked.id), status=revoked.status)
+
+
 # --- Registry ---
 
 _TOOL_HANDLERS = {
@@ -647,4 +675,5 @@ _TOOL_HANDLERS = {
     "publish_lesson": _publish_lesson,
     "assign_lesson": _assign_lesson,
     "assign_course": _assign_course,
+    "revoke_assignment": _revoke_assignment,
 }

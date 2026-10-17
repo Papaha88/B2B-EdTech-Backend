@@ -41,6 +41,7 @@ EVENT_TYPES = {
     "user.role_revoked",
 
     "assignment.created",
+    "assignment.revoked",
     "attempt.started",
     "attempt.answer_submitted",
     "attempt.completed",
