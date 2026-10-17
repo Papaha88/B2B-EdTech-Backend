@@ -264,7 +264,7 @@ class LessonsController(Controller):
         if user.role_code != "admin":
             from sqlalchemy import select
             from app.assignments.models import Assignment
-            references = list((await session.execute(select(Lesson.id, Lesson.workspace_id).join(LessonVersion, LessonVersion.lesson_id == Lesson.id).join(Block, Block.lesson_version_id == LessonVersion.id).where(Lesson.organization_id == user.organization_id, Lesson.status == "published", LessonVersion.status == "published", Block.payload["asset_id"].as_string() == str(asset_id)))).all())
+            references = list((await session.execute(select(Lesson.id, Lesson.workspace_id).join(LessonVersion, LessonVersion.lesson_id == Lesson.id).join(Block, Block.lesson_version_id == LessonVersion.id).where(Lesson.organization_id == user.organization_id, Lesson.status == "published", LessonVersion.status.in_(("published", "archived")), Block.payload["asset_id"].as_string() == str(asset_id)))).all())
             allowed = False
             for referenced_lesson_id, workspace_id in references:
                 if user.role_code == "employee":
@@ -357,11 +357,12 @@ class LessonsController(Controller):
                 from app.api.errors import NotFoundError
                 raise NotFoundError("Version not found")
         elif user.role_code not in {"admin", "methodist"}:
-            permission = "lessons:manage" if version.status != "published" else "courses:read"
+            permission = "lessons:manage" if version.status == "draft" else "courses:read"
             lesson = await get_lesson(session, organization_id=user.organization_id, lesson_id=lesson_id)
             await check_permission(session, user, permission, workspace_id=lesson.workspace_id)
-        # Draft snapshots remain unavailable to learners
-        if version.status != "published" and user.role_code not in {"admin", "methodist"}:
+        # Draft snapshots remain unavailable to learners; archived versions are
+        # accessible to employees who have assignments pinned to them.
+        if version.status == "draft" and user.role_code not in {"admin", "methodist"}:
             from app.api.errors import NotFoundError
 
             raise NotFoundError("Version not found")

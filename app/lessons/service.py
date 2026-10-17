@@ -503,6 +503,17 @@ async def publish_lesson(
 
     from app.infrastructure.db.base import utcnow
 
+    # Archive the previously published version (if any) so that only one
+    # version per lesson has status='published' at any time.
+    if lesson.current_version_id is not None:
+        previous = await session.get(LessonVersion, lesson.current_version_id)
+        if previous is not None and previous.status == "published" and previous.id != draft.id:
+            previous.status = "archived"
+            # Flush the archiving BEFORE setting the new version to 'published',
+            # so the partial unique index (uq_lesson_version_one_published) is
+            # not violated by two concurrent 'published' rows.
+            await session.flush()
+
     draft.status = "published"
     draft.published_at = utcnow()
     draft.duration_seconds = lesson.duration_seconds or estimate_duration(
