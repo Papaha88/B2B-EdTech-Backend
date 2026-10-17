@@ -24,6 +24,7 @@ from app.notifications.models import EmailTask, NotificationTemplate
 from app.audit.models import AuditRecord
 from app.reviews.models import LessonReview
 from app.ai.models import AiSession, AiActionLog
+from app.notifications.in_app_models import Notification
 
 __all__ = [
     "Base",
@@ -54,4 +55,5 @@ __all__ = [
     "LessonReview",
     "AiSession",
     "AiActionLog",
+    "Notification",
 ]

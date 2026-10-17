@@ -35,6 +35,7 @@ from app.api.users_controller import EmployeesController, MeController
 from app.api.workspaces_controller import WorkspacesController
 from app.api.catalog_controller import CatalogController
 from app.api.ai_controller import AiController
+from app.api.notifications_controller import NotificationsController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
@@ -167,6 +168,7 @@ def create_app() -> Litestar:
             SubscriptionController,
             PlansController,
             AiController,
+            NotificationsController,
         ],
         path=settings.api_prefix,
         cors_config=cors,

@@ -468,6 +468,30 @@ class PaginatedAiSessions(BaseModel):
     offset: int
 
 
+# --- In-app notifications ---
+
+
+class NotificationResponse(BaseModel):
+    id: str
+    type: str
+    title: str
+    body: str
+    data: dict[str, Any]
+    read_at: str | None
+    created_at: str | None
+
+
+class PaginatedNotifications(BaseModel):
+    items: list[NotificationResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class UnreadCountResponse(BaseModel):
+    unread: int
+
+
 # --- Assignments / attempts ---
 
 

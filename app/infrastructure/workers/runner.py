@@ -207,10 +207,15 @@ async def _wait_for_schema() -> None:
 async def run_workers() -> None:
     """Run all background workers concurrently."""
     await _wait_for_schema()
+    from app.notifications.consumer import in_app_notifications_consumer_loop
+    from app.notifications.cleanup import notification_cleanup_loop
+
     await asyncio.gather(
         outbox_publisher_loop(),
         email_worker_loop(),
         notifications_consumer_loop(),
         csv_import_worker_loop(),
         analytics_consumer_loop(),
+        in_app_notifications_consumer_loop(),
+        notification_cleanup_loop(),
     )

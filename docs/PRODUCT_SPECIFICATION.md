@@ -62,6 +62,7 @@ app/
   notifications/       # email tasks, SMTP, editable templates
   subscriptions/       # plans (Free, Starter, Team)
   audit/               # AuditRecord, request_id correlation
+  notifications/       # email tasks, SMTP, editable templates, in-app consumer + cleanup
   reviews/             # semi-anonymous lesson reviews
   ai/                  # AI agent: client, tools, streaming loop, sessions
   infrastructure/      # config, db engine, background workers
@@ -404,6 +405,15 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `POST` | `/ai/execute` | admin | SSE-stream: natural-language → tool-calling → actions |
 | `GET` | `/ai/sessions` | admin | История AI-сессий |
 | `GET` | `/ai/sessions/{id}` | admin | Детали сессии + action log |
+
+### 9.12. Notifications
+
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/notifications` | authenticated | Список (unread first, пагинация, фильтр unread_only) |
+| `GET` | `/notifications/unread-count` | authenticated | Количество непрочитанных (для badge, polling) |
+| `POST` | `/notifications/{id}/read` | authenticated | Отметить прочитанным |
+| `POST` | `/notifications/read-all` | authenticated | Отметить все прочитанными |
 
 ### 9.9. Workspaces
 
