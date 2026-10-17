@@ -436,6 +436,29 @@ async def delete_lesson(
     lesson_id: uuid.UUID,
 ) -> None:
     lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
+
+    # Guard: cannot delete a lesson with active assignments (cascade would
+    # destroy employee progress). Revoking assignments first is required.
+    from app.assignments.models import Assignment
+
+    active_count = (
+        await session.execute(
+            select(func.count())
+            .select_from(Assignment)
+            .where(
+                Assignment.lesson_id == lesson_id,
+                Assignment.organization_id == organization_id,
+                Assignment.status.in_(["assigned", "in_progress"]),
+            )
+        )
+    ).scalar_one()
+    if active_count > 0:
+        raise ConflictError(
+            f"Cannot delete a lesson with {active_count} active assignment(s); "
+            "revoke them first",
+            errors=[{"field": "lesson_id", "code": "ACTIVE_ASSIGNMENTS"}],
+        )
+
     title = lesson.title
     await session.delete(lesson)
     await session.flush()

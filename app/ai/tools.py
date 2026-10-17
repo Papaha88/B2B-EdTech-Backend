@@ -266,6 +266,126 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_lesson",
+            "description": "Update lesson metadata (title, description, tags, retry_on_incorrect). Only fields you provide are updated; others remain unchanged.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "title": {"type": "string", "description": "New title"},
+                    "description": {"type": "string", "description": "New description"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "New tags (replaces existing)"},
+                    "retry_on_incorrect": {"type": "boolean", "description": "Allow re-answering incorrect questions"},
+                },
+                "required": ["lesson_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_block",
+            "description": "Delete a block from a lesson draft. Blocks are re-numbered after deletion. Use get_lesson_detail to find block IDs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "block_id": {"type": "string", "description": "The block ID to delete"},
+                },
+                "required": ["lesson_id", "block_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reorder_blocks",
+            "description": "Change the order of blocks in a lesson draft. Provide ALL block IDs in the desired order. Use get_lesson_detail first to get block IDs and the current draft_revision (expected_version).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "block_ids": {"type": "array", "items": {"type": "string"}, "description": "All block IDs in the new desired order"},
+                    "expected_version": {"type": "integer", "description": "Current draft_revision (for optimistic concurrency)"},
+                },
+                "required": ["lesson_id", "block_ids", "expected_version"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_lesson",
+            "description": "Delete a lesson entirely. The lesson must not have active assignments (revoke them first).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                },
+                "required": ["lesson_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_lesson_detail",
+            "description": "Get full lesson details including all blocks of the current version (with correct answers). Use this to inspect existing lesson content before editing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                },
+                "required": ["lesson_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_lesson_versions",
+            "description": "List all versions of a lesson (draft, published, archived) with their version numbers, statuses and publication dates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                },
+                "required": ["lesson_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_lesson_version",
+            "description": "Get a specific version of a lesson with all its blocks (including correct answers). Useful for viewing archived/published snapshots.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                    "version_number": {"type": "integer", "description": "The version number to retrieve"},
+                },
+                "required": ["lesson_id", "version_number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_review_summary",
+            "description": "Get aggregate review stats for a lesson: average rating (1-5), total reviews, and rating distribution.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lesson_id": {"type": "string"},
+                },
+                "required": ["lesson_id"],
+            },
+        },
+    },
 ]
 
 
@@ -600,8 +720,14 @@ async def _publish_lesson(session, args, *, organization_id, actor_id):
 async def _assign_lesson(session, args, *, organization_id, actor_id):
     from app.assignments.service import create_assignments
 
-    employee_ids = [uuid.UUID(e) for e in args.get("employee_ids", [])]
-    department_ids = [uuid.UUID(d) for d in args.get("department_ids", [])]
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    try:
+        employee_ids = [uuid.UUID(e) for e in args.get("employee_ids", [])]
+        department_ids = [uuid.UUID(d) for d in args.get("department_ids", [])]
+    except (ValueError, TypeError):
+        return _err("Invalid UUID in employee_ids or department_ids")
     if not employee_ids and not department_ids:
         return _err("At least one of employee_ids or department_ids is required")
 
@@ -611,20 +737,26 @@ async def _assign_lesson(session, args, *, organization_id, actor_id):
 
     created = await create_assignments(
         session, organization_id=organization_id, actor_id=actor_id,
-        lesson_id=uuid.UUID(args["lesson_id"]),
+        lesson_id=lesson_id,
         employee_ids=employee_ids, department_ids=department_ids,
         due_at=due_at,
         is_required=args.get("is_required", True),
     )
     await session.flush()
-    return _ok(lesson_id=args["lesson_id"], assignments_count=len(created))
+    return _ok(lesson_id=str(lesson_id), assignments_count=len(created))
 
 
 async def _assign_course(session, args, *, organization_id, actor_id):
     from app.assignments.service import create_assignments
 
-    employee_ids = [uuid.UUID(e) for e in args.get("employee_ids", [])]
-    department_ids = [uuid.UUID(d) for d in args.get("department_ids", [])]
+    course_id = _uuid_arg(args, "course_id")
+    if course_id is None:
+        return _err("course_id is required")
+    try:
+        employee_ids = [uuid.UUID(e) for e in args.get("employee_ids", [])]
+        department_ids = [uuid.UUID(d) for d in args.get("department_ids", [])]
+    except (ValueError, TypeError):
+        return _err("Invalid UUID in employee_ids or department_ids")
     if not employee_ids and not department_ids:
         return _err("At least one of employee_ids or department_ids is required")
 
@@ -634,13 +766,13 @@ async def _assign_course(session, args, *, organization_id, actor_id):
 
     created = await create_assignments(
         session, organization_id=organization_id, actor_id=actor_id,
-        course_id=uuid.UUID(args["course_id"]),
+        course_id=course_id,
         employee_ids=employee_ids, department_ids=department_ids,
         due_at=due_at,
         is_required=args.get("is_required", True),
     )
     await session.flush()
-    return _ok(course_id=args["course_id"], assignments_count=len(created))
+    return _ok(course_id=str(course_id), assignments_count=len(created))
 
 
 async def _revoke_assignment(session, args, *, organization_id, actor_id):
@@ -655,6 +787,216 @@ async def _revoke_assignment(session, args, *, organization_id, actor_id):
     )
     await session.flush()
     return _ok(assignment_id=str(revoked.id), status=revoked.status)
+
+
+async def _update_lesson(session, args, *, organization_id, actor_id):
+    from app.lessons.service import update_lesson
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    fields: dict[str, Any] = {}
+    for key in ("title", "description", "tags", "retry_on_incorrect"):
+        if key in args:
+            fields[key] = args[key]
+    if not fields:
+        return _err("At least one field to update is required")
+    lesson = await update_lesson(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id, fields=fields,
+    )
+    await session.flush()
+    return _ok(
+        lesson_id=str(lesson.id),
+        title=lesson.title,
+        status=lesson.status,
+        retry_on_incorrect=lesson.retry_on_incorrect,
+    )
+
+
+async def _delete_block(session, args, *, organization_id, actor_id):
+    from app.lessons.service import delete_block
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    block_id = _uuid_arg(args, "block_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    if block_id is None:
+        return _err("block_id is required")
+    await delete_block(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id, block_id=block_id,
+    )
+    await session.flush()
+    return _ok(deleted=True, block_id=str(block_id))
+
+
+async def _reorder_blocks(session, args, *, organization_id, actor_id):
+    from app.lessons.service import reorder_blocks
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    raw_ids = args.get("block_ids", [])
+    if not raw_ids:
+        return _err("block_ids must contain at least one ID")
+    try:
+        block_ids = [uuid.UUID(b) for b in raw_ids]
+    except (ValueError, TypeError):
+        return _err("Invalid block_id in block_ids")
+    expected_version = args.get("expected_version")
+    if not isinstance(expected_version, int) or expected_version < 1:
+        return _err("expected_version must be a positive integer")
+    blocks, version = await reorder_blocks(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id, block_ids=block_ids, expected_version=expected_version,
+    )
+    await session.flush()
+    return _ok(
+        blocks=[{"id": str(b.id), "type": b.type, "position": b.position} for b in blocks],
+        version=version,
+    )
+
+
+async def _delete_lesson(session, args, *, organization_id, actor_id):
+    from app.lessons.service import delete_lesson
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    await delete_lesson(
+        session, organization_id=organization_id, actor_id=actor_id,
+        lesson_id=lesson_id,
+    )
+    await session.flush()
+    return _ok(deleted=True, lesson_id=str(lesson_id))
+
+
+async def _get_lesson_detail(session, args, *, organization_id, actor_id):
+    from app.lessons.models import Block, LessonVersion
+    from app.lessons.service import get_lesson
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    lesson = await get_lesson(session, organization_id=organization_id, lesson_id=lesson_id)
+
+    # Show the DRAFT version's blocks if a draft exists — these are the blocks
+    # that delete_block/reorder_blocks operate on. If no draft exists, show the
+    # current published version's blocks (read-only inspection).
+    draft_result = await session.execute(
+        select(LessonVersion)
+        .where(LessonVersion.lesson_id == lesson.id, LessonVersion.status == "draft")
+        .order_by(LessonVersion.version_number.desc())
+        .limit(1)
+    )
+    draft = draft_result.scalar_one_or_none()
+
+    if draft is not None:
+        version_id = draft.id
+        version_number = draft.version_number
+        version_status = draft.status
+        draft_revision = draft.draft_revision
+    elif lesson.current_version_id is not None:
+        version = await session.get(LessonVersion, lesson.current_version_id)
+        version_id = version.id if version else None
+        version_number = version.version_number if version else None
+        version_status = version.status if version else None
+        draft_revision = None
+    else:
+        version_id = None
+        version_number = None
+        version_status = None
+        draft_revision = None
+
+    blocks_list: list[dict[str, Any]] = []
+    if version_id is not None:
+        blocks_result = await session.execute(
+            select(Block)
+            .where(Block.lesson_version_id == version_id)
+            .order_by(Block.position)
+        )
+        blocks_list = [
+            {"id": str(b.id), "type": b.type, "position": b.position, "payload": b.payload}
+            for b in blocks_result.scalars()
+        ]
+
+    return _ok(
+        lesson_id=str(lesson.id),
+        title=lesson.title,
+        description=lesson.description,
+        status=lesson.status,
+        tags=lesson.tags or [],
+        retry_on_incorrect=lesson.retry_on_incorrect,
+        course_id=str(lesson.course_id) if lesson.course_id else None,
+        version_number=version_number,
+        version_status=version_status,
+        draft_revision=draft_revision,
+        blocks=blocks_list,
+    )
+
+
+async def _list_lesson_versions(session, args, *, organization_id, actor_id):
+    from app.lessons.service import get_lesson, list_versions
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    await get_lesson(session, organization_id=organization_id, lesson_id=lesson_id)
+    versions = await list_versions(
+        session, organization_id=organization_id, lesson_id=lesson_id
+    )
+    return _ok(versions=[
+        {
+            "version_number": v.version_number,
+            "status": v.status,
+            "title": v.title,
+            "published_at": v.published_at.isoformat() if v.published_at else None,
+            "draft_revision": v.draft_revision,
+        }
+        for v in versions
+    ])
+
+
+async def _get_lesson_version(session, args, *, organization_id, actor_id):
+    from app.lessons.models import Block
+    from app.lessons.service import get_version
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    version_number = args.get("version_number")
+    if not isinstance(version_number, int) or version_number < 1:
+        return _err("version_number must be a positive integer")
+    version = await get_version(
+        session, organization_id=organization_id, lesson_id=lesson_id,
+        version_number=version_number,
+    )
+    # Blocks are already loaded via selectinload in get_version()
+    blocks_list = [
+        {"id": str(b.id), "type": b.type, "position": b.position, "payload": b.payload}
+        for b in version.blocks
+    ]
+    return _ok(
+        version_number=version.version_number,
+        status=version.status,
+        title=version.title,
+        published_at=version.published_at.isoformat() if version.published_at else None,
+        retry_on_incorrect=version.retry_on_incorrect,
+        blocks=blocks_list,
+    )
+
+
+async def _get_review_summary(session, args, *, organization_id, actor_id):
+    from app.reviews.service import get_review_summary
+
+    lesson_id = _uuid_arg(args, "lesson_id")
+    if lesson_id is None:
+        return _err("lesson_id is required")
+    summary = await get_review_summary(
+        session, organization_id=organization_id, lesson_id=lesson_id,
+    )
+    return _ok(**summary)
 
 
 # --- Registry ---
@@ -676,4 +1018,12 @@ _TOOL_HANDLERS = {
     "assign_lesson": _assign_lesson,
     "assign_course": _assign_course,
     "revoke_assignment": _revoke_assignment,
+    "update_lesson": _update_lesson,
+    "delete_block": _delete_block,
+    "reorder_blocks": _reorder_blocks,
+    "delete_lesson": _delete_lesson,
+    "get_lesson_detail": _get_lesson_detail,
+    "list_lesson_versions": _list_lesson_versions,
+    "get_lesson_version": _get_lesson_version,
+    "get_review_summary": _get_review_summary,
 }

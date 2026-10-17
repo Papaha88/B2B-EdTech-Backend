@@ -235,7 +235,7 @@ class TestToolDefinitions:
         """Every tool definition has name, description and parameters."""
         from app.ai.tools import TOOL_DEFINITIONS
 
-        assert len(TOOL_DEFINITIONS) >= 15
+        assert len(TOOL_DEFINITIONS) == 24
         for td in TOOL_DEFINITIONS:
             assert td["type"] == "function"
             fn = td["function"]
