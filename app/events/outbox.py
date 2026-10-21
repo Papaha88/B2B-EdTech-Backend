@@ -45,6 +45,7 @@ EVENT_TYPES = {
     "attempt.started",
     "attempt.answer_submitted",
     "attempt.completed",
+    "achievement.earned",
     "notification.requested",
     "subscription.viewed",
     "workspace.created",

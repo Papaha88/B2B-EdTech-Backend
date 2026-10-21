@@ -43,7 +43,12 @@ class TestNotificationRules:
 
     def test_rules_cover_employee_and_admin_events(self):
         """Key user-facing events are covered."""
-        expected = {"assignment.created", "lesson.review_submitted", "attempt.completed"}
+        expected = {
+            "assignment.created",
+            "lesson.review_submitted",
+            "attempt.completed",
+            "achievement.earned",
+        }
         assert expected <= set(NOTIFICATION_RULES.keys())
 
 
@@ -52,7 +57,9 @@ class TestCreateNotificationsFromEvent:
     async def test_attempt_completion_notifies_new_achievement_once(
         self, session, organization, monkeypatch
     ):
+        from app.audit.models import AuditRecord
         from app.achievements.models import AchievementAward
+        from app.events.models import OutboxEvent
         from app.notifications.consumer import _create_notifications_from_event
         from app.users.models import User
 
@@ -128,7 +135,58 @@ class TestCreateNotificationsFromEvent:
                 )
             )
         ).scalars().all()
+        achievement_audit = (
+            await session.execute(
+                select(AuditRecord).where(
+                    AuditRecord.organization_id == organization.id,
+                    AuditRecord.action == "achievement.earned",
+                )
+            )
+        ).scalars().all()
+        achievement_events = (
+            await session.execute(
+                select(OutboxEvent).where(
+                    OutboxEvent.organization_id == organization.id,
+                    OutboxEvent.event_type == "achievement.earned",
+                )
+            )
+        ).scalars().all()
         assert len(awards) == 1
+        assert len(achievement_notifications) == 0
+        assert len(achievement_audit) == 1
+        assert achievement_audit[0].target_id == awards[0].id
+        assert achievement_audit[0].metadata_json["level_title"] == "Пять уроков"
+        assert len(achievement_events) == 1
+        assert achievement_events[0].payload["employee_id"] == str(employee.id)
+
+        earned_event = achievement_events[0]
+        notification_event = {
+            "event_id": str(earned_event.event_id),
+            "event_type": earned_event.event_type,
+            "organization_id": str(earned_event.organization_id),
+            "actor_id": str(earned_event.actor_id),
+            "payload": earned_event.payload,
+        }
+        assert (
+            await _create_notifications_from_event(
+                notification_event, session=session
+            )
+            == 1
+        )
+        assert (
+            await _create_notifications_from_event(
+                notification_event, session=session
+            )
+            == 0
+        )
+        achievement_notifications = (
+            await session.execute(
+                select(Notification).where(
+                    Notification.user_id == employee.id,
+                    Notification.type == "achievement_earned",
+                )
+            )
+        ).scalars().all()
         assert len(achievement_notifications) == 1
         assert achievement_notifications[0].data["level_title"] == "Пять уроков"
 

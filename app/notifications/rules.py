@@ -44,6 +44,20 @@ NOTIFICATION_RULES: dict[str, dict[str, Any]] = {
         "enrich": ["lesson_title"],
         "payload_fields": ["score_percent"],
     },
+    "achievement.earned": {
+        "type": "achievement_earned",
+        "recipient_strategy": "event_employee",
+        "title": "Новое достижение!",
+        "body_template": "Получено достижение «{level_title}»",
+        "enrich": [],
+        "payload_fields": [
+            "employee_id",
+            "achievement_id",
+            "achievement_title",
+            "level",
+            "level_title",
+        ],
+    },
     "user.activated": {
         "type": "account_activated",
         "recipient_strategy": "event_actor",

@@ -159,7 +159,7 @@ async def _create_achievement_notifications(
         organization_id=organization_id,
         employee_id=employee_id,
     )
-    notifications_created = 0
+    awards_created = 0
     for achievement in progress["achievements"]:
         for level in achievement["levels"]:
             if not level["achieved"]:
@@ -190,26 +190,37 @@ async def _create_achievement_notifications(
             if inserted_award.scalar_one_or_none() is None:
                 continue
 
-            session.add(
-                Notification(
-                    organization_id=organization_id,
-                    user_id=employee_id,
-                    type="achievement_earned",
-                    title="Новое достижение!",
-                    body=f"Получено достижение «{level['title']}»",
-                    data={
-                        "achievement_id": achievement["id"],
-                        "achievement_title": achievement["title"],
-                        "level": level["level"],
-                        "level_title": level["title"],
-                    },
-                    event_id=str(award_id),
-                )
+            from app.audit.service import record_action
+            from app.events.outbox import emit_event
+
+            metadata = {
+                "achievement_id": achievement["id"],
+                "achievement_title": achievement["title"],
+                "level": level["level"],
+                "level_title": level["title"],
+            }
+            await record_action(
+                session,
+                organization_id=organization_id,
+                actor_id=employee_id,
+                action="achievement.earned",
+                target_type="achievement_award",
+                target_id=award_id,
+                metadata=metadata,
             )
-            notifications_created += 1
+            await emit_event(
+                session,
+                event_type="achievement.earned",
+                aggregate_type="achievement_award",
+                aggregate_id=award_id,
+                actor_id=employee_id,
+                organization_id=organization_id,
+                payload={"employee_id": str(employee_id), **metadata},
+            )
+            awards_created += 1
 
     await session.flush()
-    return notifications_created
+    return awards_created
 
 
 async def _create_notifications_from_event(
