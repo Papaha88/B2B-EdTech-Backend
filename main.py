@@ -19,6 +19,7 @@ from app.api.analytics_controller import (
     PlansController,
     SubscriptionController,
 )
+from app.api.achievements_controller import AchievementsController
 from app.api.assignments_controller import AssignmentsController, AttemptsController
 from app.api.auth_controller import activate, login, onboarding_organization, refresh, register
 from app.api.departments_controller import DepartmentsController
@@ -163,6 +164,7 @@ def create_app() -> Litestar:
             AssignmentsController,
             AttemptsController,
             DashboardController,
+            AchievementsController,
             AnalyticsController,
             LeaderboardController,
             SubscriptionController,
@@ -191,5 +193,4 @@ def create_app() -> Litestar:
 
 
 app = create_app()
-
 

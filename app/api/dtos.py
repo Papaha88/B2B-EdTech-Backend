@@ -172,6 +172,35 @@ class PaginatedUsers(BaseModel):
     offset: int
 
 
+class AchievementLevelResponse(BaseModel):
+    level: int
+    title: str
+    target: int
+    progress: int
+    progress_percent: int
+    achieved: bool
+
+
+class AchievementProgressResponse(BaseModel):
+    id: str
+    title: str
+    description: str
+    current_value: int
+    current_rank: int | None
+    unit: str
+    earned_levels: int
+    current_level: int
+    next_level: int | None
+    levels: list[AchievementLevelResponse]
+
+
+class EmployeeAchievementsResponse(BaseModel):
+    employee_id: uuid.UUID
+    earned_levels: int
+    total_levels: int
+    achievements: list[AchievementProgressResponse]
+
+
 class CsvImportJobResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

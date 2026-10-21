@@ -130,6 +130,88 @@ async def _resolve_recipients(
     return []
 
 
+async def _create_achievement_notifications(
+    session: AsyncSession,
+    event: dict[str, Any],
+    organization_id: uuid.UUID,
+) -> int:
+    """Persist each newly earned level and notify the employee exactly once."""
+    employee_id = _uuid_or_none(event.get("payload", {}).get("employee_id"))
+    if employee_id is None:
+        return 0
+
+    from app.achievements.models import AchievementAward
+    from app.achievements.service import get_employee_achievements
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    employee = await session.execute(
+        select(User.id).where(
+            User.id == employee_id,
+            User.organization_id == organization_id,
+            User.status == "active",
+        )
+    )
+    if employee.scalar_one_or_none() is None:
+        return 0
+
+    progress = await get_employee_achievements(
+        session,
+        organization_id=organization_id,
+        employee_id=employee_id,
+    )
+    notifications_created = 0
+    for achievement in progress["achievements"]:
+        for level in achievement["levels"]:
+            if not level["achieved"]:
+                continue
+
+            award_id = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                (
+                    f"achievement-award:{organization_id}:{employee_id}:"
+                    f"{achievement['id']}:{level['level']}"
+                ),
+            )
+            award_insert = (
+                pg_insert(AchievementAward.__table__)
+                .values(
+                    id=award_id,
+                    organization_id=organization_id,
+                    employee_id=employee_id,
+                    achievement_id=achievement["id"],
+                    level=level["level"],
+                )
+                .on_conflict_do_nothing(
+                    constraint="uq_achievement_award_employee_level"
+                )
+                .returning(AchievementAward.id)
+            )
+            inserted_award = await session.execute(award_insert)
+            if inserted_award.scalar_one_or_none() is None:
+                continue
+
+            session.add(
+                Notification(
+                    organization_id=organization_id,
+                    user_id=employee_id,
+                    type="achievement_earned",
+                    title="Новое достижение!",
+                    body=f"Получено достижение «{level['title']}»",
+                    data={
+                        "achievement_id": achievement["id"],
+                        "achievement_title": achievement["title"],
+                        "level": level["level"],
+                        "level_title": level["title"],
+                    },
+                    event_id=str(award_id),
+                )
+            )
+            notifications_created += 1
+
+    await session.flush()
+    return notifications_created
+
+
 async def _create_notifications_from_event(
     event: dict[str, Any],
     session: AsyncSession | None = None,
@@ -185,6 +267,8 @@ async def _create_notifications_from_event(
             )
             result = await sess.execute(stmt)
             count += result.rowcount
+        if event_type == "attempt.completed":
+            count += await _create_achievement_notifications(sess, event, org_id)
         await sess.flush()
         return count
 

@@ -25,6 +25,7 @@ from app.audit.models import AuditRecord
 from app.reviews.models import LessonReview
 from app.ai.models import AiSession, AiActionLog
 from app.notifications.in_app_models import Notification
+from app.achievements.models import AchievementAward
 
 __all__ = [
     "Base",
@@ -56,4 +57,5 @@ __all__ = [
     "AiSession",
     "AiActionLog",
     "Notification",
+    "AchievementAward",
 ]

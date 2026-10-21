@@ -49,6 +49,90 @@ class TestNotificationRules:
 
 class TestCreateNotificationsFromEvent:
     @pytest.mark.asyncio
+    async def test_attempt_completion_notifies_new_achievement_once(
+        self, session, organization, monkeypatch
+    ):
+        from app.achievements.models import AchievementAward
+        from app.notifications.consumer import _create_notifications_from_event
+        from app.users.models import User
+
+        employee = User(
+            organization_id=organization.id,
+            email="achievement-notif@test.local",
+            first_name="Achiever",
+            last_name="Employee",
+            status="active",
+            role_code="employee",
+        )
+        session.add(employee)
+        await session.flush()
+
+        async def employee_progress(*args, **kwargs):
+            return {
+                "achievements": [
+                    {
+                        "id": "lesson_milestones",
+                        "title": "На пути знаний",
+                        "levels": [
+                            {
+                                "level": 1,
+                                "title": "Пять уроков",
+                                "achieved": True,
+                            },
+                            {
+                                "level": 2,
+                                "title": "Десять уроков",
+                                "achieved": False,
+                            },
+                        ],
+                    }
+                ]
+            }
+
+        monkeypatch.setattr(
+            "app.achievements.service.get_employee_achievements",
+            employee_progress,
+        )
+
+        event = _make_event(
+            "attempt.completed",
+            {"employee_id": str(employee.id), "score_percent": 100},
+            organization_id=str(organization.id),
+            actor_id=str(employee.id),
+        )
+        assert await _create_notifications_from_event(event, session=session) == 2
+        assert await _create_notifications_from_event(event, session=session) == 0
+        another_completion = _make_event(
+            "attempt.completed",
+            {"employee_id": str(employee.id), "score_percent": 100},
+            organization_id=str(organization.id),
+            actor_id=str(employee.id),
+        )
+        assert (
+            await _create_notifications_from_event(another_completion, session=session)
+            == 1
+        )
+
+        awards = (
+            await session.execute(
+                select(AchievementAward).where(
+                    AchievementAward.employee_id == employee.id
+                )
+            )
+        ).scalars().all()
+        achievement_notifications = (
+            await session.execute(
+                select(Notification).where(
+                    Notification.user_id == employee.id,
+                    Notification.type == "achievement_earned",
+                )
+            )
+        ).scalars().all()
+        assert len(awards) == 1
+        assert len(achievement_notifications) == 1
+        assert achievement_notifications[0].data["level_title"] == "Пять уроков"
+
+    @pytest.mark.asyncio
     async def test_assignment_created_notifies_employee(
         self, session, organization, admin
     ):

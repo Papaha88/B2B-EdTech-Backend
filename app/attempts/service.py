@@ -433,6 +433,7 @@ async def complete_attempt(
         organization_id=organization_id,
         payload={
             "assignment_id": str(assignment.id),
+            "employee_id": str(attempt.employee_id),
             "score_percent": attempt.score_percent,
             "progress_percent": attempt.progress_percent,
         },
