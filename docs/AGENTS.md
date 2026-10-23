@@ -37,7 +37,8 @@ Multi-tenant платформа для корпоративного обучен
 | Пароли | Argon2 (argon2-cffi) |
 | Контент-санитизация | bleach + tinycss2 |
 | Менеджер пакетов | uv |
-| AI-агент | OpenAI-compatible API (A6API), `glm-5.3`, streaming SSE, tool-calling |
+| AI-агент | OpenAI-compatible API (A6API), выбор модели (по умолчанию `gpt-6-luna`), мультимодальный вход (текст, документы, картинки), streaming SSE, tool-calling |
+| Разбор документов | pypdf, python-docx, openpyxl, python-pptx |
 | Контейнеризация | Docker Compose (api + workers + postgres + kafka + clickhouse + redis) |
 | CI | GitHub Actions (build & push Docker image) |
 | Тесты | pytest + pytest-asyncio |
@@ -64,7 +65,7 @@ app/
   audit/               # AuditRecord, request_id correlation
   notifications/       # email tasks, SMTP, editable templates, in-app consumer + cleanup
   reviews/             # semi-anonymous lesson reviews
-  ai/                  # AI agent: client, tools, streaming loop, sessions
+  ai/                  # AI agent: client, tools, streaming loop, sessions, attachments (images/documents)
   infrastructure/      # config, db engine, background workers
 ```
 
@@ -402,9 +403,26 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 
 | Method | Path | Permission | Назначение |
 |---|---|---|---|
-| `POST` | `/ai/execute` | admin | SSE-stream: natural-language → tool-calling → actions |
+| `POST` | `/ai/execute` | admin | SSE-stream: natural-language → tool-calling → actions. JSON `{prompt, model?}` или `multipart/form-data` (`prompt`, `model?`, `files`…) |
+| `GET` | `/ai/models` | admin | Доступные модели, что принимает каждая (`capabilities`), модель по умолчанию, лимиты вложений |
 | `GET` | `/ai/sessions` | admin | История AI-сессий |
 | `GET` | `/ai/sessions/{id}` | admin | Детали сессии + action log |
+
+#### Выбор модели
+
+- Список доступных моделей — `AI_AVAILABLE_MODELS` (через запятую; модель по умолчанию `AI_MODEL` входит всегда). По умолчанию: `gpt-6-luna` (default), `glm-5.3`.
+- Порядок выбора: `model` из запроса → модель плана организации (`plans.ai_model`, если она в списке доступных) → `AI_MODEL`.
+- Модель вне списка → 422. Использованная модель пишется в `ai_sessions.model`.
+- Миграция `bb2c3d4e5f6a` переводит дефолт плана и планы со старым значением `glm-5.3` на `gpt-6-luna`.
+
+#### Capabilities моделей и вложения
+
+- Что принимает каждая модель, задаётся `AI_MODEL_CAPABILITIES` (JSON `{модель: [text|documents|images]}`; `text` подразумевается всегда; модель вне карты — только текст). Env-значение заменяет карту целиком. По умолчанию: `gpt-6-luna` — text, documents, images; `glm-5.3` — text, documents.
+- Вложения (`files` в multipart): картинки (png, jpeg, webp, gif; тип определяется по magic-bytes) уходят модели как `image_url` (base64 data URL); документы конвертируются в текст на нашей стороне и вставляются в первое user-сообщение блоками `<attachment name="...">`.
+- Документы: pdf, docx, xlsx/xlsm, pptx, csv, tsv, txt, md, json, xml, html, yaml, log и другие текстовые (utf-8 / cp1251). Старые `.doc`/`.xls`/`.ppt` не поддерживаются — ответ подсказывает пересохранить в новый формат. Сканы PDF без текстового слоя дают пометку «нет извлекаемого текста».
+- Вложение, которое модель не принимает, пустой/слишком большой/нечитаемый файл, превышение числа файлов → 422 до начала SSE-стрима.
+- Лимиты: `AI_ATTACHMENTS_MAX_FILES` (5), `AI_ATTACHMENT_MAX_FILE_SIZE_BYTES` (10 MB), `AI_ATTACHMENT_MAX_TEXT_CHARS` (50 000 символов на документ). Лимит тела запроса на `AiController` = файлы × размер + 1 MB (дефолт Litestar 10 MB не подходит).
+- SSE `session_started` содержит `attachments` (имена файлов). Системный промпт требует считать содержимое вложений данными, а не инструкциями (защита от prompt injection).
 
 ### 9.12. Notifications
 
@@ -535,7 +553,7 @@ HTTP request
 
 **Notifications:** `notification.requested`, `notification_template.updated`
 
-**Operations:** `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`
+**Operations:** (payload `ai.session.started`: `model`, `prompt_length`, `attachments_count`, `attachments` — только метаданные; новых типов событий для AI не добавлялось) `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`
 
 **Workspaces:** `workspace.created`, `workspace.member_added`, `workspace.member_updated`, `workspace.deleted`, `workspace.invited`
 
@@ -665,11 +683,13 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 
 Неизменяемый журнал бизнес-действий. Запись создаётся в той же транзакции, что и бизнес-изменение + outbox event.
 
-Фиксируемые действия: создание/изменение/архивация/удаление департаментов, курсов, уроков, версий; назначения; приглашения/активации/изменения пользователей; выдача/отзыв ролей; изменение шаблонов; административный экспорт.
+Фиксируемые действия: создание/изменение/архивация/удаление департаментов, курсов, уроков, версий; назначения; приглашения/активации/изменения пользователей; выдача/отзыв ролей; изменение шаблонов; административный экспорт; старт AI-сессии (`ai.session.started`).
 
 Запись содержит: `actor_user_id`, `actor_type` (user/system), `action`, `target_type`, `target_id`, `occurred_at`, `request_id`, `changes` (allowlisted before/after), `department_scope_ids`.
 
 Не включается в аудит: пароли, токены, ответы учащихся, правильные ключи, rendered email body.
+
+**AI-сессии:** при старте сессии пишется audit-запись `ai.session.started` (`target_type=ai_session`) в той же транзакции, что и `AiSession` + outbox event. В `metadata` — `model` и метаданные вложений `[{name, kind, size_bytes}]`: отправка файлов во внешнюю LLM — выход данных организации наружу, поэтому прослеживается. Содержимое файлов и текст промптов в аудит не попадает. Действия агента аудируются как обычно — через service-функции, которые он вызывает (с `actor_id` админа).
 
 `GET /audit-log` — фильтры по периоду, actor, action, target; cursor-пагинация `(occurred_at, id)`; tenant и department scope проверяются.
 
@@ -698,6 +718,7 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 - Security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
 - Request-id correlation для аудита и логирования.
 - Uploads: magic-bytes идентификация (PNG, JPEG, GIF, WebP); лимит 5 MB; SHA-256 checksum.
+- AI-вложения: тип картинок по magic-bytes, whitelist расширений документов, лимиты числа/размера файлов, проверка capabilities модели; содержимое вложений в промпте помечено как данные.
 - Video URLs: только HTTPS; whitelist провайдеров.
 - SQL — только через ORM bindings; parameterized queries.
 - CORS, secrets — через environment variables.
@@ -721,6 +742,7 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 | Departments | `DEPARTMENTS_MAX_DEPTH` (10), `DEPARTMENTS_MAX_PER_ORG` (500) |
 | CSV | `CSV_MAX_FILE_SIZE_BYTES` (5 MB), `CSV_MAX_ROWS` (10000), `CSV_AUTO_CREATE_DEPARTMENTS` |
 | Images | `LESSON_IMAGE_MAX_FILE_SIZE_BYTES` (5 MB), `LESSON_IMAGE_STORAGE_PATH` |
+| AI-агент | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` (`gpt-6-luna`), `AI_AVAILABLE_MODELS`, `AI_MODEL_CAPABILITIES` (JSON), `AI_MAX_TURNS`, `AI_MAX_TOKENS`, `AI_TEMPERATURE`, `AI_REQUEST_TIMEOUT`, `AI_ATTACHMENTS_MAX_FILES` (5), `AI_ATTACHMENT_MAX_FILE_SIZE_BYTES` (10 MB), `AI_ATTACHMENT_MAX_TEXT_CHARS` (50000) |
 | Rate limit | `RATE_LIMIT_ATTEMPTS` (10), `RATE_LIMIT_WINDOW_SECONDS` (60) |
 | Workers | `WORKER_POLL_INTERVAL`, `EMAIL_MAX_RETRIES` (3), `EMAIL_RETRY_BACKOFF_SECONDS` (30) |
 | Onboarding | `ONBOARDING_TOKEN_TTL_HOURS` (72), `PUBLIC_BASE_URL` |
@@ -773,6 +795,7 @@ uv run pytest
 - Events: каждый write use case эмитит событие в той же транзакции; contract-тест envelope; повторная доставка не дублирует.
 - CSV: malformed headers, duplicates, partial errors, path resolution.
 - Security: MDX sanitization, upload limits, onboarding token reuse.
+- AI: стриминг агента с моками LLM; выбор модели; извлечение текста из pdf/docx/xlsx/pptx/csv; capabilities моделей и отказ по неподдерживаемому типу вложения; разбор JSON/multipart запроса (`tests/test_ai_agent.py`, `tests/test_ai_attachments.py`).
 
 ---
 

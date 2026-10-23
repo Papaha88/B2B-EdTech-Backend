@@ -89,7 +89,7 @@ class Plan(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     price_monthly_usd: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     # AI agent: per-plan model and future usage limits (not enforced yet).
-    ai_model: Mapped[str] = mapped_column(String(64), nullable=False, default="glm-5.3")
+    ai_model: Mapped[str] = mapped_column(String(64), nullable=False, default="gpt-6-luna")
     ai_token_limit_daily: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ai_cost_limit_daily_usd: Mapped[int | None] = mapped_column(Integer, nullable=True)
 

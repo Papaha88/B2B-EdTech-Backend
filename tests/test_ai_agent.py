@@ -59,13 +59,13 @@ class TestAgentStreaming:
         monkeypatch.setattr(agent_module, "get_settings", lambda: mock_settings)
 
         # Mock resolve_model to skip DB lookup
-        async def mock_resolve_model(*, organization_id):
+        async def mock_resolve_model(*, organization_id, requested=None):
             return "glm-5.3"
         monkeypatch.setattr(agent_module, "resolve_model", mock_resolve_model)
 
         # Mock session management (creates own sessions — can't see uncommitted test data)
         fake_session_id = str(uuid.uuid4())
-        async def mock_create(*, organization_id, actor_id, prompt, model):
+        async def mock_create(*, organization_id, actor_id, prompt, model, attachments=None):
             return {"id": fake_session_id, "organization_id": str(organization_id), "status": "in_progress", "model": model}
         async def mock_complete(**kw):
             pass
@@ -180,12 +180,12 @@ class TestAgentStreaming:
             ai_request_timeout=10,
         ))
 
-        async def mock_resolve_model(*, organization_id):
+        async def mock_resolve_model(*, organization_id, requested=None):
             return "glm-5.3"
         monkeypatch.setattr(agent_module, "resolve_model", mock_resolve_model)
 
         # Mock session management
-        async def mock_create(*, organization_id, actor_id, prompt, model):
+        async def mock_create(*, organization_id, actor_id, prompt, model, attachments=None):
             return {"id": str(uuid.uuid4()), "model": model}
         async def mock_complete(**kw):
             pass
@@ -258,3 +258,24 @@ class TestToolDefinitions:
 
         tool_names = [td["function"]["name"] for td in TOOL_DEFINITIONS]
         assert "add_image_block" not in tool_names
+
+
+class TestModelSelection:
+    def test_default_model_and_available_list(self):
+        from app.infrastructure.config import Settings
+
+        s = Settings(_env_file=None)
+        assert s.ai_model == "gpt-6-luna"
+        assert s.ai_model in s.ai_available_models
+
+    def test_available_models_parsed_from_csv_and_include_default(self):
+        from app.infrastructure.config import Settings
+
+        s = Settings(_env_file=None, ai_available_models="glm-5.3, other-model")
+        assert s.ai_available_models == ["gpt-6-luna", "glm-5.3", "other-model"]
+
+    @pytest.mark.asyncio
+    async def test_resolve_model_prefers_requested(self):
+        from app.ai.service import resolve_model
+
+        assert await resolve_model(organization_id=uuid.uuid4(), requested="glm-5.3") == "glm-5.3"

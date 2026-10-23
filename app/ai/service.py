@@ -15,19 +15,28 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.models import AiActionLog, AiSession
+from app.audit.service import record_action
 from app.events.outbox import emit_event
 from app.infrastructure.db.base import utcnow
 from app.infrastructure.db.engine import get_session_factory
 from app.organizations.models import Plan, Subscription
 
 
-async def resolve_model(*, organization_id: uuid.UUID) -> str:
-    """Resolve the AI model from the org's subscription → plan → ai_model.
+async def resolve_model(
+    *, organization_id: uuid.UUID, requested: str | None = None
+) -> str:
+    """Resolve the AI model.
 
-    Falls back to the global ``AI_MODEL`` setting.
+    Priority: explicitly ``requested`` model → org's subscription → plan →
+    ``ai_model`` → global ``AI_MODEL`` setting. A plan model that is no
+    longer in ``AI_AVAILABLE_MODELS`` is ignored.
     """
     from app.infrastructure.config import get_settings
 
+    if requested:
+        return requested
+
+    available = get_settings().ai_available_models
     factory = get_session_factory()
     async with factory() as session:
         sub_result = await session.execute(
@@ -39,7 +48,7 @@ async def resolve_model(*, organization_id: uuid.UUID) -> str:
                 select(Plan).where(Plan.code == sub.plan_code)
             )
             plan = plan_result.scalar_one_or_none()
-            if plan is not None and plan.ai_model:
+            if plan is not None and plan.ai_model in available:
                 return plan.ai_model
 
     return get_settings().ai_model
@@ -51,8 +60,14 @@ async def create_ai_session(
     actor_id: uuid.UUID,
     prompt: str,
     model: str,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Create an AiSession record and emit ``ai.session.started`` event."""
+    """Create an AiSession record, audit it and emit ``ai.session.started``.
+
+    ``attachments`` is metadata only (``name``, ``kind``, ``size_bytes``):
+    sending files to the external LLM is a data egress that must be traceable.
+    """
+    attachments = attachments or []
     factory = get_session_factory()
     async with factory() as session:
         ai_session = AiSession(
@@ -72,7 +87,21 @@ async def create_ai_session(
             aggregate_id=ai_session.id,
             actor_id=actor_id,
             organization_id=organization_id,
-            payload={"model": model, "prompt_length": len(prompt)},
+            payload={
+                "model": model,
+                "prompt_length": len(prompt),
+                "attachments_count": len(attachments),
+                "attachments": attachments,
+            },
+        )
+        await record_action(
+            session,
+            organization_id=organization_id,
+            actor_id=actor_id,
+            action="ai.session.started",
+            target_type="ai_session",
+            target_id=ai_session.id,
+            metadata={"model": model, "attachments": attachments},
         )
         await session.commit()
 

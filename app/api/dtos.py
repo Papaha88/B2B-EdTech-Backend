@@ -452,6 +452,27 @@ class PaginatedMyReviews(BaseModel):
 
 class AiExecuteRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=10000)
+    # Optional; must be one of GET /ai/models. Defaults to the plan/global model.
+    model: str | None = Field(default=None, max_length=64)
+
+
+class AiModelInfo(BaseModel):
+    id: str
+    # Subset of: text, documents, images
+    capabilities: list[str]
+
+
+class AiAttachmentLimits(BaseModel):
+    max_files: int
+    max_file_size_bytes: int
+    image_extensions: list[str]
+    document_extensions: list[str]
+
+
+class AiModelsResponse(BaseModel):
+    default: str
+    models: list[AiModelInfo]
+    attachments: AiAttachmentLimits
 
 
 class AiActionLogResponse(BaseModel):

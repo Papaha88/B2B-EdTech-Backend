@@ -9,6 +9,9 @@ from pydantic import Field, PostgresDsn, RedisDsn, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
+AiCapability = Literal["text", "documents", "images"]
+
+
 class Settings(BaseSettings):
     """All runtime configuration. Secrets must come from env, never defaults."""
 
@@ -92,7 +95,26 @@ class Settings(BaseSettings):
     # AI agent (OpenAI-compatible API via A6API)
     ai_api_key: SecretStr = Field(default=SecretStr(""))
     ai_base_url: str = "https://api.a6api.com/v1"
-    ai_model: str = "glm-5.3"
+    ai_model: str = "gpt-6-luna"  # default model
+    # Models a client may choose from (comma-separated in env). The default
+    # model is always included.
+    ai_available_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["gpt-6-luna", "glm-5.3"]
+    )
+    # What each model accepts as input: any of "text", "documents", "images"
+    # ("text" is always implied). JSON in env, e.g.
+    # AI_MODEL_CAPABILITIES='{"glm-5.3": ["text", "documents"]}' — an env value
+    # replaces this whole map. Models missing from it accept text only.
+    ai_model_capabilities: dict[str, list[AiCapability]] = Field(
+        default_factory=lambda: {
+            "gpt-6-luna": ["text", "documents", "images"],
+            "glm-5.3": ["text", "documents"],
+        }
+    )
+    # Attachments sent to the agent (multipart POST /ai/execute)
+    ai_attachments_max_files: int = 5
+    ai_attachment_max_file_size_bytes: int = 10 * 1024 * 1024
+    ai_attachment_max_text_chars: int = 50_000  # extracted text kept per document
     ai_max_turns: int = 20
     ai_max_tokens: int = 4096
     ai_temperature: float = 0.4
@@ -118,6 +140,19 @@ class Settings(BaseSettings):
             return [origin.strip() for origin in v.split(",") if origin.strip()]
         return v
 
+    @field_validator("ai_available_models", mode="before")
+    @classmethod
+    def _split_ai_models(cls, v: str | list[str]) -> list[str]:
+        if isinstance(v, str):
+            return [m.strip() for m in v.split(",") if m.strip()]
+        return v
+
+    @model_validator(mode="after")
+    def _ensure_default_ai_model_available(self) -> "Settings":
+        if self.ai_model not in self.ai_available_models:
+            self.ai_available_models = [self.ai_model, *self.ai_available_models]
+        return self
+
     @model_validator(mode="after")
     def _check_production_secrets(self) -> "Settings":
         if self.environment == "production":
@@ -126,6 +161,11 @@ class Settings(BaseSettings):
                     "JWT_SECRET must be set to a real secret in production"
                 )
         return self
+
+    def ai_capabilities_for(self, model: str) -> list[AiCapability]:
+        """Input kinds ``model`` accepts; ``text`` is always included."""
+        caps = self.ai_model_capabilities.get(model, [])
+        return ["text", *[c for c in dict.fromkeys(caps) if c != "text"]]
 
     @property
     def database_url_sync(self) -> str:
