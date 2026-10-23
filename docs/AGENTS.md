@@ -66,6 +66,7 @@ app/
   notifications/       # email tasks, SMTP, editable templates, in-app consumer + cleanup
   reviews/             # semi-anonymous lesson reviews
   ai/                  # AI assistant: scenarios (action_type), agent loop, learner/editor/analytics runners, proposals, sessions, attachments
+  web/                 # раздача веб-клиента (PWA), кэш-заголовки, HTTPS/HSTS, совместимость клиента с API (§22)
   infrastructure/      # config, db engine, background workers
 ```
 
@@ -303,6 +304,7 @@ Permission checks выполняются на каждом защищённом 
 | `POST` | `/auth/organization` | Onboarding: создать организацию |
 | `POST` | `/auth/refresh` | Обновление JWT |
 | `GET` | `/health` | Health check |
+| `GET` | `/version` | Публичный: версия релиза, `api_version`, минимально поддерживаемая версия клиента (§22.4) |
 
 Auth-эндпоинты защищены rate limit (10 запросов/мин).
 
@@ -729,7 +731,7 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 - JWT (HS256): access 60 мин, refresh 14 дней. Secret — из env; в production проверяется что не dev-default.
 - Onboarding token — hashed, TTL 72ч, одноразовый.
 - Rate limit на auth-эндпоинты (10/мин).
-- Security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
+- Security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; HSTS на HTTPS (production по умолчанию), опциональный редирект HTTP→HTTPS; `Cache-Control: no-store` для ответов API (§22).
 - Request-id correlation для аудита и логирования.
 - Uploads: magic-bytes идентификация (PNG, JPEG, GIF, WebP); лимит 5 MB; SHA-256 checksum.
 - AI-вложения: тип картинок по magic-bytes, whitelist расширений документов, лимиты числа/размера файлов, проверка capabilities модели; содержимое вложений в промпте помечено как данные.
@@ -760,6 +762,7 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 | Rate limit | `RATE_LIMIT_ATTEMPTS` (10), `RATE_LIMIT_WINDOW_SECONDS` (60) |
 | Workers | `WORKER_POLL_INTERVAL`, `EMAIL_MAX_RETRIES` (3), `EMAIL_RETRY_BACKOFF_SECONDS` (30) |
 | Onboarding | `ONBOARDING_TOKEN_TTL_HOURS` (72), `PUBLIC_BASE_URL` |
+| Веб-клиент (PWA) | `APP_VERSION`, `MIN_CLIENT_VERSION`, `STATIC_DIR`, `HTTPS_REDIRECT`, `HSTS_MAX_AGE_SECONDS` (§22) |
 
 В production `JWT_SECRET` должен быть установлен в реальный секрет (валидируется при `ENVIRONMENT=production`).
 
@@ -810,6 +813,7 @@ uv run pytest
 - CSV: malformed headers, duplicates, partial errors, path resolution.
 - Security: MDX sanitization, upload limits, onboarding token reuse.
 - AI: стриминг агента с моками LLM; выбор модели; извлечение текста из pdf/docx/xlsx/pptx/csv; capabilities моделей и отказ по неподдерживаемому типу вложения; разбор JSON/multipart запроса (`tests/test_ai_agent.py`, `tests/test_ai_attachments.py`); сценарии ассистента — контракт `action_type`, права и scope, конспект 5–7 пунктов, тренажёр из трёх вопросов, рекомендации в рамках назначений, редактор с подтверждением, аналитическая сводка, приватность сессий (`tests/test_ai_scenarios.py`, HTTP-уровень — `tests/test_ai_scenarios_api.py`).
+- Веб-клиент: раздача статики, политика кэша, SW/манифест, HTTPS/HSTS, версия и совместимость клиента (`tests/test_web_delivery.py`).
 
 ---
 
@@ -1005,3 +1009,74 @@ python -m app.infrastructure.workers   # отдельным процессом
 - Отдельный rate limit и квоты токенов на сотрудников.
 - Department-scope аналитики для `department_manager` и персональные результаты сотрудников в сводке.
 - Редактирование блоков других типов (определения, вопросы) через `improve_text`.
+
+---
+
+## 22. Офлайн-режим, часть 1: доставка веб-клиента (PWA) — серверная часть
+
+Контракт между FE и BE для запуска предзагруженного приложения без сети. Здесь — только то, за что отвечает backend; матрица устройств/браузеров, регистрация Service Worker, app shell, `navigator.storage.estimate()` и проверки Airplane Mode — задачи Frontend (backend их не определяет и не проверяет).
+
+### 22.1. Что отдаёт backend
+
+Если задан `STATIC_DIR` (каталог со сборкой FE: `index.html`, `sw.js`, `manifest.webmanifest`, `assets/…`, иконки), API раздаёт клиент с **того же origin**, что и `/api/v1`. Один origin — Service Worker имеет scope `/` и не нужен CORS. При пустом `STATIC_DIR` backend — только API, а клиент раздаётся отдельным хостингом, который обязан соблюдать политику 22.2.
+
+Правила раздачи (`app/web/static.py`):
+
+- без токена: клиент должен загружаться до логина; API остаётся под JWT;
+- `GET`/`HEAD`; `ETag` на каждом файле, `If-None-Match` → `304`;
+- путь без расширения, которого нет в сборке (`/lessons/42`), → `index.html` (маршруты SPA); путь с расширением, которого нет (`/assets/x.js`), → **JSON 404**, никогда не HTML — иначе Service Worker закэширует HTML под видом скрипта;
+- `/api/v1/*` без совпавшего маршрута → JSON 404, не `index.html`;
+- защита: `..`, `%2e%2e`, обратные слэши и файлы с точкой в начале (`.env`) → `404`.
+
+### 22.2. Политика кэширования (согласована для BE и FE)
+
+| Ресурс | `Cache-Control` | Дополнительно |
+|---|---|---|
+| `index.html`, SPA-маршруты | `no-cache` | — |
+| Service Worker: `sw.js`, `service-worker.js` (по имени файла, в любом каталоге) | `no-cache` | `Service-Worker-Allowed: /`, `Content-Type: text/javascript` |
+| Манифест: `manifest.webmanifest`, `manifest.json` | `no-cache` | `Content-Type: application/manifest+json` |
+| `assets/*` (сборка с хешем в имени) | `public, max-age=31536000, immutable` | — |
+| Остальное (иконки, шрифты…) | `no-cache` | ревалидация по `ETag` |
+| Любой ответ `/api/v1/*` | `no-store` (если эндпоинт не задал свою политику) | HTTP-кэш и SW не должны воспроизводить устаревшие данные |
+
+Требование к сборке FE: всё, что лежит в `assets/`, имеет хеш в имени файла (иначе `immutable` закрепит старую версию). Service Worker не должен кэшировать `sw.js` и `index.html` без ревалидации; список precache FE формирует по ревизиям файлов сборки.
+
+### 22.3. HTTPS
+
+- `Strict-Transport-Security: max-age=31536000; includeSubDomains` на HTTPS-ответах: по умолчанию в `production`, настраивается `HSTS_MAX_AGE_SECONDS` (`0` — выключено).
+- `HTTPS_REDIRECT=true` — `308` с HTTP на HTTPS (кроме `/api/v1/health`, чтобы пробы оставались по HTTP).
+- За TLS-терминирующим прокси схему определяет uvicorn по `X-Forwarded-Proto`; для этого прокси должен входить в `FORWARDED_ALLOW_IPS` (по умолчанию доверяется только `127.0.0.1`). Без этого приложение считает запросы HTTP, и HSTS/редирект не сработают корректно.
+- Service Worker работает только в защищённом контексте: `https://` (или `localhost` при разработке).
+
+### 22.4. Версионирование и совместимость клиента с API
+
+| Механизм | Описание |
+|---|---|
+| `X-App-Version` | Заголовок любого ответа: релиз backend (`APP_VERSION`, в образ передаётся build-arg, по умолчанию `dev`) |
+| `GET /api/v1/version` | Публичный. `{app_version, api_version: "v1", min_client_version \| null, server_time}`. Клиент вызывает при старте онлайн и после обновления SW |
+| `X-Client-Version` | Заголовок запроса: версия сборки FE (числа через точку, `1.4.0`). FE шлёт его во все вызовы API |
+| `MIN_CLIENT_VERSION` | Минимально поддерживаемая сборка FE. Пусто — проверки нет |
+| `426 CLIENT_OUTDATED` | Ответ на вызов API из сборки старее минимальной: `{code, min_client_version, request_id, …}` + `X-Min-Client-Version`. Клиент должен показать «обновите приложение» и запустить обновление SW |
+
+Правила: сравнение числовое по компонентам (`1.10` > `1.9`, недостающие компоненты = 0); отсутствующий или нечитаемый `X-Client-Version` **не блокируется** (curl, Swagger, интеграции); `/version`, `/health`, `/schema` и статика не блокируются никогда — устаревший клиент всегда может скачать обновление и узнать требования. CORS разрешает любые заголовки запроса и открывает `X-App-Version`, `X-Min-Client-Version` для чтения из браузера.
+
+Порядок выкладки (контракт на обновление): 1) выкатить новый backend, обратно совместимый с прошлой сборкой FE; 2) выкатить сборку FE (`STATIC_DIR`) — браузер увидит новый `sw.js` через ревалидацию, установит и активирует по решению FE; 3) только когда старые сборки больше не должны работать, поднять `MIN_CLIENT_VERSION`. Несовместимое изменение API без поднятия минимума запрещено.
+
+### 22.5. Конфигурация
+
+`APP_VERSION`, `MIN_CLIENT_VERSION`, `STATIC_DIR`, `HTTPS_REDIRECT`, `HSTS_MAX_AGE_SECONDS`; в Docker Compose пробрасываются в сервис `api`. Каталог сборки монтируется/копируется в контейнер (например, том в `/app/static` и `STATIC_DIR=/app/static`).
+
+### 22.6. Критерии приёмки (серверная часть) и проверки
+
+| Критерий | Проверка |
+|---|---|
+| Статика, `sw.js` и манифест отдаются с корректными типами и заголовками | `tests/test_web_delivery.py::TestStaticServing`, `TestResolveAndCachePolicy` |
+| `index.html`/SW/манифест всегда ревалидируются, `assets/` — immutable | `TestResolveAndCachePolicy::test_cache_policy`, `TestStaticServing` |
+| Отсутствующий файл не превращается в HTML (офлайн-кэш не «отравляется») | `TestStaticServing::test_missing_files_are_json_404_never_html` |
+| HTTPS: HSTS и редирект | `TestHttps` |
+| Версионирование и совместимость: `/version`, 426, исключения | `TestApiHeadersAndCompatibility`, `TestVersionHelpers` |
+| Приложение запускается в Airplane Mode; матрица устройств; повторный запуск, обновление, неподдерживаемый браузер | **Frontend** (вне backend) |
+
+### 22.7. Вне объёма этой части
+
+Офлайн-хранение данных (IndexedDB), очередь действий и синхронизация, конфликты, фоновая работа, прогрев уроков для офлайн — отдельные части функциональности; API для них здесь не проектировалось.

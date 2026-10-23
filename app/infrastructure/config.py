@@ -30,6 +30,22 @@ class Settings(BaseSettings):
     # the raw env string before our comma-splitting validator runs.
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["*"])
 
+    # Web client delivery (PWA / offline mode, docs/AGENTS.md §22)
+    # Release id of this deployment; sent as X-App-Version and by GET /version.
+    app_version: str = "dev"
+    # Oldest web-client build the API still supports (dotted numbers, e.g. "1.4.0").
+    # Requests whose X-Client-Version is lower get 426. Empty = no enforcement.
+    min_client_version: str = ""
+    # Directory with the built frontend (index.html, sw.js, manifest, assets/).
+    # Empty = API only.
+    static_dir: str = ""
+    # Redirect plain-HTTP requests (as seen by the app, i.e. after uvicorn's
+    # proxy-header handling) to HTTPS.
+    https_redirect: bool = False
+    # Strict-Transport-Security max-age on HTTPS responses; None = one year in
+    # production, off elsewhere; 0 = off.
+    hsts_max_age_seconds: int | None = None
+
     # PostgreSQL
     database_url: PostgresDsn = Field(
         default=PostgresDsn("postgresql+asyncpg://edtech:edtech@localhost:5432/edtech")
@@ -171,6 +187,12 @@ class Settings(BaseSettings):
         """Input kinds ``model`` accepts; ``text`` is always included."""
         caps = self.ai_model_capabilities.get(model, [])
         return ["text", *[c for c in dict.fromkeys(caps) if c != "text"]]
+
+    @property
+    def hsts_seconds(self) -> int:
+        if self.hsts_max_age_seconds is not None:
+            return self.hsts_max_age_seconds
+        return 31_536_000 if self.environment == "production" else 0
 
     @property
     def database_url_sync(self) -> str:

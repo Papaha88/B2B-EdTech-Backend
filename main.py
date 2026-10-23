@@ -6,7 +6,9 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from litestar import Litestar, get
+from pathlib import Path
+
+from litestar import Litestar, Router, get
 from litestar.config.cors import CORSConfig
 from litestar.exceptions import HTTPException, ValidationException
 from litestar.openapi import OpenAPIConfig
@@ -40,6 +42,8 @@ from app.api.notifications_controller import NotificationsController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
+from app.web.delivery import delivery_middleware, version_handler
+from app.web.static import static_handlers
 
 
 @get("/health")
@@ -97,12 +101,18 @@ def _security_headers_middleware(app: Any) -> Any:
 
 def create_app() -> Litestar:
     settings = get_settings()
-    cors = CORSConfig(allow_origins=settings.cors_origins)
+    cors = CORSConfig(
+        allow_origins=settings.cors_origins,
+        allow_headers=["*"],
+        # Let a cross-origin web client read the build/compatibility headers.
+        expose_headers=["X-App-Version", "X-Min-Client-Version"],
+    )
 
     # Bearer security scheme so the Swagger UI shows the Authorize button.
     # The global requirement applies to every operation; endpoints excluded
     # from authentication in jwt_auth still work without a token.
     openapi_config = OpenAPIConfig(
+        path=f"{settings.api_prefix}/schema",
         title=settings.app_name,
         version="1.0.1",
         components=[
@@ -143,7 +153,8 @@ def create_app() -> Litestar:
         check_throttle_handler=_only_auth_paths,
     )
 
-    return Litestar(
+    api = Router(
+        path=settings.api_prefix,
         route_handlers=[
             health,
             register,
@@ -171,11 +182,20 @@ def create_app() -> Litestar:
             PlansController,
             AiController,
             NotificationsController,
+            version_handler(settings),
         ],
-        path=settings.api_prefix,
+    )
+    route_handlers: list[Any] = [api]
+    if settings.static_dir:
+        # The built web client (PWA) is served from the same origin as the API.
+        route_handlers += static_handlers(Path(settings.static_dir), settings.api_prefix)
+
+    return Litestar(
+        route_handlers=route_handlers,
         cors_config=cors,
         openapi_config=openapi_config,
         middleware=[
+            delivery_middleware(settings),
             jwt_auth.middleware,
             _request_id_middleware,
             _security_headers_middleware,

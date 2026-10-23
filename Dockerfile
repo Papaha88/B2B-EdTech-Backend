@@ -24,5 +24,9 @@ COPY alembic ./alembic
 
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Release id reported to web clients (X-App-Version, GET /api/v1/version).
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
+
 # Run migrations and start the API by default
 CMD ["sh", "-c", "python -m alembic upgrade heads && python -m uvicorn main:app --host 0.0.0.0 --port 8000"]

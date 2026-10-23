@@ -140,6 +140,10 @@ app/
 
 Полный контракт для FE и BE, права и границы MVP: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 21.
 
+## Веб-клиент и офлайн-режим (серверная часть)
+
+Если задан `STATIC_DIR`, API раздаёт собранный PWA с того же origin: `index.html`, `sw.js` и манифест всегда ревалидируются, `assets/*` — immutable, отсутствующий файл — JSON 404 (не HTML). Ответы API — `no-store`. `GET /api/v1/version` и заголовок `X-App-Version` сообщают версию; клиент шлёт `X-Client-Version`, при `MIN_CLIENT_VERSION` старая сборка получает `426 CLIENT_OUTDATED`. HSTS и редирект на HTTPS настраиваются `HSTS_MAX_AGE_SECONDS` и `HTTPS_REDIRECT`. Контракт и порядок выкладки: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 22.
+
 ## Департаменты (древовидные)
 
 Организация → дерево департаментов → работники. Структура: `parent_id` (adjacency list, source of truth) + `path` (materialized path из ID, производный кэш для O(index) запросов поддерева). Структурные мутации (create/move/delete/restore) сериализуются per-tenant advisory-локом `pg_advisory_xact_lock`; каждая мутация — транзакция + outbox event.
