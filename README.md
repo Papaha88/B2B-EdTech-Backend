@@ -131,6 +131,15 @@ app/
 фиксируется audit-записью `achievement.earned` и одноимённым доменным событием
 в transactional outbox; уведомление создаётся из этого события.
 
+## AI-ассистент
+
+`POST /api/v1/ai/execute` (SSE) выбирает сценарий параметром `action_type`; `GET /api/v1/ai/scenarios` отдаёт список доступных вызывающему сценариев и нужных им полей.
+
+- Сотрудник: `lesson_qa` (вопросы по назначенным урокам), `lesson_summary` (TL;DR в 5–7 пунктах), `practice` («проверь меня»: три вопроса по очереди), `recommend` («что поучить дальше» — только из назначенных незавершённых).
+- Администратор: `improve_text` / `shorten_text` / `generate_block` (`block_type`: `text`, `question_single`, `definition_card`) — результат приходит как предложение (`proposal`) и применяется только после `POST /ai/proposals/{id}/apply`; `analytics_qa` — ответы по текстовой сводке; `agent` — свободный агент с инструментами.
+
+Полный контракт для FE и BE, права и границы MVP: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 21.
+
 ## Департаменты (древовидные)
 
 Организация → дерево департаментов → работники. Структура: `parent_id` (adjacency list, source of truth) + `path` (materialized path из ID, производный кэш для O(index) запросов поддерева). Структурные мутации (create/move/delete/restore) сериализуются per-tenant advisory-локом `pg_advisory_xact_lock`; каждая мутация — транзакция + outbox event.

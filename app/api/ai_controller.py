@@ -1,4 +1,4 @@
-"""AI agent endpoints."""
+"""AI assistant endpoints."""
 
 from __future__ import annotations
 
@@ -21,6 +21,13 @@ from app.ai.attachments import (
     Attachment,
     process_attachments,
 )
+from app.ai.editor import apply_proposal, get_proposal, proposal_to_dict, reject_proposal
+from app.ai.preflight import prepare_scenario
+from app.ai.scenarios import (
+    ATTACHMENT_ACTIONS,
+    SCENARIO_INFO,
+    GeneratedBlockType,
+)
 from app.ai.service import get_ai_session_detail, list_ai_sessions, resolve_model
 from app.api.dtos import (
     AiActionLogResponse,
@@ -28,15 +35,21 @@ from app.api.dtos import (
     AiExecuteRequest,
     AiModelInfo,
     AiModelsResponse,
+    AiProposalApplyResponse,
+    AiProposalResponse,
+    AiScenarioInfo,
+    AiScenariosResponse,
     AiSessionDetailResponse,
     AiSessionResponse,
     PaginatedAiSessions,
 )
-from app.api.errors import ValidationError
+from app.api.errors import AuthorizationError, NotFoundError, ValidationError
 from app.auth.guards import load_user
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import get_db_session
 from app.users.models import User
+
+_FORM_FIELDS = ("action_type", "model", "lesson_id", "block_id", "block_type", "conversation_id")
 
 
 async def _read_execute_request(
@@ -47,7 +60,10 @@ async def _read_execute_request(
     try:
         if request.content_type[0] == "multipart/form-data":
             form = await request.form()
-            raw = {"prompt": form.get("prompt"), "model": form.get("model") or None}
+            raw = {"prompt": form.get("prompt")}
+            for name in _FORM_FIELDS:
+                raw[name] = form.get(name) or None
+            raw = {k: v for k, v in raw.items() if v is not None}
             for key in ("files", "file"):
                 for upload in form.getall(key, []):
                     if hasattr(upload, "read"):
@@ -69,6 +85,29 @@ async def _read_execute_request(
         raise ValidationError("Request body must be valid JSON or multipart form data") from exc
 
 
+def _require_admin(user: User, message: str = "Only admins can use the AI agent") -> None:
+    if user.role_code != "admin":
+        raise AuthorizationError(message)
+
+
+def _session_fields(s) -> dict:
+    return dict(
+        id=str(s.id),
+        status=s.status,
+        model=s.model,
+        action_type=s.action_type,
+        conversation_id=str(s.conversation_id) if s.conversation_id else None,
+        lesson_id=str(s.lesson_id) if s.lesson_id else None,
+        prompt=s.prompt,
+        turns=s.turns,
+        total_tokens=s.total_tokens,
+        summary=s.summary,
+        error=s.error,
+        created_at=s.created_at.isoformat() if s.created_at else None,
+        completed_at=s.completed_at.isoformat() if s.completed_at else None,
+    )
+
+
 class AiController(Controller):
     path = "/ai"
     # Room for max_files attachments of max size each, plus form overhead.
@@ -84,32 +123,44 @@ class AiController(Controller):
     tags = ["ai"]
 
     @post("/execute")
-    async def execute(self, request: Request, user: User) -> ServerSentEvent:
-        """Send a natural-language instruction to the AI agent.
+    async def execute(self, request: Request, session: AsyncSession, user: User) -> ServerSentEvent:
+        """Run an assistant scenario (``action_type``) and stream the result.
 
-        Accepts JSON (``{"prompt", "model"?}``) or ``multipart/form-data`` with
-        ``prompt``, optional ``model`` and any number of ``files`` (images and
-        documents: pdf, docx, xlsx, pptx, csv, txt, …). What a model accepts is
-        listed per model in ``GET /ai/models``.
+        Accepts JSON or ``multipart/form-data`` (``prompt``, ``action_type``,
+        ``lesson_id``, ``block_id``, ``block_type``, ``conversation_id``,
+        ``model`` and ``files``). ``GET /ai/scenarios`` lists what each
+        ``action_type`` needs and who may use it; the default ``agent`` is the
+        free-form admin agent. What a model accepts is listed in ``GET /ai/models``.
 
-        Returns an SSE stream: ``thinking``, ``tool_call``, ``tool_result``,
-        ``done`` and ``error`` events. Each tool execution commits
-        independently — if the stream is interrupted, completed actions
-        remain committed.
+        Returns an SSE stream: ``session_started``, ``thinking``, ``tool_call``,
+        ``tool_result``, ``proposal`` (editor), ``done`` and ``error`` events.
+        Each tool execution commits independently — if the stream is interrupted,
+        completed actions remain committed.
         """
-        # Only admins can use the AI agent.
-        if user.role_code != "admin":
-            from app.api.errors import AuthorizationError
-
-            raise AuthorizationError("Only admins can use the AI agent")
-
         data, files = await _read_execute_request(request)
         settings = get_settings()
+
+        ctx = await prepare_scenario(
+            session,
+            user=user,
+            action_type=data.action_type,
+            prompt=data.prompt,
+            lesson_id=data.lesson_id,
+            block_id=data.block_id,
+            block_type=data.block_type,
+            conversation_id=data.conversation_id,
+            model=data.model,
+        )
 
         if data.model is not None and data.model not in settings.ai_available_models:
             raise ValidationError(
                 f"Unknown model '{data.model}'. "
                 f"Available: {', '.join(settings.ai_available_models)}"
+            )
+        if files and data.action_type not in ATTACHMENT_ACTIONS:
+            raise ValidationError(
+                f"action_type '{data.action_type.value}' does not accept attachments",
+                errors=[{"field": "files", "code": "ATTACHMENTS_NOT_SUPPORTED"}],
             )
 
         # Validate attachments up front so the client gets a 422, not a stream error.
@@ -127,16 +178,27 @@ class AiController(Controller):
             prompt=data.prompt,
             model=model,
             attachments=attachments,
+            context=ctx,
         )
         return ServerSentEvent(content=generator)
+
+    @get("/scenarios")
+    async def list_scenarios(self, user: User) -> AiScenariosResponse:
+        """Assistant actions the caller may run and the fields each one needs."""
+        is_admin = user.role_code == "admin"
+        return AiScenariosResponse(
+            scenarios=[
+                AiScenarioInfo(action_type=action.value, **info)
+                for action, info in SCENARIO_INFO.items()
+                if is_admin or info["audience"] == "any"
+            ],
+            generated_block_types=[t.value for t in GeneratedBlockType],
+        )
 
     @get("/models")
     async def list_models(self, user: User) -> AiModelsResponse:
         """Models the agent can run on, what each accepts, and attachment limits."""
-        if user.role_code != "admin":
-            from app.api.errors import AuthorizationError
-
-            raise AuthorizationError("Only admins can use the AI agent")
+        _require_admin(user)
 
         settings = get_settings()
         return AiModelsResponse(
@@ -161,33 +223,20 @@ class AiController(Controller):
         limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
         offset: Annotated[int, Parameter(ge=0)] = 0,
     ) -> PaginatedAiSessions:
-        if user.role_code != "admin":
-            from app.api.errors import AuthorizationError
+        """Own sessions; admins also see the organization's admin-side sessions.
 
-            raise AuthorizationError("Only admins can view AI sessions")
-
+        Employees' learning chats are never visible to anyone but their author.
+        """
         sessions, total = await list_ai_sessions(
             session,
             organization_id=user.organization_id,
+            viewer_id=user.id,
+            viewer_is_admin=user.role_code == "admin",
             limit=limit,
             offset=offset,
         )
         return PaginatedAiSessions(
-            items=[
-                AiSessionResponse(
-                    id=str(s.id),
-                    status=s.status,
-                    model=s.model,
-                    prompt=s.prompt,
-                    turns=s.turns,
-                    total_tokens=s.total_tokens,
-                    summary=s.summary,
-                    error=s.error,
-                    created_at=s.created_at.isoformat() if s.created_at else None,
-                    completed_at=s.completed_at.isoformat() if s.completed_at else None,
-                )
-                for s in sessions
-            ],
+            items=[AiSessionResponse(**_session_fields(s)) for s in sessions],
             total=total,
             limit=limit,
             offset=offset,
@@ -200,33 +249,19 @@ class AiController(Controller):
         session_id: uuid.UUID,
         user: User,
     ) -> AiSessionDetailResponse:
-        if user.role_code != "admin":
-            from app.api.errors import AuthorizationError
-
-            raise AuthorizationError("Only admins can view AI sessions")
-
         detail = await get_ai_session_detail(
             session,
             organization_id=user.organization_id,
             session_id=session_id,
+            viewer_id=user.id,
+            viewer_is_admin=user.role_code == "admin",
         )
         if detail is None:
-            from app.api.errors import NotFoundError
-
             raise NotFoundError("AI session not found")
 
         ai_session, actions = detail
         return AiSessionDetailResponse(
-            id=str(ai_session.id),
-            status=ai_session.status,
-            model=ai_session.model,
-            prompt=ai_session.prompt,
-            turns=ai_session.turns,
-            total_tokens=ai_session.total_tokens,
-            summary=ai_session.summary,
-            error=ai_session.error,
-            created_at=ai_session.created_at.isoformat() if ai_session.created_at else None,
-            completed_at=ai_session.completed_at.isoformat() if ai_session.completed_at else None,
+            **_session_fields(ai_session),
             actions=[
                 AiActionLogResponse(
                     turn=a.turn,
@@ -239,3 +274,46 @@ class AiController(Controller):
                 for a in actions
             ],
         )
+
+    @get("/proposals/{proposal_id:uuid}")
+    async def get_proposal_endpoint(
+        self, session: AsyncSession, proposal_id: uuid.UUID, user: User
+    ) -> AiProposalResponse:
+        """An editor suggestion (pending, applied or rejected)."""
+        _require_admin(user, "Only admins can use AI editor proposals")
+        proposal = await get_proposal(
+            session, organization_id=user.organization_id, proposal_id=proposal_id
+        )
+        return AiProposalResponse(**proposal_to_dict(proposal))
+
+    @post("/proposals/{proposal_id:uuid}/apply", status_code=200)
+    async def apply_proposal_endpoint(
+        self, session: AsyncSession, proposal_id: uuid.UUID, user: User
+    ) -> AiProposalApplyResponse:
+        """The author confirms: write the suggestion into the lesson draft.
+
+        Until this is called the lesson is not changed. 409 if the proposal was
+        already resolved or the block changed since it was suggested.
+        """
+        _require_admin(user, "Only admins can use AI editor proposals")
+        applied = await apply_proposal(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            proposal_id=proposal_id,
+        )
+        return AiProposalApplyResponse(**applied)
+
+    @post("/proposals/{proposal_id:uuid}/reject", status_code=200)
+    async def reject_proposal_endpoint(
+        self, session: AsyncSession, proposal_id: uuid.UUID, user: User
+    ) -> AiProposalResponse:
+        """The author discards the suggestion; the lesson stays as it was."""
+        _require_admin(user, "Only admins can use AI editor proposals")
+        rejected = await reject_proposal(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            proposal_id=proposal_id,
+        )
+        return AiProposalResponse(**rejected)

@@ -361,6 +361,63 @@ async def add_block(
     return block
 
 
+async def update_block(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    lesson_id: uuid.UUID,
+    block_id: uuid.UUID,
+    payload: dict[str, Any],
+    expected_payload: dict[str, Any] | None = None,
+) -> Block:
+    """Replace a block's payload in the lesson draft (block type is kept).
+
+    ``block_id`` may belong to any version of the lesson (the editor often
+    looks at the published one); it is mapped to the draft block at the same
+    position. ``expected_payload`` rejects the change when the block no longer
+    holds the content the caller based its edit on.
+    """
+    lesson = await _get_lesson_scoped(session, organization_id=organization_id, lesson_id=lesson_id)
+    source = await session.get(Block, block_id)
+    source_version = await session.get(LessonVersion, source.lesson_version_id) if source else None
+    if source is None or source_version is None or source_version.lesson_id != lesson.id:
+        raise NotFoundError("Block not found")
+
+    draft = await _get_or_create_draft_version(session, lesson)
+    if source.lesson_version_id == draft.id:
+        target = source
+    else:
+        target = (
+            await session.execute(
+                select(Block).where(
+                    Block.lesson_version_id == draft.id, Block.position == source.position
+                )
+            )
+        ).scalar_one_or_none()
+        if target is None or target.type != source.type:
+            raise ConflictError("Block no longer exists in the draft")
+    if expected_payload is not None and target.payload != expected_payload:
+        raise ConflictError("Block changed since it was read")
+
+    target.payload = validate_block_payload(target.type, payload)
+    draft.draft_revision += 1
+    await session.flush()
+    from app.audit.service import record_action
+    await record_action(session, organization_id=organization_id, actor_id=actor_id, action="lesson.block_updated", target_type="lesson", target_id=lesson.id, workspace_id=lesson.workspace_id, changes={"version": draft.draft_revision})
+    await emit_event(
+        session,
+        event_type="lesson.updated",
+        aggregate_type="lesson",
+        aggregate_id=lesson.id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=lesson.workspace_id,
+        payload={"change": "block_updated", "block_id": str(target.id)},
+    )
+    return target
+
+
 async def reorder_blocks(
     session: AsyncSession, *, organization_id: uuid.UUID, actor_id: uuid.UUID,
     lesson_id: uuid.UUID, block_ids: list[uuid.UUID], expected_version: int,

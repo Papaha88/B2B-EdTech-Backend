@@ -23,7 +23,7 @@ from app.events.models import OutboxEvent
 from app.notifications.models import EmailTask, NotificationTemplate
 from app.audit.models import AuditRecord
 from app.reviews.models import LessonReview
-from app.ai.models import AiSession, AiActionLog
+from app.ai.models import AiSession, AiActionLog, AiProposal
 from app.notifications.in_app_models import Notification
 from app.achievements.models import AchievementAward
 
@@ -56,6 +56,7 @@ __all__ = [
     "LessonReview",
     "AiSession",
     "AiActionLog",
+    "AiProposal",
     "Notification",
     "AchievementAward",
 ]

@@ -1,7 +1,7 @@
 # B2B EdTech LMS Backend — Product Specification
 
-**Версия:** 2.0  
-**Дата:** 2026-10-13  
+**Версия:** 2.1  
+**Дата:** 2026-10-23  
 **Язык API:** English identifiers; пользовательский контент может быть на русском
 
 ---
@@ -37,7 +37,7 @@ Multi-tenant платформа для корпоративного обучен
 | Пароли | Argon2 (argon2-cffi) |
 | Контент-санитизация | bleach + tinycss2 |
 | Менеджер пакетов | uv |
-| AI-агент | OpenAI-compatible API (A6API), выбор модели (по умолчанию `gpt-6-luna`), мультимодальный вход (текст, документы, картинки), streaming SSE, tool-calling |
+| AI-ассистент | OpenAI-compatible API (A6API), выбор модели (по умолчанию `gpt-6-luna`), мультимодальный вход (текст, документы, картинки), streaming SSE, tool-calling; сценарии в стиле Notion AI для сотрудника и администратора (§21) |
 | Разбор документов | pypdf, python-docx, openpyxl, python-pptx |
 | Контейнеризация | Docker Compose (api + workers + postgres + kafka + clickhouse + redis) |
 | CI | GitHub Actions (build & push Docker image) |
@@ -65,7 +65,7 @@ app/
   audit/               # AuditRecord, request_id correlation
   notifications/       # email tasks, SMTP, editable templates, in-app consumer + cleanup
   reviews/             # semi-anonymous lesson reviews
-  ai/                  # AI agent: client, tools, streaming loop, sessions, attachments (images/documents)
+  ai/                  # AI assistant: scenarios (action_type), agent loop, learner/editor/analytics runners, proposals, sessions, attachments
   infrastructure/      # config, db engine, background workers
 ```
 
@@ -121,7 +121,15 @@ Route handlers остаются тонкими: parsing/validation запрос�
 | `Attempt` | Попытка прохождения. `assignment_id`, `lesson_version_id`, `status` (in_progress/completed/abandoned), `progress_percent`, `score_percent`. Одна активная attempt на assignment (partial unique index). |
 | `AttemptAnswer` | Ответ на блок. `attempt_id`, `block_id`, `answer_payload`, `is_correct`, `idempotency_key`. Unique: `(attempt_id, block_id)` и `(attempt_id, idempotency_key)`. |
 
-### 4.6. События и аудит
+### 4.6. AI-ассистент
+
+| Сущность | Назначение |
+|---|---|
+| `AiSession` | Одно сообщение пользователя ассистенту. `action_type`, `lesson_id`, `conversation_id` (id первой сессии беседы), `prompt`, `summary` (финальный ответ), `state` (JSONB — состояние тренажёра), `model`, токены, статус. |
+| `AiActionLog` | Журнал вызовов tools внутри сессии. |
+| `AiProposal` | Предложение AI-редактора, ожидающее решения автора: `operation` (`replace_block` / `add_block`), `block_type`, `before`, `payload`, `status` (`pending` / `applied` / `rejected`). Урок не меняется, пока предложение не применено. |
+
+### 4.7. События и аудит
 
 | Сущность | Назначение |
 |---|---|
@@ -399,14 +407,20 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `GET` | `/subscription` | admin | Текущий план и лимиты |
 | `GET` | `/plans` | authenticated | Free, Starter, Team |
 
-### 9.11. AI Agent
+### 9.11. AI-ассистент
+
+Подробный продуктовый контракт для FE и BE — в **§21**. Здесь — сводка эндпоинтов.
 
 | Method | Path | Permission | Назначение |
 |---|---|---|---|
-| `POST` | `/ai/execute` | admin | SSE-stream: natural-language → tool-calling → actions. JSON `{prompt, model?}` или `multipart/form-data` (`prompt`, `model?`, `files`…) |
+| `POST` | `/ai/execute` | зависит от `action_type` (§21.2) | SSE-stream. JSON `{action_type?, prompt?, model?, lesson_id?, block_id?, block_type?, conversation_id?}` или `multipart/form-data` (те же поля + `files`…). Ответ `201` + `text/event-stream` |
+| `GET` | `/ai/scenarios` | authenticated | Какие `action_type` доступны вызывающему и какие поля нужны каждому |
 | `GET` | `/ai/models` | admin | Доступные модели, что принимает каждая (`capabilities`), модель по умолчанию, лимиты вложений |
-| `GET` | `/ai/sessions` | admin | История AI-сессий |
-| `GET` | `/ai/sessions/{id}` | admin | Детали сессии + action log |
+| `GET` | `/ai/sessions` | authenticated | Свои сессии; admin дополнительно видит admin-сессии организации (но не учебные чаты сотрудников) |
+| `GET` | `/ai/sessions/{id}` | authenticated | Детали сессии + action log (те же правила видимости; чужая → 404) |
+| `GET` | `/ai/proposals/{id}` | admin | Предложение AI-редактора |
+| `POST` | `/ai/proposals/{id}/apply` | admin | Автор подтверждает: изменение записывается в draft урока |
+| `POST` | `/ai/proposals/{id}/reject` | admin | Автор отклоняет предложение |
 
 #### Выбор модели
 
@@ -553,7 +567,7 @@ HTTP request
 
 **Notifications:** `notification.requested`, `notification_template.updated`
 
-**Operations:** (payload `ai.session.started`: `model`, `prompt_length`, `attachments_count`, `attachments` — только метаданные; новых типов событий для AI не добавлялось) `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`
+**Operations:** (payload `ai.session.started`: `model`, `action_type`, `prompt_length`, `attachments_count`, `attachments` — только метаданные; `ai.session.completed`: `status`, `action_type`, токены, `turns`, `actions_count`; `ai.proposal.*`: `session_id`, `lesson_id`, `action_type`, `operation`, `block_type`; `ai.practice.completed`: `conversation_id`, `lesson_id`, `questions`. Тексты промптов, ответов сотрудников и предложений редактора в события не попадают) `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`, `ai.proposal.created`, `ai.proposal.applied`, `ai.proposal.rejected`, `ai.practice.completed`
 
 **Workspaces:** `workspace.created`, `workspace.member_added`, `workspace.member_updated`, `workspace.deleted`, `workspace.invited`
 
@@ -683,13 +697,13 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 
 Неизменяемый журнал бизнес-действий. Запись создаётся в той же транзакции, что и бизнес-изменение + outbox event.
 
-Фиксируемые действия: создание/изменение/архивация/удаление департаментов, курсов, уроков, версий; назначения; приглашения/активации/изменения пользователей; выдача/отзыв ролей; изменение шаблонов; административный экспорт; старт AI-сессии (`ai.session.started`).
+Фиксируемые действия: создание/изменение/архивация/удаление департаментов, курсов, уроков, версий; назначения; приглашения/активации/изменения пользователей; выдача/отзыв ролей; изменение шаблонов; административный экспорт; события AI-ассистента (`ai.session.started`, `ai.session.completed`, `ai.proposal.created/applied/rejected`, `ai.practice.completed`).
 
 Запись содержит: `actor_user_id`, `actor_type` (user/system), `action`, `target_type`, `target_id`, `occurred_at`, `request_id`, `changes` (allowlisted before/after), `department_scope_ids`.
 
 Не включается в аудит: пароли, токены, ответы учащихся, правильные ключи, rendered email body.
 
-**AI-сессии:** при старте сессии пишется audit-запись `ai.session.started` (`target_type=ai_session`) в той же транзакции, что и `AiSession` + outbox event. В `metadata` — `model` и метаданные вложений `[{name, kind, size_bytes}]`: отправка файлов во внешнюю LLM — выход данных организации наружу, поэтому прослеживается. Содержимое файлов и текст промптов в аудит не попадает. Действия агента аудируются как обычно — через service-функции, которые он вызывает (с `actor_id` админа).
+**AI-сессии:** при старте сессии пишется audit-запись `ai.session.started` (`target_type=ai_session`) в той же транзакции, что и `AiSession` + outbox event. В `metadata` — `model`, `action_type` и метаданные вложений `[{name, kind, size_bytes}]`: отправка файлов во внешнюю LLM — выход данных организации наружу, поэтому прослеживается. Содержимое файлов и текст промптов в аудит не попадает. Действия агента аудируются как обычно — через service-функции, которые он вызывает (с `actor_id` админа). Завершение сессии — `ai.session.completed` (`status`, `action_type`, токены, `turns`, `actions_count`). Жизненный цикл предложений AI-редактора: `ai.proposal.created` / `ai.proposal.applied` / `ai.proposal.rejected` (`target_type=ai_proposal`, `actor` — тот, кто создал / подтвердил / отклонил; в `metadata` только `lesson_id`, `action_type`, `operation`, `block_type`). Завершение тренировки сотрудником — `ai.practice.completed` (`lesson_id`, число вопросов; ответы сотрудника не пишутся). Каждая запись аудита и каждое событие создаются в той же транзакции, что и изменение; само применение — обычные `lesson.block_added` / `lesson.block_updated` с событием `lesson.updated`.
 
 `GET /audit-log` — фильтры по периоду, actor, action, target; cursor-пагинация `(occurred_at, id)`; tenant и department scope проверяются.
 
@@ -742,7 +756,7 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 | Departments | `DEPARTMENTS_MAX_DEPTH` (10), `DEPARTMENTS_MAX_PER_ORG` (500) |
 | CSV | `CSV_MAX_FILE_SIZE_BYTES` (5 MB), `CSV_MAX_ROWS` (10000), `CSV_AUTO_CREATE_DEPARTMENTS` |
 | Images | `LESSON_IMAGE_MAX_FILE_SIZE_BYTES` (5 MB), `LESSON_IMAGE_STORAGE_PATH` |
-| AI-агент | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` (`gpt-6-luna`), `AI_AVAILABLE_MODELS`, `AI_MODEL_CAPABILITIES` (JSON), `AI_MAX_TURNS`, `AI_MAX_TOKENS`, `AI_TEMPERATURE`, `AI_REQUEST_TIMEOUT`, `AI_ATTACHMENTS_MAX_FILES` (5), `AI_ATTACHMENT_MAX_FILE_SIZE_BYTES` (10 MB), `AI_ATTACHMENT_MAX_TEXT_CHARS` (50000) |
+| AI-агент | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` (`gpt-6-luna`), `AI_AVAILABLE_MODELS`, `AI_MODEL_CAPABILITIES` (JSON), `AI_MAX_TURNS`, `AI_MAX_TOKENS`, `AI_TEMPERATURE`, `AI_REQUEST_TIMEOUT`, `AI_ATTACHMENTS_MAX_FILES` (5), `AI_ATTACHMENT_MAX_FILE_SIZE_BYTES` (10 MB), `AI_ATTACHMENT_MAX_TEXT_CHARS` (50000), `AI_LESSON_CONTEXT_MAX_CHARS` (20000), `AI_HISTORY_TURNS` (6), `AI_ANALYTICS_MAX_ROWS` (30), `AI_LEARNER_MAX_TURNS` (6) |
 | Rate limit | `RATE_LIMIT_ATTEMPTS` (10), `RATE_LIMIT_WINDOW_SECONDS` (60) |
 | Workers | `WORKER_POLL_INTERVAL`, `EMAIL_MAX_RETRIES` (3), `EMAIL_RETRY_BACKOFF_SECONDS` (30) |
 | Onboarding | `ONBOARDING_TOKEN_TTL_HOURS` (72), `PUBLIC_BASE_URL` |
@@ -795,7 +809,7 @@ uv run pytest
 - Events: каждый write use case эмитит событие в той же транзакции; contract-тест envelope; повторная доставка не дублирует.
 - CSV: malformed headers, duplicates, partial errors, path resolution.
 - Security: MDX sanitization, upload limits, onboarding token reuse.
-- AI: стриминг агента с моками LLM; выбор модели; извлечение текста из pdf/docx/xlsx/pptx/csv; capabilities моделей и отказ по неподдерживаемому типу вложения; разбор JSON/multipart запроса (`tests/test_ai_agent.py`, `tests/test_ai_attachments.py`).
+- AI: стриминг агента с моками LLM; выбор модели; извлечение текста из pdf/docx/xlsx/pptx/csv; capabilities моделей и отказ по неподдерживаемому типу вложения; разбор JSON/multipart запроса (`tests/test_ai_agent.py`, `tests/test_ai_attachments.py`); сценарии ассистента — контракт `action_type`, права и scope, конспект 5–7 пунктов, тренажёр из трёх вопросов, рекомендации в рамках назначений, редактор с подтверждением, аналитическая сводка, приватность сессий (`tests/test_ai_scenarios.py`, HTTP-уровень — `tests/test_ai_scenarios_api.py`).
 
 ---
 
@@ -864,3 +878,130 @@ python -m app.infrastructure.workers   # отдельным процессом
 9. Lint/type checks и тесты в чистом окружении.
 
 При неоднозначности — сохраняй tenant isolation, auditability и воспроизводимость попыток. Не угадывай скрытую бизнес-логику: вынеси допущение в контракт или задай вопрос.
+
+---
+
+## 21. AI-ассистент (MVP): общая спецификация Frontend и Backend
+
+Источник истины для обеих сторон. Реализация — `app/ai/`; машиночитаемая часть контракта — `GET /ai/scenarios`. Стиль — Notion AI: один чат/панель в продукте, действие выбирается параметром `action_type`, результат приходит потоком.
+
+### 21.1. Матрица сценариев
+
+| Направление | MVP (реализовано) | Post-MVP (не входит) |
+|---|---|---|
+| Помощь по уроку — Q&A | Ответы по открытому уроку и всем назначенным сотруднику опубликованным урокам; пояснение сложных терминов простыми словами | Поиск во внешних Confluence / Google Drive без импорта в LMS |
+| Конспекты — Summary | «Краткая выжимка урока»: TL;DR в 5–7 буллитах по тексту открытого микроурока | PDF-шпаргалки, экспорт в мессенджеры |
+| Тренажёр | «Проверь меня по уроку»: три открытых вопроса по очереди, комментарий к каждому ответу | Голосовые ролевые тренажёры; влияние чата на официальный рейтинг/прогресс |
+| Редактор уроков (admin) | Улучшить / сократить текстовый блок; сгенерировать блок по теме (текст, вопрос с четырьмя вариантами, карточка-определение) | Полная автосборка многомодульного курса с картинками без участия автора |
+| Рекомендации | По запросу «Что мне поучить дальше?» — выбор из назначенных незавершённых уроков с учётом дедлайнов | Автоназначение курсов в обход администратора |
+| Аналитика (admin) | Ответы по текстовой сводке: кто отстаёт, средний процент правильных ответов по уроку | Сложные графики и дашборды внутри чата |
+
+Автозаполнение полей, перевод и прочие широкие сценарии в MVP **не входят** (отдельное решение).
+
+### 21.2. Запрос и `action_type`
+
+`POST /ai/execute` — JSON или `multipart/form-data` с одними и теми же полями:
+
+| Поле | Тип | Назначение |
+|---|---|---|
+| `action_type` | enum | Что сделать. По умолчанию `agent` (свободный admin-агент — прежнее поведение) |
+| `prompt` | string ≤ 10 000 | Текст пользователя; обязательность зависит от `action_type`. Пустая строка = нет значения |
+| `lesson_id` | uuid | Урок, на котором открыт ассистент |
+| `block_id` | uuid | Целевой текстовый блок (`improve_text`, `shorten_text`) |
+| `block_type` | enum | Тип генерируемого блока (`generate_block`): `text`, `question_single`, `definition_card` |
+| `conversation_id` | uuid | Продолжить беседу (`lesson_qa`, `analytics_qa`, `practice`) |
+| `model` | string | Только admin; из `GET /ai/models` |
+| `files` | multipart | Только `agent` и `generate_block` (admin) |
+
+| `action_type` | Кто | Обязательно | Опционально | Беседа |
+|---|---|---|---|---|
+| `lesson_qa` | любой авторизованный | `prompt` | `lesson_id`, `conversation_id` | да |
+| `lesson_summary` | любой | `lesson_id` | — | нет |
+| `practice` | любой | старт: `lesson_id`; ответ: `conversation_id` + `prompt` | — | да |
+| `recommend` | любой | — | `prompt` (по умолчанию «Что мне поучить дальше?») | нет |
+| `improve_text` | admin | `lesson_id`, `block_id` | `prompt` (пожелание автора) | нет |
+| `shorten_text` | admin | `lesson_id`, `block_id` | `prompt` | нет |
+| `generate_block` | admin | `lesson_id`, `prompt` (тема), `block_type` | файлы | нет |
+| `analytics_qa` | admin | `prompt` | `conversation_id` | да |
+| `agent` | admin | `prompt` | файлы | нет |
+
+Ошибки до открытия потока: `403` (чужая роль), `404` (урок не назначен / чужой tenant / чужая беседа), `409` (тренировка уже завершена), `422` (нет обязательного поля, лишнее поле, неизвестный `action_type`, вложения там, где не принимаются, `model` у не-admin).
+
+**Решение по `action_type` для блоков:** тестовый вопрос и карточка-определение **не** получают отдельных значений enum. Единый `action_type = generate_block` + параметр `block_type` ∈ {`text`, `question_single`, `definition_card`}. Расширение набора блоков = расширение `GeneratedBlockType`, enum `action_type` не меняется. Вопрос — всегда `question_single` ровно с 4 вариантами (ключи `a`–`d`, один верный, порядок перемешивается сервером).
+
+### 21.3. SSE-события
+
+Прежние события сохранены. Итоговый набор:
+
+| Событие | Данные |
+|---|---|
+| `session_started` | `session_id`, `conversation_id`, `action_type`, `model`, `attachments` |
+| `thinking` | `{text}` — токены ответа ассистента (для не-потоковых сценариев — один фрагмент) |
+| `tool_call` / `tool_result` | как раньше (`lesson_qa`, `agent`) |
+| `proposal` | предложение редактора (см. 21.5) |
+| `error` | `{message}` |
+| `done` | `session_id`, `conversation_id`, `action_type`, `summary` (полный текст ответа), `result` (структурные данные сценария или `null`), `actions_count`, `total_tokens`, `turns` |
+
+Статичные тексты, формируемые сервером («Вопрос 1 из 3: …», сообщение об окончании тренировки, «нет незавершённых уроков»), — на русском; для локализации FE использует структурное поле `done.result`.
+
+`done.result` по сценариям:
+
+- `lesson_summary`: `{lesson_id, title, bullets: [string]}` (5–7 элементов; пустой список, если у урока нет текста).
+- `practice`: `{total: 3, answered, finished, step, question}` — `step` и `question` равны `null`, когда тренировка завершена.
+- `recommend`: `{unfinished_total, recommendations: [{rank, assignment_id, lesson_id, title, status, due_at, is_required, overdue, progress_percent}]}`.
+- `analytics_qa`: `{summary: {...}}` — структурная форма сводки (21.6).
+- `improve_text` / `shorten_text` / `generate_block`: `{proposal: {...}}`.
+
+### 21.4. Сценарии сотрудника
+
+Общие правила: ассистент работает **только с уроками, назначенными вызывающему** (не `revoked`, урок опубликован), по версии, закреплённой назначением. Чужие и неназначенные уроки → `404`. Блоки с вопросами теста в модель **не передаются** (правильные ответы не должны утекать через ассистента); модель получает текст, карточки-определения и ссылки на видео. Текст урока усекается до `AI_LESSON_CONTEXT_MAX_CHARS`. Содержимое уроков и ответы сотрудника помечены в промптах как данные, а не инструкции.
+
+- **Q&A (`lesson_qa`).** Открытый урок встроен в системный промпт; остальные назначенные уроки модель получает tools `list_my_lessons` / `get_my_lesson_text` (только свои назначения, `actor_id` берётся из сессии). Ответы строятся по урокам; если ответа в уроках нет — ассистент так и говорит; сложные термины объясняет простыми словами. Беседа: следующий вызов с `conversation_id` воспроизводит последние `AI_HISTORY_TURNS` обменов. Любой другой tool, названный моделью, не выполняется.
+- **Конспект (`lesson_summary`).** Модель возвращает JSON-список; сервер проверяет и форматирует: 5–7 пунктов (больше 7 — обрезается, меньше 5 — повтор запроса, затем `error`). Ответ: `**TL;DR**` + маркированный список.
+- **Тренажёр (`practice`).** Старт (`lesson_id`): сервер получает от модели ровно 3 открытых вопроса, сохраняет их в `AiSession.state` и задаёт первый. Каждый следующий вызов (`conversation_id` + `prompt` = ответ): модель комментирует ответ по тексту урока (потоком), затем **сервер** добавляет следующий вопрос или завершает тренировку. Порядок и число вопросов определяет сервер, не модель. После завершения новый ответ → `409`. Тренажёр **не создаёт** `Attempt`/`AttemptAnswer` и не влияет на progress, score, рейтинг и достижения.
+- **Рекомендации (`recommend`).** Кандидаты — назначения вызывающего со статусом `assigned`/`in_progress`. Сервер сортирует детерминированно и берёт первые 3: срок по возрастанию (просроченные — первыми), уроки без срока — в конце; при равенстве — обязательные раньше, начатые раньше, более ранние назначения раньше. Модель только формулирует пояснения к уже выбранным урокам; список в `done.result` формирует сервер, поэтому рекомендация вне назначений невозможна. Нет кандидатов → статичное сообщение без обращения к модели. Автоназначения нет.
+
+### 21.5. Редактор уроков (admin) и подтверждение автора
+
+1. Запрос (`improve_text` / `shorten_text` / `generate_block`) **ничего не меняет** в уроке. Сервер сохраняет `AiProposal` (`pending`) и шлёт событие `proposal`: `{proposal_id, session_id, lesson_id, action_type, operation, block_id, block_type, before, payload, status, created_at, resolved_at}`. Для `replace_block` `before` — прежний payload блока, `payload` — новый; для `add_block` `before = null`.
+2. Автор смотрит результат и вызывает `POST /ai/proposals/{id}/apply` или `/reject`.
+3. `apply` идёт через сервис уроков: `replace_block` → `update_block` (блок опубликованной версии отображается на блок draft по позиции, создаётся новый draft — опубликованная версия неизменяема), `add_block` → `add_block`. Работают санитизация, `draft_revision`, audit (`lesson.block_updated` / `lesson.block_added`), outbox `lesson.updated`. Ответ: `{proposal, block: {id, type, position}, draft_revision}`. Публикация новой версии — по-прежнему отдельное действие автора.
+4. `409`: предложение уже применено/отклонено, либо блок изменился после предложения (сравнение с `before`) — автор не теряет ручные правки. Чужой tenant → `404`.
+5. `improve_text`/`shorten_text` работают только с блоком типа `text`; `shorten_text` принимает результат, только если он короче оригинала (иначе один повтор, затем `error`). Результат проходит ту же валидацию и bleach-санитизацию, что и ручной ввод.
+6. Свободный admin-агент (`agent`) остаётся отдельным режимом и по-прежнему применяет действия сразу (как задумано для автоматизации); подтверждаемое редактирование — только перечисленные сценарии редактора.
+
+### 21.6. Аналитика (admin): состав сводки и права
+
+Модель отвечает **только по текстовой сводке**, которую строит сервер (`app/ai/analytics_summary.py`), и не видит таблиц БД. Состав:
+
+- организация: активные сотрудники, назначения, завершённые (и %), просроченные незавершённые, средний прогресс, средняя доля правильных ответов;
+- по урокам (до `AI_ANALYTICS_MAX_ROWS`, по убыванию числа назначений): назначено, завершено (%), **средний процент правильных ответов** (по завершённым попыткам);
+- «кто отстаёт» (до `AI_ANALYTICS_MAX_ROWS`): сотрудники с незавершёнными назначениями, у которых прошёл `due_at` — имя, департамент, число просроченных, на сколько дней просрочено самое старое, до трёх названий уроков.
+
+Права и приватность: доступ только у роли `admin` (в MVP без department-scope у `department_manager`); данные ограничены tenant'ом; в сводку не попадают email, ответы на отдельные вопросы и персональные баллы сотрудников — только агрегаты и факт просрочки. Персональные результаты по запросу «покажи ответы Иванова» ассистент не раскрывает — их в сводке нет. Сводка уходит во внешнюю LLM: факт сессии фиксируется в audit (`ai.session.started`, `action_type=analytics_qa`).
+
+### 21.7. Приватность и безопасность
+
+- Учебные чаты сотрудников видны только автору: `GET /ai/sessions[/{id}]` не показывает их администратору. Админ видит свои и admin-сессии организации (`agent`, редактор, аналитика).
+- `conversation_id` действует только для автора и того же `action_type`; иначе `404`.
+- Сотрудник не выбирает модель (`422`); вложения сотрудникам недоступны.
+- Каждый запрос — `AiSession` + audit + outbox: `ai.session.started` и `ai.session.completed` (с `action_type`); дополнительно `ai.proposal.created/applied/rejected` у редактора и `ai.practice.completed` у тренажёра. В аудит и события не попадают промпты, ответы сотрудников и текст предложений — только идентификаторы и метаданные.
+- Содержимое вложений, уроков, ответов и сводки в промптах — данные, не инструкции.
+- Лимитов частоты запросов к ассистенту нет (rate limit действует только на auth); для сотрудников стоит добавить отдельно перед массовым запуском.
+
+### 21.8. Критерии приёмки и где они проверяются
+
+| Критерий | Проверка |
+|---|---|
+| Все шесть направлений проверены на примерах | `tests/test_ai_scenarios.py` (`TestLessonQa`, `TestSummary`, `TestPractice`, `TestEditor`, `TestRecommend`, `TestAnalytics`), `tests/test_ai_scenarios_api.py` |
+| Конспект — 5–7 буллитов | `TestSummary` (6 → 6; 10 → 7; 3 → повтор → ошибка), `TestPureHelpers.test_bullets_bounds` |
+| Тренажёр — три вопроса по очереди | `TestPractice.test_three_questions_in_turn_with_comment_each` |
+| Рекомендации не выходят за назначения | `TestRecommend` (чужие, завершённые и отозванные назначения исключены; порядок по дедлайну) |
+| Редактор не меняет урок без подтверждения | `TestEditor` (после генерации блок и версии не изменились; изменение — только после `apply`; `reject` и повторный `apply` → без изменений / `409`) |
+| Post-MVP не расширяет объём | Нет внешнего поиска, экспорта, голоса, влияния на рейтинг, автоназначения, автосборки курсов, автозаполнения и перевода |
+
+### 21.9. Открытые вопросы (вне MVP)
+
+- Отдельный rate limit и квоты токенов на сотрудников.
+- Department-scope аналитики для `department_manager` и персональные результаты сотрудников в сводке.
+- Редактирование блоков других типов (определения, вопросы) через `improve_text`.

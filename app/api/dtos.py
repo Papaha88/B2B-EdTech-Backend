@@ -8,6 +8,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
+from app.ai.scenarios import ActionType, GeneratedBlockType
+
 PASSWORD_MIN = 8
 
 
@@ -451,9 +453,23 @@ class PaginatedMyReviews(BaseModel):
 
 
 class AiExecuteRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=10000)
-    # Optional; must be one of GET /ai/models. Defaults to the plan/global model.
+    # What to do (see docs/AGENTS.md §21). Defaults to the free-form admin agent.
+    action_type: ActionType = ActionType.AGENT
+    # Required or optional depending on action_type (GET /ai/scenarios).
+    prompt: str | None = Field(default=None, max_length=10000)
+    # Optional; must be one of GET /ai/models. Admins only.
     model: str | None = Field(default=None, max_length=64)
+    lesson_id: uuid.UUID | None = None
+    block_id: uuid.UUID | None = None
+    # generate_block only: which block to produce.
+    block_type: GeneratedBlockType | None = None
+    # Continue an earlier conversation (lesson_qa, analytics_qa, practice).
+    conversation_id: uuid.UUID | None = None
+
+    @field_validator("prompt")
+    @classmethod
+    def _blank_prompt_is_none(cls, v: str | None) -> str | None:
+        return v if v is not None and v.strip() else None
 
 
 class AiModelInfo(BaseModel):
@@ -488,6 +504,9 @@ class AiSessionResponse(BaseModel):
     id: str
     status: str
     model: str
+    action_type: str
+    conversation_id: str | None
+    lesson_id: str | None
     prompt: str
     turns: int
     total_tokens: int
@@ -501,6 +520,9 @@ class AiSessionDetailResponse(BaseModel):
     id: str
     status: str
     model: str
+    action_type: str
+    conversation_id: str | None
+    lesson_id: str | None
     prompt: str
     turns: int
     total_tokens: int
@@ -516,6 +538,48 @@ class PaginatedAiSessions(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class AiScenarioInfo(BaseModel):
+    action_type: str
+    audience: Literal["admin", "any"]
+    required: list[str]
+    optional: list[str]
+    attachments: bool
+    conversational: bool
+
+
+class AiScenariosResponse(BaseModel):
+    scenarios: list[AiScenarioInfo]
+    # Values of ``block_type`` accepted by generate_block.
+    generated_block_types: list[str]
+
+
+class AiProposalResponse(BaseModel):
+    proposal_id: str
+    session_id: str
+    lesson_id: str
+    action_type: str
+    operation: Literal["replace_block", "add_block"]
+    block_id: str | None
+    block_type: str
+    before: dict[str, Any] | None
+    payload: dict[str, Any]
+    status: Literal["pending", "applied", "rejected"]
+    created_at: str | None
+    resolved_at: str | None
+
+
+class AiAppliedBlock(BaseModel):
+    id: str
+    type: str
+    position: int
+
+
+class AiProposalApplyResponse(BaseModel):
+    proposal: AiProposalResponse
+    block: AiAppliedBlock
+    draft_revision: int | None
 
 
 # --- In-app notifications ---

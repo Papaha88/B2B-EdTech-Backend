@@ -65,7 +65,7 @@ class TestAgentStreaming:
 
         # Mock session management (creates own sessions — can't see uncommitted test data)
         fake_session_id = str(uuid.uuid4())
-        async def mock_create(*, organization_id, actor_id, prompt, model, attachments=None):
+        async def mock_create(*, organization_id, actor_id, prompt, model, attachments=None, **kw):
             return {"id": fake_session_id, "organization_id": str(organization_id), "status": "in_progress", "model": model}
         async def mock_complete(**kw):
             pass
@@ -185,7 +185,7 @@ class TestAgentStreaming:
         monkeypatch.setattr(agent_module, "resolve_model", mock_resolve_model)
 
         # Mock session management
-        async def mock_create(*, organization_id, actor_id, prompt, model, attachments=None):
+        async def mock_create(*, organization_id, actor_id, prompt, model, attachments=None, **kw):
             return {"id": str(uuid.uuid4()), "model": model}
         async def mock_complete(**kw):
             pass

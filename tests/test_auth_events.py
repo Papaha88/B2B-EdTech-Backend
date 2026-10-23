@@ -85,6 +85,11 @@ class TestEventEnvelope:
             "lesson.review_submitted",
             "ai.session.started",
             "ai.session.completed",
+            "ai.proposal.created",
+            "ai.proposal.applied",
+            "ai.proposal.rejected",
+            "ai.practice.completed",
+            "achievement.earned",
         }
         assert expected == EVENT_TYPES
 

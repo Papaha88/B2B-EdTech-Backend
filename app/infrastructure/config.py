@@ -119,6 +119,11 @@ class Settings(BaseSettings):
     ai_max_tokens: int = 4096
     ai_temperature: float = 0.4
     ai_request_timeout: int = 120  # per-LLM-call timeout (seconds)
+    # Assistant scenarios (see docs/AGENTS.md §21)
+    ai_lesson_context_max_chars: int = 20_000  # lesson text sent to the model
+    ai_history_turns: int = 6  # previous exchanges replayed in a conversation
+    ai_analytics_max_rows: int = 30  # lessons / laggards listed in the summary
+    ai_learner_max_turns: int = 6  # tool-call turns for employee scenarios
 
     # Rate limiting (auth endpoints), attempts per window
     rate_limit_attempts: int = 10

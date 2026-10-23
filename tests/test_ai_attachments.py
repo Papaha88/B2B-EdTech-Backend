@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import uuid
 
 import pytest
 from litestar import Litestar, post
@@ -197,7 +198,12 @@ class TestRequestParsing:
         @post("/t")
         async def handler(request: Request) -> dict:
             data, files = await _read_execute_request(request)
-            return {"prompt": data.prompt, "model": data.model, "files": [f.filename for f in files]}
+            return {
+                "prompt": data.prompt,
+                "model": data.model,
+                "action_type": data.action_type.value,
+                "files": [f.filename for f in files],
+            }
 
         return TestClient(Litestar([handler], exception_handlers={AppError: app_error_handler}))
 
@@ -208,17 +214,44 @@ class TestRequestParsing:
                 data={"prompt": "go", "model": "glm-5.3"},
                 files=[("files", ("a.txt", b"hi", "text/plain")), ("files", ("b.csv", b"1", "text/csv"))],
             )
-        assert r.json() == {"prompt": "go", "model": "glm-5.3", "files": ["a.txt", "b.csv"]}
+        assert r.json() == {
+            "prompt": "go",
+            "model": "glm-5.3",
+            "action_type": "agent",
+            "files": ["a.txt", "b.csv"],
+        }
 
     def test_json_still_works(self):
         with self._client() as c:
             r = c.post("/t", json={"prompt": "go"})
-        assert r.json() == {"prompt": "go", "model": None, "files": []}
+        assert r.json() == {"prompt": "go", "model": None, "action_type": "agent", "files": []}
 
-    def test_missing_prompt_is_422(self):
+    def test_multipart_scenario_fields(self):
+        with self._client() as c:
+            r = c.post(
+                "/t",
+                data={"action_type": "lesson_summary", "lesson_id": str(uuid.uuid4())},
+                files=[("files", ("a.txt", b"hi", "text/plain"))],
+            )
+        assert r.json()["action_type"] == "lesson_summary"
+        assert r.json()["prompt"] is None
+
+    def test_unknown_action_type_is_422(self):
+        with self._client() as c:
+            r = c.post("/t", json={"action_type": "drop_tables", "prompt": "x"})
+        assert r.status_code == 422
+
+    def test_prompt_is_required_by_the_agent_scenario_not_by_parsing(self):
+        from app.ai.scenarios import ActionType, ScenarioRequestError, validate_request
+
         with self._client() as c:
             r = c.post("/t", data={"model": "x"}, files=[("files", ("a.txt", b"hi", "text/plain"))])
-        assert r.status_code == 422
+        assert r.json()["prompt"] is None
+        with pytest.raises(ScenarioRequestError):
+            validate_request(
+                action_type=ActionType.AGENT, prompt=None, lesson_id=None,
+                block_id=None, block_type=None, conversation_id=None,
+            )
 
 
 class TestSessionAuditAndEvents:
@@ -275,7 +308,11 @@ class TestSessionAuditAndEvents:
         assert audits[0]["action"] == "ai.session.started"
         assert audits[0]["target_type"] == "ai_session"
         assert str(audits[0]["target_id"]) == result["id"]
-        assert audits[0]["metadata"] == {"model": "gpt-6-luna", "attachments": items}
+        assert audits[0]["metadata"] == {
+            "model": "gpt-6-luna",
+            "action_type": "agent",
+            "attachments": items,
+        }
 
     @pytest.mark.asyncio
     async def test_processed_attachments_carry_metadata_not_content(self):
