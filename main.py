@@ -39,6 +39,7 @@ from app.api.workspaces_controller import WorkspacesController
 from app.api.catalog_controller import CatalogController
 from app.api.ai_controller import AiController
 from app.api.notifications_controller import NotificationsController
+from app.api.offline_controller import OfflineController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
@@ -105,7 +106,7 @@ def create_app() -> Litestar:
         allow_origins=settings.cors_origins,
         allow_headers=["*"],
         # Let a cross-origin web client read the build/compatibility headers.
-        expose_headers=["X-App-Version", "X-Min-Client-Version"],
+        expose_headers=["X-App-Version", "X-Min-Client-Version", "ETag"],
     )
 
     # Bearer security scheme so the Swagger UI shows the Authorize button.
@@ -182,6 +183,7 @@ def create_app() -> Litestar:
             PlansController,
             AiController,
             NotificationsController,
+            OfflineController,
             version_handler(settings),
         ],
     )

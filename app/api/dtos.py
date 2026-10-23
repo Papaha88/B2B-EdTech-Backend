@@ -754,3 +754,92 @@ class SubscriptionResponse(BaseModel):
     max_employees: int | None
     started_at: str
     expires_at: str | None
+
+
+# --- Offline lesson packages ---
+
+
+class OfflineManifestItem(BaseModel):
+    assignment_id: str
+    lesson_id: str
+    lesson_version_id: str
+    title: str
+    description: str | None
+    status: str
+    is_required: bool
+    due_at: str | None
+    # Changes only when the downloadable content changes; compare with the stored copy.
+    package_version: str
+    package_url: str
+    blocks_count: int
+    resources_count: int
+    downloadable_resources_count: int
+    # Subset of: external_video, missing_resource
+    limitations: list[str]
+    json_bytes: int
+    resources_bytes: int
+    total_bytes: int
+
+
+class OfflineManifestResponse(BaseModel):
+    items: list[OfflineManifestItem]
+    total: int
+    limit: int
+    offset: int
+    generated_at: str
+
+
+class OfflineResource(BaseModel):
+    resource_id: str
+    block_id: str
+    kind: Literal["image", "external_video"]
+    url: str | None
+    mime_type: str | None
+    size_bytes: int | None
+    checksum_sha256: str | None
+    provider: str | None
+    offline_available: bool
+    reason: Literal["external_provider", "missing"] | None
+
+
+class OfflineBlock(BaseModel):
+    id: str
+    type: str
+    position: int
+    payload: dict[str, Any]
+
+
+class OfflineAssignment(BaseModel):
+    id: str
+    status: str
+    is_required: bool
+    due_at: str | None
+
+
+class OfflineLesson(BaseModel):
+    id: str
+    title: str
+    description: str | None
+    tags: list[str]
+    duration_seconds: int | None
+    retry_on_incorrect: bool
+
+
+class OfflineVersion(BaseModel):
+    id: str
+    version_number: int
+    published_at: str | None
+
+
+class OfflinePackageResponse(BaseModel):
+    package_version: str
+    generated_at: str
+    assignment: OfflineAssignment
+    lesson: OfflineLesson
+    version: OfflineVersion
+    blocks: list[OfflineBlock]
+    resources: list[OfflineResource]
+    limitations: list[str]
+    json_bytes: int
+    resources_bytes: int
+    total_bytes: int
