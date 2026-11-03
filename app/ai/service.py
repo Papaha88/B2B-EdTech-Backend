@@ -15,7 +15,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.models import AiActionLog, AiSession
-from app.ai.scenarios import ADMIN_ACTIONS
+from app.ai.scenarios import ADMIN_ACTIONS, Exchange
 from app.api.errors import NotFoundError
 from app.audit.service import record_action
 from app.events.outbox import emit_event
@@ -136,6 +136,8 @@ async def complete_ai_session(
     turns: int,
     actions_count: int = 0,
     state: dict[str, Any] | None = None,
+    sources: list[str] | None = None,
+    answer_meta: dict[str, Any] | None = None,
 ) -> None:
     """Update an AiSession with the final status and emit ``ai.session.completed``."""
     factory = get_session_factory()
@@ -152,6 +154,11 @@ async def complete_ai_session(
         ai_session.completed_at = utcnow()
         if state is not None:
             ai_session.state = state
+        if sources is not None:
+            ai_session.sources = sources
+        if answer_meta is not None:
+            ai_session.answer_meta = answer_meta
+        origin = (answer_meta or {}).get("origin")
 
         await emit_event(
             session,
@@ -166,6 +173,9 @@ async def complete_ai_session(
                 "total_tokens": total_tokens,
                 "turns": turns,
                 "actions_count": actions_count,
+                # What was shown to the external model (ids only), for traceability.
+                "source_lessons": sources or [],
+                "origin": origin,
             },
         )
         await record_action(
@@ -181,6 +191,8 @@ async def complete_ai_session(
                 "total_tokens": total_tokens,
                 "turns": turns,
                 "actions_count": actions_count,
+                "source_lessons": sources or [],
+                "origin": origin,
             },
         )
         if status == "completed" and state and state.get("finished"):
@@ -314,7 +326,7 @@ async def load_conversation(
     conversation_id: uuid.UUID,
     action_type: str,
     history_turns: int,
-) -> tuple[list[tuple[str, str]], dict[str, Any] | None]:
+) -> tuple[list[Exchange], dict[str, Any] | None]:
     """Replay data of a conversation: ``(history, state)``.
 
     Only the author's own conversation of the same scenario is visible; anything
@@ -339,7 +351,7 @@ async def load_conversation(
 
     state = next((r.state for r in rows if r.state is not None), None)
     exchanges = [
-        (r.prompt, r.summary)
+        Exchange(r.prompt, r.summary, r.sources, (r.answer_meta or {}).get("origin"))
         for r in rows
         if r.status == "completed" and r.summary and r.prompt.strip()
     ]

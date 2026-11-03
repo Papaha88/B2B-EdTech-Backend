@@ -843,3 +843,71 @@ class OfflinePackageResponse(BaseModel):
     json_bytes: int
     resources_bytes: int
     total_bytes: int
+
+
+# --- AI knowledge-base index ---
+
+
+class AiIndexStatusResponse(BaseModel):
+    enabled: bool
+    embedding: str
+    lessons: int
+    versions_indexed: int
+    chunks: int
+    tasks_pending: int
+    tasks_failed: int
+
+
+class AiIndexRebuildResponse(BaseModel):
+    enqueued: int
+
+
+# --- "Ask the methodologist" ---
+
+
+class AiEscalateRequest(BaseModel):
+    # What the employee did not understand; optional.
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class AiEscalationLesson(BaseModel):
+    id: str
+    title: str | None
+    url: str
+
+
+class AiEscalationResponse(BaseModel):
+    id: str
+    message_id: str
+    # queued = accepted, mail not delivered yet; sent = delivered to at least one
+    # recipient; failed = SMTP gave up (the question stays in the journal).
+    status: Literal["queued", "sent", "failed"]
+    route: Literal["author", "admins"]
+    recipients_count: int
+    lesson: AiEscalationLesson | None
+    comment: str | None
+    created_at: str | None
+    # True when this message had already been sent: nothing new was queued.
+    duplicate: bool
+
+
+class AiEscalationJournalItem(BaseModel):
+    id: str
+    message_id: str
+    requester: str
+    status: Literal["queued", "sent", "failed"]
+    route: Literal["author", "admins"]
+    recipients_count: int
+    lesson: AiEscalationLesson | None
+    question: str
+    ai_answer: str
+    origin: str | None
+    comment: str | None
+    created_at: str | None
+
+
+class PaginatedAiEscalations(BaseModel):
+    items: list[AiEscalationJournalItem]
+    total: int
+    limit: int
+    offset: int

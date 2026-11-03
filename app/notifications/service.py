@@ -47,6 +47,32 @@ TEMPLATES: dict[str, str] = {
         "Due: {due_at}\nRequired: {is_required}\n\n"
         "Open your dashboard to start learning."
     ),
+    "calendar_invitation": (
+        "Hello {first_name}!\n\n"
+        "{organizer_name} invited you to \"{title}\".\n"
+        "When: {when}\nLink: {meeting_url}\n\n"
+        "Accept or decline in your calendar: {calendar_url}"
+    ),
+    "calendar_updated": (
+        "Hello {first_name}!\n\n"
+        "The meeting \"{title}\" organized by {organizer_name} was changed.\n"
+        "When: {when}\nLink: {meeting_url}\n\n"
+        "Please confirm your attendance again: {calendar_url}"
+    ),
+    "ai_escalation": (
+        "Сотрудник {employee_name} просит помочь с вопросом по обучению.\n\n"
+        "Урок: {lesson_title}\n"
+        "Ссылка на урок: {lesson_url}\n\n"
+        "Вопрос:\n{question}\n\n"
+        "Последний ответ ИИ ({origin_label}):\n{ai_answer}\n\n"
+        "Комментарий сотрудника:\n{comment}\n\n"
+        "Вопрос сохранён в журнале вопросов LMS."
+    ),
+    "calendar_cancelled": (
+        "Hello {first_name}!\n\n"
+        "The meeting \"{title}\" organized by {organizer_name} was cancelled.\n"
+        "It was planned for: {when}"
+    ),
 }
 
 
@@ -157,6 +183,10 @@ async def send_email(task: EmailTask) -> None:
         "assignment_created": "New lesson assigned to you",
         "course_assigned": "New course assigned to you",
         "workspace_invite": "You are invited to join a workspace on EdTech LMS",
+        "calendar_invitation": f"Invitation: {payload.get('title', 'meeting')}",
+        "calendar_updated": f"Updated: {payload.get('title', 'meeting')}",
+        "calendar_cancelled": f"Cancelled: {payload.get('title', 'meeting')}",
+        "ai_escalation": f"Вопрос по обучению от {payload.get('employee_name', 'сотрудника')}",
     }[task.template]
     if "\r" in subject or "\n" in subject:
         raise ValueError("Rendered email subject contains invalid line breaks")

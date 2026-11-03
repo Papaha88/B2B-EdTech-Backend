@@ -64,6 +64,18 @@ MAX_PROMPT_CHARS = 10_000
 
 
 @dataclass
+class Exchange:
+    """One finished question/answer pair of a conversation."""
+
+    prompt: str
+    answer: str
+    # Lesson ids whose content the model saw for this answer; ``None`` = unknown (legacy).
+    lessons: list[str] | None = None
+    # How that answer was produced (``refused`` exchanges are not replayed).
+    origin: str | None = None
+
+
+@dataclass
 class ScenarioContext:
     """Everything the preflight resolved about a request.
 
@@ -76,8 +88,8 @@ class ScenarioContext:
     block_id: uuid.UUID | None = None
     block_type: GeneratedBlockType | None = None
     conversation_id: uuid.UUID | None = None
-    # Previous (user, assistant) exchanges of the conversation, oldest first.
-    history: list[tuple[str, str]] = field(default_factory=list)
+    # Previous exchanges of the conversation, oldest first.
+    history: list[Exchange] = field(default_factory=list)
     # State saved by the previous message of the conversation (practice).
     state: dict[str, Any] | None = None
 

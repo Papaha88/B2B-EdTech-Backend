@@ -228,3 +228,35 @@ class TestProposalEndpoints:
 
         again = await client.post(f"/api/v1/ai/proposals/{proposal['proposal_id']}/apply", headers=admin)
         assert again.status_code == 409
+
+
+class TestIndexEndpoints:
+    async def test_index_management_is_admin_only(self, client, world):
+        emp = _auth(world["emp"])
+        assert (await client.get("/api/v1/ai/index", headers=emp)).status_code == 403
+        assert (await client.post("/api/v1/ai/index/rebuild", headers=emp)).status_code == 403
+
+    async def test_rebuild_needs_the_search_backend(self, client, world):
+        admin = _auth(world["admin"])
+        status = await client.get("/api/v1/ai/index", headers=admin)
+        assert status.status_code == 200 and status.json()["enabled"] is False
+        assert (await client.post("/api/v1/ai/index/rebuild", headers=admin)).status_code == 409
+
+    async def test_rebuild_queues_only_the_own_company(self, client, world):
+        from qdrant_client import AsyncQdrantClient
+
+        from app.ai.rag.embeddings import HashEmbedder, set_embedder
+        from app.ai.rag.store import QdrantStore, set_vector_store
+
+        set_vector_store(QdrantStore(AsyncQdrantClient(location=":memory:"), "t", 64))
+        set_embedder(HashEmbedder(64))
+        try:
+            admin = _auth(world["admin"])
+            queued = await client.post("/api/v1/ai/index/rebuild", headers=admin)
+            assert queued.status_code == 200 and queued.json() == {"enqueued": 1}  # the one lesson
+            status = (await client.get("/api/v1/ai/index", headers=admin)).json()
+            assert status["enabled"] is True and status["embedding"] == "hash:64"
+            assert status["lessons"] == 1 and status["tasks_pending"] >= 1
+        finally:
+            set_vector_store(None)
+            set_embedder(None)

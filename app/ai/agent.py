@@ -22,8 +22,8 @@ from app.ai import prompts
 from app.ai.analytics_summary import build_analytics_summary
 from app.ai.attachments import ProcessedAttachments, build_user_content
 from app.ai.client import AIClient
+from app.ai.qa import history_messages, run_knowledge_qa
 from app.ai.runners import (
-    assigned_lesson_with_text,
     run_editor,
     run_practice,
     run_recommend,
@@ -32,7 +32,7 @@ from app.ai.runners import (
 from app.ai.runtime import RunState, ScenarioError, sse
 from app.ai.scenarios import ActionType, ScenarioContext
 from app.ai.service import complete_ai_session, create_ai_session, log_ai_action, resolve_model
-from app.ai.tools import LEARNER_TOOL_DEFINITIONS, TOOL_DEFINITIONS, execute_tool, tool_names
+from app.ai.tools import TOOL_DEFINITIONS, execute_tool, tool_names
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import get_session_factory
 
@@ -103,28 +103,6 @@ _sse = sse  # kept for callers that imported the old private helper
 NOT_AVAILABLE = {"success": False, "error": "Tool not available in this scenario"}
 
 
-def _history_messages(history: list[tuple[str, str]]) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
-    for user_text, assistant_text in history:
-        messages.append({"role": "user", "content": user_text})
-        messages.append({"role": "assistant", "content": assistant_text})
-    return messages
-
-
-async def _lesson_qa_system(run: RunState) -> str:
-    """Q&A prompt with the lesson the employee has open (if any) inlined."""
-    system = prompts.LEARNER_QA
-    if run.ctx.lesson_id is None:
-        return system + "\nThe employee has no lesson open: use the tools to find the right one.\n"
-    assigned, text = await assigned_lesson_with_text(run, run.ctx.lesson_id)
-    title = assigned.title.replace('"', "'")
-    return (
-        system
-        + f"\nOpen lesson (id {assigned.lesson_id}):\n"
-        + f'<lesson title="{title}">\n{text or prompts.MSG_NO_LESSON_TEXT}\n</lesson>\n'
-    )
-
-
 async def _analytics_system(run: RunState) -> str:
     factory = get_session_factory()
     async with factory() as session:
@@ -149,7 +127,7 @@ async def _tool_loop(
     allowed = tool_names(tools)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
-        *_history_messages(run.ctx.history),
+        *history_messages(run.ctx.history),
         {"role": "user", "content": user_content},
     ]
 
@@ -247,13 +225,7 @@ async def _run_scenario(run: RunState) -> AsyncGenerator[dict[str, str], None]:
             user_content=build_user_content(run.prompt, run.attachments),
         )
     elif action is ActionType.LESSON_QA:
-        loop = _tool_loop(
-            run,
-            system_prompt=await _lesson_qa_system(run),
-            tools=LEARNER_TOOL_DEFINITIONS,
-            max_turns=min(settings.ai_max_turns, settings.ai_learner_max_turns),
-            user_content=run.prompt,
-        )
+        loop = run_knowledge_qa(run)
     elif action is ActionType.ANALYTICS_QA:
         loop = _tool_loop(
             run,
@@ -362,6 +334,8 @@ async def run_agent_streaming(
         turns=run.turns,
         actions_count=run.actions_count,
         state=run.new_state if not error_message else None,
+        sources=run.extras.get("lessons_sent") if not error_message else None,
+        answer_meta=run.extras.get("answer_meta") if not error_message else None,
     )
 
     if not error_message:

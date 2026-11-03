@@ -6,12 +6,14 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    JSON,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -64,6 +66,12 @@ class AiSession(UUIDPrimaryKeyMixin, Base):
     )
     # Scenario state carried to the next message (practice progress).
     state: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Lesson ids whose content was sent to the model for this message (ids only).
+    # Replaying history drops exchanges that used lessons the user can no longer see.
+    sources: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # How the answer was produced: origin (knowledge_base | general_knowledge | not_found |
+    # unsure | refused), cited lesson ids, refusal reason. No text.
+    answer_meta: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
@@ -148,3 +156,140 @@ class AiActionLog(UUIDPrimaryKeyMixin, Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
+
+
+class AiChunk(UUIDPrimaryKeyMixin, Base):
+    """A searchable passage of one lesson version (the text lives here, not in the vector DB)."""
+
+    __tablename__ = "ai_chunks"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    lesson_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False
+    )
+    lesson_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("lesson_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    lesson_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    __table_args__ = (Index("ix_ai_chunks_lesson_version", "lesson_id", "lesson_version_id"),)
+
+
+class AiIndexState(Base):
+    """What was indexed for a lesson version, and from which content."""
+
+    __tablename__ = "ai_index_states"
+
+    lesson_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("lesson_versions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    lesson_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Drafts change in place; a stale index must not be served (see retrieval).
+    draft_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    embedding_signature: Mapped[str] = mapped_column(String(128), nullable=False)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    indexed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+class AiIndexTask(UUIDPrimaryKeyMixin, Base):
+    """Pending re-index of one lesson (queued in the transaction that changed it)."""
+
+    __tablename__ = "ai_index_tasks"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # No FK: the task must outlive a deleted lesson to purge its vectors.
+    lesson_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    reason: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending", nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_ai_index_task_pending_lesson",
+            "lesson_id",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+
+class AiEscalation(UUIDPrimaryKeyMixin, Base):
+    """Ask-the-methodologist escalation: a question handed to a human, with what they need to answer it.
+
+    One per assistant message (``session_id`` is unique), so repeating the request never
+    sends the mail twice. ``recipients`` lists ``{user_id, email_task_id}`` — delivery state
+    lives on the email tasks and is derived on read.
+    """
+
+    __tablename__ = "ai_escalations"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("ai_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    requester_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    lesson_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("lessons.id", ondelete="SET NULL"), nullable=True
+    )
+    lesson_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    route: Mapped[str] = mapped_column(String(16), nullable=False)  # author | admins
+    recipients: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    ai_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    origin: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    __table_args__ = (Index("ix_ai_escalations_org_created", "organization_id", "created_at"),)

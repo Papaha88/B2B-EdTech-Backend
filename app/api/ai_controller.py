@@ -8,8 +8,8 @@ from typing import Annotated
 from litestar import Controller, get, post
 from litestar.connection import Request
 from litestar.di import Provide
-from litestar.params import Parameter
-from litestar.response import ServerSentEvent
+from litestar.params import Body, Parameter
+from litestar.response import Response, ServerSentEvent
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pydantic import ValidationError as PydanticValidationError
@@ -22,7 +22,14 @@ from app.ai.attachments import (
     process_attachments,
 )
 from app.ai.editor import apply_proposal, get_proposal, proposal_to_dict, reject_proposal
+from app.ai.escalation import (
+    delivery_status,
+    escalate_message,
+    get_escalation,
+    list_escalations,
+)
 from app.ai.preflight import prepare_scenario
+from app.ai.rag.indexer import enqueue_rebuild, index_status
 from app.ai.scenarios import (
     ATTACHMENT_ACTIONS,
     SCENARIO_INFO,
@@ -32,7 +39,13 @@ from app.ai.service import get_ai_session_detail, list_ai_sessions, resolve_mode
 from app.api.dtos import (
     AiActionLogResponse,
     AiAttachmentLimits,
+    AiEscalateRequest,
+    AiEscalationJournalItem,
+    AiEscalationLesson,
+    AiEscalationResponse,
     AiExecuteRequest,
+    AiIndexRebuildResponse,
+    AiIndexStatusResponse,
     AiModelInfo,
     AiModelsResponse,
     AiProposalApplyResponse,
@@ -41,9 +54,12 @@ from app.api.dtos import (
     AiScenariosResponse,
     AiSessionDetailResponse,
     AiSessionResponse,
+    PaginatedAiEscalations,
     PaginatedAiSessions,
 )
-from app.api.errors import AuthorizationError, NotFoundError, ValidationError
+from app.api.errors import AuthorizationError, ConflictError, NotFoundError, ValidationError
+from app.audit.service import record_action
+from app.events.outbox import emit_event
 from app.auth.guards import load_user
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import get_db_session
@@ -317,3 +333,130 @@ class AiController(Controller):
             proposal_id=proposal_id,
         )
         return AiProposalResponse(**rejected)
+
+    @get("/index")
+    async def get_index_status(self, session: AsyncSession, user: User) -> AiIndexStatusResponse:
+        """State of the company's knowledge-base index (admin)."""
+        _require_admin(user, "Only admins can manage the AI index")
+        return AiIndexStatusResponse(
+            **await index_status(session, organization_id=user.organization_id)
+        )
+
+    @post("/index/rebuild", status_code=200)
+    async def rebuild_index(self, session: AsyncSession, user: User) -> AiIndexRebuildResponse:
+        """Queue a full re-index of the company's lessons (first load, model change).
+
+        Only this company's lessons are queued; indexing runs in the background.
+        """
+        _require_admin(user, "Only admins can manage the AI index")
+        from app.ai.rag.store import rag_enabled
+
+        if not rag_enabled():
+            raise ConflictError("Knowledge-base search is not configured")
+        enqueued = await enqueue_rebuild(session, organization_id=user.organization_id)
+        await emit_event(
+            session,
+            event_type="ai.index.rebuild_requested",
+            aggregate_type="organization",
+            aggregate_id=user.organization_id,
+            actor_id=user.id,
+            organization_id=user.organization_id,
+            payload={"lessons": enqueued},
+        )
+        await record_action(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            action="ai.index.rebuild_requested",
+            target_type="organization",
+            target_id=user.organization_id,
+            metadata={"lessons": enqueued},
+        )
+        return AiIndexRebuildResponse(enqueued=enqueued)
+
+    @post("/chat/messages/{message_id:uuid}/escalate")
+    async def escalate(
+        self,
+        session: AsyncSession,
+        message_id: uuid.UUID,
+        user: User,
+        data: Annotated[AiEscalateRequest, Body()],
+    ) -> Response[AiEscalationResponse]:
+        """«Ask the methodologist»: send the question and the assistant's last answer to a human.
+
+        ``message_id`` is the ``session_id`` of the assistant message (from the ``done``
+        event). Recipient: the author of the lesson the question is about, otherwise the
+        company admins. The record and the emails are created before this returns, so a
+        2xx means the server accepted the request; ``status`` then tracks SMTP delivery.
+        Sending the same message again returns the existing record (``duplicate: true``,
+        200) and sends nothing. 409: the reply cannot be escalated or nobody can receive
+        it; 429: daily limit reached.
+        """
+        escalation, created = await escalate_message(
+            session, user=user, message_id=message_id, comment=data.comment
+        )
+        body = await _escalation_response(session, escalation, duplicate=not created)
+        return Response(content=body, status_code=201 if created else 200)
+
+    @get("/chat/messages/{message_id:uuid}/escalation")
+    async def get_message_escalation(
+        self, session: AsyncSession, message_id: uuid.UUID, user: User
+    ) -> AiEscalationResponse:
+        """Status of the question sent for this message (404 if none)."""
+        escalation = await get_escalation(session, user=user, message_id=message_id)
+        return await _escalation_response(session, escalation, duplicate=False)
+
+    @get("/escalations")
+    async def escalation_journal(
+        self,
+        session: AsyncSession,
+        user: User,
+        limit: Annotated[int, Parameter(ge=1, le=100)] = 20,
+        offset: Annotated[int, Parameter(ge=0)] = 0,
+    ) -> PaginatedAiEscalations:
+        """Journal of questions handed to methodologists: the company's for admins, own otherwise."""
+        rows, total = await list_escalations(session, user=user, limit=limit, offset=offset)
+        items = []
+        for escalation, requester in rows:
+            base = await _escalation_response(session, escalation, duplicate=False)
+            items.append(
+                AiEscalationJournalItem(
+                    id=base.id,
+                    message_id=base.message_id,
+                    requester=requester,
+                    status=base.status,
+                    route=base.route,
+                    recipients_count=base.recipients_count,
+                    lesson=base.lesson,
+                    question=escalation.question,
+                    ai_answer=escalation.ai_answer,
+                    origin=escalation.origin,
+                    comment=escalation.comment,
+                    created_at=base.created_at,
+                )
+            )
+        return PaginatedAiEscalations(items=items, total=total, limit=limit, offset=offset)
+
+
+async def _escalation_response(session, escalation, *, duplicate: bool) -> AiEscalationResponse:
+    settings = get_settings()
+    lesson = (
+        AiEscalationLesson(
+            id=str(escalation.lesson_id),
+            title=escalation.lesson_title,
+            url=settings.ai_source_url_template.format(lesson_id=escalation.lesson_id),
+        )
+        if escalation.lesson_id
+        else None
+    )
+    return AiEscalationResponse(
+        id=str(escalation.id),
+        message_id=str(escalation.session_id),
+        status=await delivery_status(session, escalation),
+        route=escalation.route,
+        recipients_count=len(escalation.recipients),
+        lesson=lesson,
+        comment=escalation.comment,
+        created_at=escalation.created_at.isoformat() if escalation.created_at else None,
+        duplicate=duplicate,
+    )

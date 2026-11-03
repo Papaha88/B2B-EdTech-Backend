@@ -71,6 +71,7 @@ async def list_assigned_lessons(
             Assignment.organization_id == organization_id,
             Assignment.employee_id == employee_id,
             Assignment.status != "revoked",
+            Lesson.organization_id == organization_id,
             Lesson.status == "published",
         )
         .order_by(Assignment.created_at.desc(), Assignment.id)

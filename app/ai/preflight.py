@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.editor import load_editor_input
 from app.ai.learner import get_assigned_lesson
+from app.ai.rag.access import resolve_scope
 from app.ai.scenarios import (
     EDITOR_ACTIONS,
     ActionType,
@@ -85,8 +86,15 @@ async def prepare_scenario(
             raise ConflictError("This training is already finished; start a new one")
         ctx.lesson_id = uuid.UUID(ctx.state["lesson_id"])
 
-    # Employee scenarios work on lessons assigned to the caller, nothing else.
-    if ctx.lesson_id is not None and not is_admin_only(action_type):
+    # Q&A: the open lesson must be inside what this user may read (employee: assigned
+    # and published; admin: own company). Scope comes from the database, not the request.
+    if action_type is ActionType.LESSON_QA and ctx.lesson_id is not None:
+        scope = await resolve_scope(session, organization_id=user.organization_id, user_id=user.id)
+        if not scope.allows(ctx.lesson_id):
+            raise NotFoundError("Lesson not found")
+
+    # Other employee scenarios work on lessons assigned to the caller, nothing else.
+    elif ctx.lesson_id is not None and not is_admin_only(action_type):
         assigned = await get_assigned_lesson(
             session,
             organization_id=user.organization_id,

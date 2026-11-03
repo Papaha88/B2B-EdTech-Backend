@@ -67,6 +67,8 @@ app/
   reviews/             # semi-anonymous lesson reviews
   ai/                  # AI assistant: scenarios (action_type), agent loop, learner/editor/analytics runners, proposals, sessions, attachments
   offline/             # пакеты уроков для офлайн-режима: манифест, блоки без ключей ответов, список ресурсов (§23)
+  calendar/            # корпоративный календарь: встречи, учебные слоты, дедлайны, RSVP, Free/Busy (§24)
+  ai/rag/              # база знаний: область доступа, чанкинг, эмбеддинги, Qdrant, индексатор, поиск (§26)
   web/                 # раздача веб-клиента (PWA), кэш-заголовки, HTTPS/HSTS, совместимость клиента с API (§22)
   infrastructure/      # config, db engine, background workers
 ```
@@ -421,6 +423,11 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `GET` | `/ai/models` | admin | Доступные модели, что принимает каждая (`capabilities`), модель по умолчанию, лимиты вложений |
 | `GET` | `/ai/sessions` | authenticated | Свои сессии; admin дополнительно видит admin-сессии организации (но не учебные чаты сотрудников) |
 | `GET` | `/ai/sessions/{id}` | authenticated | Детали сессии + action log (те же правила видимости; чужая → 404) |
+| `POST` | `/ai/chat/messages/{id}/escalate` | автор сообщения | «Спросить методолога»: запись в журнале + письмо автору урока / админам (§27.6) |
+| `GET` | `/ai/chat/messages/{id}/escalation` | автор сообщения | Статус отправленного вопроса |
+| `GET` | `/ai/escalations` | authenticated | Журнал вопросов (админ — компании, остальные — свои) |
+| `GET` | `/ai/index` | admin | Состояние индекса базы знаний своей компании (§26.5) |
+| `POST` | `/ai/index/rebuild` | admin | Поставить переиндексацию всех уроков своей компании |
 | `GET` | `/ai/proposals/{id}` | admin | Предложение AI-редактора |
 | `POST` | `/ai/proposals/{id}/apply` | admin | Автор подтверждает: изменение записывается в draft урока |
 | `POST` | `/ai/proposals/{id}/reject` | admin | Автор отклоняет предложение |
@@ -449,6 +456,21 @@ Auth-эндпоинты защищены rate limit (10 запросов/мин)
 | `GET` | `/offline/lessons/{assignment_id}` | owner | Пакет урока (блоки без ключей ответов + ресурсы), `ETag`/`304` |
 
 Подробности и матрица типов контента — §23.
+
+### 9.14. Календарь
+
+| Method | Path | Permission | Назначение |
+|---|---|---|---|
+| `GET` | `/calendar/events?start&end&tz` | authenticated | События вызывающего за окно `[start, end)` + дедлайны назначений (All-Day) |
+| `POST` | `/calendar/events` | authenticated | Создать встречу (`internal_meeting`) или учебный слот (`study_slot`) |
+| `PATCH` | `/calendar/events/{id}` | организатор / владелец | Время, участники, описание, ссылка |
+| `DELETE` | `/calendar/events/{id}` | организатор / владелец | Отмена (мягкая), `204` |
+| `POST` | `/calendar/events/{id}/rsvp` | приглашённый | `accepted` / `declined` / `tentative` |
+| `POST` | `/calendar/free-busy` | authenticated | Занятые интервалы коллег своей компании |
+| `GET` | `/calendar/lessons` | authenticated | Назначенные незавершённые уроки для панели |
+| `GET` | `/calendar/people?q` | authenticated | Поиск коллег для приглашения |
+
+Подробности и допущения — §24.
 
 ### 9.12. Notifications
 
@@ -579,7 +601,7 @@ HTTP request
 
 **Notifications:** `notification.requested`, `notification_template.updated`
 
-**Operations:** (payload `ai.session.started`: `model`, `action_type`, `prompt_length`, `attachments_count`, `attachments` — только метаданные; `ai.session.completed`: `status`, `action_type`, токены, `turns`, `actions_count`; `ai.proposal.*`: `session_id`, `lesson_id`, `action_type`, `operation`, `block_type`; `ai.practice.completed`: `conversation_id`, `lesson_id`, `questions`. Тексты промптов, ответов сотрудников и предложений редактора в события не попадают) `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `ai.session.started`, `ai.session.completed`, `ai.proposal.created`, `ai.proposal.applied`, `ai.proposal.rejected`, `ai.practice.completed`
+**Operations:** (payload `ai.session.started`: `model`, `action_type`, `prompt_length`, `attachments_count`, `attachments` — только метаданные; `ai.session.completed`: `status`, `action_type`, токены, `turns`, `actions_count`; `ai.proposal.*`: `session_id`, `lesson_id`, `action_type`, `operation`, `block_type`; `ai.practice.completed`: `conversation_id`, `lesson_id`, `questions`. Тексты промптов, ответов сотрудников и предложений редактора в события не попадают) `csv_import.started`, `csv_import.completed`, `audit.action_recorded`, `subscription.viewed`, `lesson.review_submitted`, `calendar.event_created`, `calendar.event_updated`, `calendar.event_cancelled`, `calendar.rsvp_responded`, `ai.session.started`, `ai.session.completed`, `ai.proposal.created`, `ai.proposal.applied`, `ai.proposal.rejected`, `ai.practice.completed`, `ai.index.rebuild_requested`, `ai.escalation.created`
 
 **Workspaces:** `workspace.created`, `workspace.member_added`, `workspace.member_updated`, `workspace.deleted`, `workspace.invited`
 
@@ -768,7 +790,8 @@ ClickHouse schema: `ReplacingMergeTree` keyed by `event_id` — duplicates colla
 | Departments | `DEPARTMENTS_MAX_DEPTH` (10), `DEPARTMENTS_MAX_PER_ORG` (500) |
 | CSV | `CSV_MAX_FILE_SIZE_BYTES` (5 MB), `CSV_MAX_ROWS` (10000), `CSV_AUTO_CREATE_DEPARTMENTS` |
 | Images | `LESSON_IMAGE_MAX_FILE_SIZE_BYTES` (5 MB), `LESSON_IMAGE_STORAGE_PATH` |
-| AI-агент | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` (`gpt-6-luna`), `AI_AVAILABLE_MODELS`, `AI_MODEL_CAPABILITIES` (JSON), `AI_MAX_TURNS`, `AI_MAX_TOKENS`, `AI_TEMPERATURE`, `AI_REQUEST_TIMEOUT`, `AI_ATTACHMENTS_MAX_FILES` (5), `AI_ATTACHMENT_MAX_FILE_SIZE_BYTES` (10 MB), `AI_ATTACHMENT_MAX_TEXT_CHARS` (50000), `AI_LESSON_CONTEXT_MAX_CHARS` (20000), `AI_HISTORY_TURNS` (6), `AI_ANALYTICS_MAX_ROWS` (30), `AI_LEARNER_MAX_TURNS` (6) |
+| AI-агент | `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` (`gpt-6-luna`), `AI_AVAILABLE_MODELS`, `AI_MODEL_CAPABILITIES` (JSON), `AI_MAX_TURNS`, `AI_MAX_TOKENS`, `AI_TEMPERATURE`, `AI_REQUEST_TIMEOUT`, `AI_ATTACHMENTS_MAX_FILES` (5), `AI_ATTACHMENT_MAX_FILE_SIZE_BYTES` (10 MB), `AI_ATTACHMENT_MAX_TEXT_CHARS` (50000), `AI_LESSON_CONTEXT_MAX_CHARS` (20000), `AI_HISTORY_TURNS` (6), `AI_ANALYTICS_MAX_ROWS` (30), `AI_LEARNER_MAX_TURNS` (6); база знаний (§26): `QDRANT_URL`, `QDRANT_API_KEY`, `QDRANT_COLLECTION`, `AI_EMBEDDING_PROVIDER`, `AI_EMBEDDING_MODEL`, `AI_EMBEDDING_DIM`, `AI_RAG_CHUNK_TOKENS` (650), `AI_RAG_OVERLAP_TOKENS` (100), `AI_RAG_TOP_K` (6), `AI_RAG_MAX_SOURCES` (4), `AI_RAG_MIN_SCORE`, `AI_RAG_INDEX_DEBOUNCE_SECONDS`, `AI_SOURCE_URL_TEMPLATE`; fallback и эскалация (§27): `AI_GENERAL_KNOWLEDGE_SCOPE` (`work` | `any` | `off`), `AI_ESCALATIONS_PER_DAY` (10), `AI_ESCALATION_MAX_ADMINS` (3) |
+| Календарь | `CALENDAR_MAX_ATTENDEES` (200), `CALENDAR_MAX_RANGE_DAYS` (100), `CALENDAR_FREE_BUSY_MAX_USERS` (50), `CALENDAR_FREE_BUSY_MAX_RANGE_DAYS` (62), `CALENDAR_DEFAULT_STUDY_SLOT_MINUTES` (15) |
 | Rate limit | `RATE_LIMIT_ATTEMPTS` (10), `RATE_LIMIT_WINDOW_SECONDS` (60) |
 | Workers | `WORKER_POLL_INTERVAL`, `EMAIL_MAX_RETRIES` (3), `EMAIL_RETRY_BACKOFF_SECONDS` (30) |
 | Onboarding | `ONBOARDING_TOKEN_TTL_HOURS` (72), `PUBLIC_BASE_URL` |
@@ -797,6 +820,7 @@ docker compose up -d --build
 | `clickhouse` | 8123/9000 | Analytics read model |
 | `redis` | 6379 | Rate limiting / cache |
 | `zookeeper` | 2181 | Kafka coordination |
+| `qdrant` | 6333 | Векторный индекс базы знаний AI-ассистента (§26); пустой `QDRANT_URL` отключает поиск |
 
 Миграции применяются автоматически при старте `api` (`alembic upgrade head`).
 
@@ -823,7 +847,11 @@ uv run pytest
 - CSV: malformed headers, duplicates, partial errors, path resolution.
 - Security: MDX sanitization, upload limits, onboarding token reuse.
 - AI: стриминг агента с моками LLM; выбор модели; извлечение текста из pdf/docx/xlsx/pptx/csv; capabilities моделей и отказ по неподдерживаемому типу вложения; разбор JSON/multipart запроса (`tests/test_ai_agent.py`, `tests/test_ai_attachments.py`); сценарии ассистента — контракт `action_type`, права и scope, конспект 5–7 пунктов, тренажёр из трёх вопросов, рекомендации в рамках назначений, редактор с подтверждением, аналитическая сводка, приватность сессий (`tests/test_ai_scenarios.py`, HTTP-уровень — `tests/test_ai_scenarios_api.py`).
+- Происхождение ответа, fallback, guardrails и тесты-подсказки (`tests/test_ai_guardrails.py`); «Спросить методолога»: маршрут, содержимое письма, дубли, лимит, доставка и SMTP-ошибки, журнал, HTTP (`tests/test_ai_escalation.py`).
+- База знаний AI: чанкинг, жизненный цикл индекса, изоляция компаний и ролей (в т. ч. при «протекающем» хранилище), источники без выдуманных ссылок, история после отзыва доступа (`tests/test_ai_rag.py`).
 - Офлайн-пакеты уроков: состав, ресурсы, отсутствие ключей ответов, изоляция, ETag (`tests/test_offline_packages.py`).
+- Календарь: создание/перенос/отмена, RSVP, учебные слоты и длительность, дедлайны All-Day и локальная дата, Free/Busy и приватность, изоляция tenant, идемпотентность и версии (`tests/test_calendar.py`).
+- Хранилище календаря: четыре типа, ограничения БД, UTC / IANA / All-Day, пересечение диапазонов, каскады, индексы, миграции вверх/вниз с данными (`tests/test_calendar_storage.py`).
 - Веб-клиент: раздача статики, политика кэша, SW/манифест, HTTPS/HSTS, версия и совместимость клиента (`tests/test_web_delivery.py`).
 
 ---
@@ -961,6 +989,7 @@ python -m app.infrastructure.workers   # отдельным процессом
 
 `done.result` по сценариям:
 
+- `lesson_qa`: `{origin, is_from_knowledge_base, sources: [{id, lesson_id, title, url, lesson_version, version_status}], notice, notice_code, escalation_suggested, refusal_reason, test_help}` (§26.7, §27.2); перед `done` приходит SSE-событие `sources` с теми же данными.
 - `lesson_summary`: `{lesson_id, title, bullets: [string]}` (5–7 элементов; пустой список, если у урока нет текста).
 - `practice`: `{total: 3, answered, finished, step, question}` — `step` и `question` равны `null`, когда тренировка завершена.
 - `recommend`: `{unfinished_total, recommendations: [{rank, assignment_id, lesson_id, title, status, due_at, is_required, overdue, progress_percent}]}`.
@@ -971,7 +1000,7 @@ python -m app.infrastructure.workers   # отдельным процессом
 
 Общие правила: ассистент работает **только с уроками, назначенными вызывающему** (не `revoked`, урок опубликован), по версии, закреплённой назначением. Чужие и неназначенные уроки → `404`. Блоки с вопросами теста в модель **не передаются** (правильные ответы не должны утекать через ассистента); модель получает текст, карточки-определения и ссылки на видео. Текст урока усекается до `AI_LESSON_CONTEXT_MAX_CHARS`. Содержимое уроков и ответы сотрудника помечены в промптах как данные, а не инструкции.
 
-- **Q&A (`lesson_qa`).** Открытый урок встроен в системный промпт; остальные назначенные уроки модель получает tools `list_my_lessons` / `get_my_lesson_text` (только свои назначения, `actor_id` берётся из сессии). Ответы строятся по урокам; если ответа в уроках нет — ассистент так и говорит; сложные термины объясняет простыми словами. Беседа: следующий вызов с `conversation_id` воспроизводит последние `AI_HISTORY_TURNS` обменов. Любой другой tool, названный моделью, не выполняется.
+- **Q&A (`lesson_qa`).** Ответы строятся по базе знаний (§26): открытый урок — источник №1 (после проверки прав), остальное находит серверный поиск по доступным пользователю урокам; инструментов у модели нет. Ответ содержит `origin`, `is_from_knowledge_base` и `sources` (§26.7, §27.2). Если ответа в материалах нет — ответ из общих знаний с обязательной плашкой (по умолчанию только по рабочим/учебным темам) или честное «не уверен» с предложением эскалации (§27); сложные термины объясняет простыми словами. Беседа: следующий вызов с `conversation_id` воспроизводит последние `AI_HISTORY_TURNS` обменов, кроме построенных на уроках, доступ к которым пропал. Администратор получает ту же функцию по всем урокам своей компании, включая черновики.
 - **Конспект (`lesson_summary`).** Модель возвращает JSON-список; сервер проверяет и форматирует: 5–7 пунктов (больше 7 — обрезается, меньше 5 — повтор запроса, затем `error`). Ответ: `**TL;DR**` + маркированный список.
 - **Тренажёр (`practice`).** Старт (`lesson_id`): сервер получает от модели ровно 3 открытых вопроса, сохраняет их в `AiSession.state` и задаёт первый. Каждый следующий вызов (`conversation_id` + `prompt` = ответ): модель комментирует ответ по тексту урока (потоком), затем **сервер** добавляет следующий вопрос или завершает тренировку. Порядок и число вопросов определяет сервер, не модель. После завершения новый ответ → `409`. Тренажёр **не создаёт** `Attempt`/`AttemptAnswer` и не влияет на progress, score, рейтинг и достижения.
 - **Рекомендации (`recommend`).** Кандидаты — назначения вызывающего со статусом `assigned`/`in_progress`. Сервер сортирует детерминированно и берёт первые 3: срок по возрастанию (просроченные — первыми), уроки без срока — в конце; при равенстве — обязательные раньше, начатые раньше, более ранние назначения раньше. Модель только формулирует пояснения к уже выбранным урокам; список в `done.result` формирует сервер, поэтому рекомендация вне назначений невозможна. Нет кандидатов → статичное сообщение без обращения к модели. Автоназначения нет.
@@ -1167,3 +1196,518 @@ python -m app.infrastructure.workers   # отдельным процессом
 | Недостающий ресурс виден, а не скрыт (основа для «частично скачан») | `TestPackageContent::test_missing_or_foreign_image_is_flagged_not_hidden`, `TestPackageContent::test_package_version_tracks_content_not_assignment_state` |
 | Доступ и изоляция | `TestScope`, `TestHttp::test_other_users_get_404_not_the_package_or_the_file` |
 | Офлайн-просмотр, статус «Доступно офлайн», прогресс, повтор/отмена | **Frontend** |
+
+---
+
+## 24. Корпоративный календарь (backend)
+
+Источник истины для FE и BE. Реализация — `app/calendar/`, `app/api/calendar_controller.py`, `app/api/calendar_dtos.py`. **Реализован первый срез**: внутренний календарь без Google. Что ещё не сделано — §24.8.
+
+### 24.1. Что реализовано (MVP, срез 1)
+
+| Блок | Состояние |
+|---|---|
+| Встречи | Любой активный пользователь создаёт `internal_meeting`, приглашает по `attendee_ids` и/или `department_id` (поддерево, активные сотрудники), прикрепляет ссылку, связывает с уроком (`linked_lesson_id`) |
+| Учебные слоты | `study_slot` из назначенного незавершённого урока; без `end_at` длительность берётся из версии урока, закреплённой назначением (`ceil(сек/60)` мин; нет длительности — `CALENDAR_DEFAULT_STUDY_SLOT_MINUTES`) |
+| Дедлайны | `lesson_deadline` — All-Day элемент по каждому назначению со сроком |
+| RSVP | `accepted` / `declined` / `tentative`, ответ можно менять; организатор принят автоматически |
+| Free/Busy | Только интервалы «занят», пересечения сливаются |
+| Уведомления | SMTP-письма через `enqueue_email`: приглашение, изменение, отмена |
+| Не реализовано | Google (OAuth, синхронизация, Meet), ICS, повторяющиеся события, ручное создание All-Day — §24.8 |
+
+### 24.2. Модель
+
+`calendar_events` хранит события четырёх типов (`type`): `internal_meeting`, `study_slot`, `lesson_deadline`, `external_google`. Поля: `organization_id`, `owner_id` (чей календарь), `organizer_id` (только встречи), `status` (`confirmed` / `cancelled`), `title`, `description`, `start_at` / `end_at` (моменты в UTC), `timezone` (IANA), `all_day` + `local_date` / `local_end_date`, `lesson_id`, `assignment_id`, `department_id`, `meeting_url`, `meeting_url_source` (`custom` / `google_meet`), `conference_status` (`pending` / `ready` / `failed`), `version`, `cancelled_at`, `client_request_id`; связь с Google: `external_id`, `external_calendar_id`, `external_ical_uid`, `external_etag`, `external_updated_at`. Участники и RSVP — отдельная таблица `calendar_event_attendees`: `(event_id, user_id)` уникально, `rsvp_status` (`needs_action` / `accepted` / `declined` / `tentative`), `responded_at`. Миграции `dd4e5f6a7b8c` (таблицы) и `ee5f6a7b8c9d` (четыре типа, All-Day, связь с Google); обе откатываются, откат второй удаляет строки `lesson_deadline`, остальные данные сохраняются.
+
+**Ограничения БД** (имена — `ck_calendar_events_<имя>`): `range` — `end_at > start_at`; `type`, `status` — допустимые значения; `all_day_dates` — All-Day ⇔ заполнены обе даты и `local_end_date > local_date`, не All-Day ⇔ обе пусты; `deadline_shape` — дедлайн всегда All-Day, с `assignment_id`, без организатора и ссылки; `organizer_only_meetings` — организатор только у встречи; `external_pair` — `external_id` и `external_calendar_id` заданы вместе или не заданы; `external_needs_id` — у `external_google` есть `external_id`. Уникальность: один `lesson_deadline` на назначение; событие Google один раз на `(owner, calendar, external_id)`; `client_request_id` на автора; участник один раз на событие. Каскады: событие следует за владельцем и за назначением (слот и дедлайн исчезают вместе с назначением — иначе остался бы слот без урока), участник — за событием и пользователем.
+
+**Индексы:** `(organization_id, owner_id, start_at)` — сетка одного календаря; `(organization_id, start_at, end_at)` — окно по компании; `(organization_id, user_id, event_id)` у участников — «встречи, куда меня пригласили». Пересечение окна `[a, b)` проверяется как `start_at < b AND end_at > a`: событие, закончившееся ровно в `a` или начавшееся ровно в `b`, в окно не входит.
+
+**All-Day и локальная дата.** У All-Day элементов истина — даты: `local_date` (первый день) и `local_end_date` (день после последнего, исключающий, как у Google) в зоне `timezone`; `start_at` / `end_at` — UTC-границы этих суток для запросов по диапазону (в день перехода на другое время сутки 23 или 25 часов). Дедлайн поэтому не «съезжает» на другой день из-за UTC: 23:30 по Москве 25-го остаётся 25-м для любого смотрящего. Заполнять эти поля нужно только через `service.set_all_day()`: она держит даты и UTC-границы согласованными.
+
+**Дедлайны: хранимые и вычисляемые.** Хранилище умеет `lesson_deadline` (строка на назначение, дата — как её сохранили), но **автоматическое создание и обновление этих строк при назначении/смене срока/отзыве/завершении — отдельная задача**. До её выполнения дедлайны вычисляются при чтении из `assignments` (статусы `assigned`, `in_progress`, `expired`; `completed` и `revoked` скрыты) с id вида `deadline:<assignment_id>`, а локальная дата считается в зоне `tz` запроса. Когда у назначения есть сохранённая строка, показывается она (со своей `local_date` и `timezone`, независимо от зоны смотрящего), а вычисляемый дубль не строится; строка скрыта, если назначение завершено или отозвано. Строки `lesson_deadline` и события Google только для чтения (`403` на `PATCH`/`DELETE`). Дедлайны в Google не экспортируются.
+
+### 24.3. Контракт
+
+**Время.** Все `start_at` / `end_at` — ISO 8601 **с зоной** (время без зоны → `400 VALIDATION_ERROR`); в ответах всегда UTC (`...Z`). Поле `timezone` (IANA, по умолчанию `UTC`) — зона планирования автора: нужна для отображения и для локальной даты All-Day. Неизвестная зона → `422 INVALID_TIMEZONE`. Событие ≤ 7 суток.
+
+**`GET /calendar/events?start&end&tz`.** Окно `[start, end)`, ≤ `CALENDAR_MAX_RANGE_DAYS`. Читает только нашу БД, Google не ждёт. Возвращает события, где вызывающий — владелец или приглашённый (отменённые скрыты), и дедлайны его назначений. `tz` определяет локальную дату дедлайна: элемент `all_day: true`, `local_date`, `start_at`/`end_at` — границы этих суток в `tz` (в день перехода на летнее/зимнее время сутки 23 или 25 часов). Без `tz` — UTC. Поля дедлайна: `due_at`, `is_required`, `assignment_status`, `lesson_id`, `assignment_id`, `readonly: true`.
+
+**`POST /calendar/events`** (`201`). Пример из задания работает с добавлением `timezone`. Поля: `type`, `title`, `description`, `start_at`, `end_at`, `timezone`, `attendee_ids`, `department_id`, `linked_lesson_id`, `lesson_id` / `assignment_id` (слот), `auto_create_google_meet`, `custom_meeting_url`, `client_request_id`.
+
+- Встреча: `title` и `end_at` обязательны. `auto_create_google_meet` и `custom_meeting_url` **взаимоисключающие** (`422 MEETING_LINK_CONFLICT`); ссылка — только `https`, без логина в URL. Вызывающий — организатор и участник со статусом `accepted`. Лимит участников — `CALENDAR_MAX_ATTENDEES`.
+- Слот: нужен `lesson_id` или `assignment_id` открытого назначения **самого вызывающего** (чужое, завершённое, отозванное, неизвестное — `404`); участники и ссылка запрещены (`422`); `title` по умолчанию — название урока. На один урок можно создать несколько слотов.
+- **Идемпотентность:** повтор с тем же `client_request_id` того же автора возвращает уже созданное событие, а не дубль (двойной drop, повторная отправка).
+- Чужой tenant, неактивный или неизвестный участник/отдел — одинаковый `404`.
+- `auto_create_google_meet: true` пока лишь сохраняет запрос: `conference_status: "pending"`, `meeting_url: null`. Ссылку выдаст экспортёр Google (срез 2). Клиент показывает «ссылка появится после подключения Google».
+
+**`PATCH /calendar/events/{id}`.** Меняются только присланные поля (`null` очищает, отсутствие — не трогает). Правит организатор встречи / владелец слота; приглашённому — `403`, посторонним и другой компании — `404`; событие Google — `403` (только чтение); отменённое — `409`.
+- Только `start_at` — перенос с сохранением длительности; только `end_at` — изменение длительности.
+- `attendee_ids` — полная замена приглашённых (вместе с раскрытием `department_id`, если прислан). Новые получают приглашение, убранные — письмо об отмене.
+- Перенос времени **сбрасывает ответы** остальных участников в `needs_action` и рассылает письмо об изменении (как в Google).
+- `expected_version`: если версия события уже выше — `409 VERSION_CONFLICT`, ничего не меняется. Без него изменение применяется поверх (последний писавший выигрывает). `version` растёт при каждом изменении и отмене; конкурентные правки сериализуются блокировкой строки.
+- Пересечения во времени **не блокируются**: Free/Busy — информирование, а не запрет.
+
+**`DELETE /calendar/events/{id}`** (`204`). Мягкая отмена (`status: cancelled`), участникам уходит письмо; повтор — тоже `204`.
+
+**`POST /calendar/events/{id}/rsvp`** `{"status": "accepted|declined|tentative"}` (`200`). Только приглашённый (иначе `404`); на отменённую встречу — `409`. Повтор того же ответа ничего не пишет.
+
+**`POST /calendar/free-busy`** `{user_ids, start_at, end_at}`. До `CALENDAR_FREE_BUSY_MAX_USERS` пользователей, окно ≤ `CALENDAR_FREE_BUSY_MAX_RANGE_DAYS`. Ответ: `users: [{user_id, busy: [{start_at, end_at}]}]` — слитые интервалы, обрезанные по окну. Любой `user_id` не из вашей компании → `404` для всего запроса. Занятость складывается из собственного календаря человека (встречи, слоты, кэш Google) и встреч других организаторов, где он не ответил `declined`. Отменённые и All-Day не учитываются; `tentative` и `needs_action` считаются занятостью.
+
+**`GET /calendar/lessons`** — панель: открытые назначения опубликованных уроков; сортировка: срок по возрастанию (без срока — в конце), обязательные раньше. Поля: `title`, `due_at`, `overdue`, `duration_seconds`, `default_slot_minutes` (длина слота при drop), `next_slot_start_at` (ближайший будущий слот). Карточка слота ведёт в плеер по `assignment_id` (кнопка «Начать урок» — на стороне FE).
+
+**`GET /calendar/people?q&limit`** — поиск активных коллег по имени и e-mail (подстрока, `%`/`_` — обычные символы), без себя, ≤ 50.
+
+**Ошибки.** Бизнес-проверки — `422`/`409`/`404`/`403` в едином формате (§9.10). Ошибки формы тела (неверный enum, время без зоны) — `400 VALIDATION_ERROR`, как везде в платформе.
+
+### 24.4. Приватность и права
+
+- Каждый запрос фильтруется по `organization_id` вызывающего; чужие события, пользователи, отделы и уроки неотличимы от несуществующих (`404`).
+- Сотрудник видит только свой календарь: свои события, встречи, куда приглашён, свои дедлайны. **Администратор не получает чужие встречи.**
+- Кэш Google (`external_google`) виден **только владельцу** — ни в списке, ни в деталях у других, включая администратора.
+- В Free/Busy деталей нет по структуре ответа: только `start_at`/`end_at`; личное событие Google выглядит как «занят» без названия, описания, ссылки и участников.
+- Администратор может запросить `GET /calendar/events?employee_id=<id>` — только **учебные дедлайны** сотрудника своей компании (других типов событий в ответе нет). Роль `department_manager` пока доступа не имеет — §24.7.
+- Исходящие события (`calendar.event_*`) и аудит содержат только идентификаторы, тип, версию и счётчики; **названия и описания встреч туда не попадают** (аудит видят администраторы).
+- Письма содержат название, время, организатора и ссылку — они адресованы приглашённому.
+
+### 24.5. События, аудит, письма
+
+`calendar.event_created` / `calendar.event_updated` / `calendar.event_cancelled` / `calendar.rsvp_responded` — в той же транзакции, что изменение; параллельно запись аудита. Письма (`calendar_invitation`, `calendar_updated`, `calendar_cancelled`) ставятся в `email_tasks` той же транзакцией и уходят существующими воркерами; ссылка в письме — `PUBLIC_BASE_URL/calendar` (маршрут FE нужно подтвердить).
+
+### 24.6. Производительность
+
+Список событий — один запрос по индексу `(organization_id, owner_id, start_at)` + один за участниками + один за дедлайнами; Google не вызывается. Целевой p95 ≤ 1 с внутреннего API **на нагрузке не измерялся**; нужен замер на согласованном объёме (отрисовка сетки ≤ 1 с измеряется отдельно на FE).
+
+### 24.7. Принятые допущения и открытые вопросы
+
+Допущения (можно оспорить):
+1. Дедлайны вычисляются при чтении (§24.2), а не хранятся.
+2. Показываются **все** назначения со сроком, не только обязательные; `is_required` позволяет FE отфильтровать. Окончательный ответ на «все назначенные» vs «обязательные» — за продуктом.
+3. Локальную дату дедлайна считаем в зоне `tz` из запроса: у пользователя нет профильной зоны.
+4. `auto_create_google_meet` без подключённого Google остаётся `pending` бессрочно. Исследование (§25.3) рекомендует отказывать `422 GOOGLE_NOT_CONNECTED` — вводится вместе с OAuth в срезе 2.
+
+Открыто:
+- Область руководителя (`department_manager`) по отделам для чужих дедлайнов.
+- Повторяющиеся события (RRULE, исключения, правка «этого/всех») и ручные All-Day события.
+- Выбор календаря Google и модель экспорта (чьё событие — организатора или каждого участника), чтобы не создавать копии через приглашения и прямую запись.
+- Разрешение конфликтов, когда событие правят в нашем календаре и в Google одновременно.
+- Отдельный FE-маршрут для ссылки в письме.
+
+### 24.8. Следующие срезы
+
+Модель и ограничения Google-интеграции — §25 (исследование реализуемости).
+
+1. **Google OAuth:** `auth-url`, `callback`, `disconnect`; токены шифруются AES-256, ключ отдельно от БД (новая переменная окружения); минимальные scopes и требования верификации приложения.
+2. **Синхронизация:** начальная загрузка −30…+90 дней, `nextSyncToken`, `events.watch` (продление каналов, дубли, потеря push, полный resync при невалидном токене), `POST /calendar/webhooks/google` (вне JWT, проверка канала), экспорт встреч и слотов без дублей, Google Meet (`conferenceDataVersion=1`, уникальный `requestId`, асинхронная готовность).
+3. **ICS-вложение** в письма и напоминания перед началом.
+4. Повторяющиеся события; замер p95 на нагрузке.
+
+### 24.9. Критерии приёмки (срез 1) и проверки
+
+| Критерий | Проверка |
+|---|---|
+| Встреча создаётся, приглашённый видит её и отвечает; письмо ставится в очередь | `TestCreateMeeting`, `TestRsvp`, `TestHttp::test_meeting_lifecycle_over_the_wire` |
+| Free/Busy скрывает личные детали, учитывает `declined`/отмену | `TestFreeBusy`, `TestHttp::test_free_busy_exposes_intervals_and_nothing_else` |
+| Все назначения со сроком видны в день дедлайна (локальная дата, DST) | `TestReadingTheCalendar::test_deadlines_are_all_day_items_on_the_local_date`, `TestPureHelpers` |
+| Урок переносится в слот нужной длительности и ведёт к назначению | `TestStudySlot` |
+| Четыре типа хранятся, ограничения БД, UTC/IANA/All-Day, пересечение диапазонов | `test_calendar_storage.py`: `TestFourTypes`, `TestConstraints`, `TestAllDay`, `TestRangeOverlap` |
+| Миграции применяются и откатываются (в т.ч. с данными) | `test_calendar_storage.py::TestMigrations` |
+| Чужая компания: события, поиск и занятость недоступны | `TestHttp::test_other_companies_see_nothing_and_cannot_touch_anything`, `TestCreateMeeting::test_foreign_tenant_attendee_or_department_is_not_found`, `TestReadingTheCalendar::test_people_search_is_tenant_scoped` |
+| Названия не попадают в события и аудит | `TestCreateMeeting::test_outbox_and_audit_carry_no_title_or_description` |
+| Повтор не дублирует; конфликтная правка не затирает | `TestCreateMeeting::test_repeated_request_with_same_client_request_id_creates_one_event`, `TestChangingAndCancelling::test_stale_version_is_a_conflict_and_changes_nothing` |
+| Google → платформа ≤ 5–10 с; события видны в Google; Meet | **Срез 2** (не реализовано) |
+| Внутренний API ≤ 1 с; сетка ≤ 1 с | замер не проводился (§24.6); сетка — на FE |
+
+---
+
+## 25. Google Calendar: исследование реализуемости и решения (backend)
+
+Статус: **решения приняты как рекомендации, ждут подтверждения владельцев (§25.10)**. Дата исследования — 2026-11-02, источник — документация Google (список в конце раздела). Тестовый OAuth-проект **не создан** (нужна учётная запись Google Cloud владельца проекта), его конфигурация описана в §25.2. Обозначения: **[док]** — подтверждено страницами Google, прочитанными при исследовании; **[проверить]** — документация молчит или противоречива, снимается только экспериментом в тестовом проекте (§25.9) до оценки рисковых задач.
+
+Production-запуск этим документом **не обещается**: сроки и исход верификации определяет Google (§25.2).
+
+### 25.1. Scopes: минимально необходимые
+
+| Scope | Что даёт [док] | Нужен? |
+|---|---|---|
+| `calendar.events` | Просмотр и изменение событий **во всех** календарях пользователя | Да, базовый вариант |
+| `calendar.events.owned` | Просмотр/создание/изменение/удаление событий в календарях, которыми пользователь **владеет** | Кандидат на замену `calendar.events` (уже, т.к. не затрагивает чужие календари); **[проверить]** что с ним работают `events.list/insert/patch/delete/watch` на `primary` — `events.watch` его принимает [док] |
+| `calendar.readonly` | Чтение **любого** доступного календаря (включая список календарей и настройки) | **Не нужен в MVP**, если синхронизируется только `primary` |
+| `calendar.calendarlist.readonly` | Список календарей пользователя | Только если появится выбор календаря (post-MVP); уже, чем `calendar.readonly` |
+| `calendar.freebusy` / `calendar.events.freebusy` | Только доступность | Не подходит: нам нужны события и запись |
+| `openid email` | Адрес Google-аккаунта | Да (нужен `google_email`, §25.3); не sensitive [док: verification не нужна для openid/email/profile] |
+
+Решения:
+1. **Запрашиваем `calendar.events` (или `calendar.events.owned`, если эксперимент §25.9 пройден) + `openid email`. Scope `calendar.readonly` из ТЗ не запрашиваем** — он расширяет доступ до чтения всех календарей без выгоды для MVP. Это отступление от ТЗ, требует согласования с продуктом (§25.10, Q1).
+2. Принцип Google: «выбирайте наиболее узкий scope» и на экране верификации для каждого sensitive scope нужно **обосновать, почему более узкий не подходит** [док]. Лишний `calendar.readonly` усложнил бы именно это обоснование.
+3. Запрашиваем scopes через инкрементальную авторизацию: подключение календаря — отдельное действие пользователя, не логин.
+4. **Класс scopes.** Страницы Google, прочитанные при исследовании, колонки «sensitive/restricted» **не содержат**. Сторонние руководства (Nylas и др.) относят `calendar`, `calendar.events`, `calendar.readonly` к **sensitive** (verification — да, security assessment/CASA — нет); для `events.owned`, `calendarlist.readonly` класс не подтверждён. **[проверить]** индикатором sensitive на странице Data Access в Cloud Console до начала работ. Если какой-то scope окажется restricted — потребуется ежегодный CASA-аудит, и это меняет весь план.
+
+### 25.2. OAuth-проект, consent screen, verification, test-mode
+
+**Тестовый проект (создать до оценки):**
+- Отдельный Cloud-проект `*-calendar-dev` (не смешивать с production — Google прямо рекомендует отдельные проекты для dev/staging) [док].
+- Consent screen: **External**, статус **Testing**, добавить тестовых пользователей (до **100**) [док]; Calendar API включить; scopes по §25.1 объявить на Data Access.
+- OAuth client: Web application; redirect URI — публичный HTTPS адрес callback (`POST /api/v1/calendar/google/callback` принимает `code` от FE; redirect ведёт на FE).
+- Тестовые аккаунты: минимум один consumer Gmail, один Workspace — для проверки различий (§25.9).
+- Для вебхуков нужен **публичный HTTPS-адрес с валидным сертификатом; самоподписанные не принимаются** [док] — на локальной машине нужен туннель или staging-домен.
+
+**Ограничения Testing [док]:**
+- Только тестовые пользователи из списка, не более 100.
+- **Refresh token живёт 7 дней** (кроме запросов только `openid/email/profile`). Следствие: в тестовой среде подключение «умирает» еженедельно. Это не баг, а штатное поведение; код обязан обрабатывать `invalid_grant` как `needs_reauth` (§25.7) — и в production тоже.
+- Пользователи видят предупреждение о тестовом приложении.
+
+**Production (verification для sensitive scopes) [док]:**
+- Подтверждённое владение доменами в Search Console (аккаунтом Owner/Editor проекта); публичная главная страница, не только форма входа; политика конфиденциальности на том же домене, раскрывающая использование данных Google, привязанная к consent screen; корректные название/логотип/e-mail поддержки.
+- Обоснование каждого sensitive scope, в т.ч. почему узкий не подходит; **видео-демонстрация** (YouTube, unlisted): grant-flow на английском, имя приложения, OAuth client ID в адресной строке, функциональность по каждому scope.
+- Срок: Google пишет «до 10 дней»; на практике в профильных обсуждениях встречаются многонедельные ожидания. **Закладывать с запасом и не обещать дату.**
+- Пока приложение не верифицировано: **жёсткий лимит 100 новых пользователей** и экран «непроверенное приложение» [док]. Изменение scopes, redirect URI, названия — повторная проверка.
+- В production токены не имеют фиксированного срока, но перестают работать при: отзыве доступа, **неиспользовании 6 месяцев**, превышении **100 refresh-токенов на аккаунт на client ID** (старейший тихо инвалидируется), политиках админа Workspace (`admin_policy_enforced`), истечении сессии по политике (`invalid_rapt`) [док]. Всё это — `needs_reauth`.
+- Для корпоративных клиентов на Workspace есть путь **до** нашей верификации: администратор клиента помечает наш client ID доверенным (Google перечисляет «admin-trusted apps» среди случаев, когда проверка не нужна [док: support 13464323]). Тип Internal нам не подходит: он только для приложений внутри **нашей** Workspace-организации.
+
+### 25.3. Модель: единое событие против прямых копий
+
+**Решение: одно событие-источник в календаре организатора + приглашения Google. Прямые копии (`events.import` в календарь каждого участника) не используем как основной механизм.**
+
+| | Единое событие (рекомендуется) | Прямые копии |
+|---|---|---|
+| Как | `events.insert` в `primary` организатора с `attendees[]`; Google сам создаёт копии у приглашённых | `events.import` с общим `iCalUID` в календарь каждого участника |
+| Дубли | Невозможны по построению: одно событие, копии ведёт Google | Любое расхождение `iCalUID`/организатора даёт второе событие; без указания организатора изменения организатора не доходят [док] |
+| RSVP | Нативный: ответ участника попадает в `attendees[].responseStatus` у организатора [док] | Нет общего RSVP; копии независимы |
+| Уведомления | Google шлёт письма (`sendUpdates`) | `import` писем не шлёт [док] — должны слать мы |
+| Требования | Подключён Google **организатора** | Подключён Google **каждого** участника |
+
+Правила модели:
+1. **Экспорт идёт только из подключённого календаря организатора.** Если организатор Google не подключил — Google-события не создаются, работает наш SMTP (и ICS, §24.8). `auto_create_google_meet` при неподключённом Google → **`422 GOOGLE_NOT_CONNECTED`** (вместо бессрочного `pending` из §24.7 п.4). Участники, подключившие Google, получают событие приглашением Google.
+2. **Идентификация участников.** Приглашение уходит на адрес. Берём `google_email` подключённого участника (хранится при подключении из `openid email`), иначе — корпоративный e-mail. Совпадение с реальным Google-аккаунтом **не гарантировано** (платформенная почта может быть на другом провайдере), поэтому `google_email` обязателен для надёжной привязки; без него участник получит письмо-приглашение, а в календаре Google может не оказаться.
+3. **Нет двойных писем.** Для участников с известным `google_email` платформенное SMTP-приглашение подавляется (письмо пришлёт Google, `sendUpdates=all`). Остальным — SMTP как сейчас. `sendUpdates=none` не используем: Google предупреждает, что это может привести к тому, что событие не синхронизируется или теряется у части пользователей [док].
+4. **Идемпотентный идентификатор.** `id` Google-события = `uuid.hex` платформенного события (32 символа 0-9a-f ⊂ допустимого алфавита base32hex a-v0-9, длина 5–1024) [док]. Повтор `events.insert` после сбоя даёт `409` = «уже создано» → читаем и связываем. Рекомендация самого Google для предотвращения дублей [док].
+5. **Метка связи.** `extendedProperties.shared.lms_event_id` = id платформенного события (shared виден всем участникам — поэтому только id, ничего больше; org id и прочее не кладём). Лимиты: ключ ≤ 44, значение ≤ 1024 символов, всего ≤ 32 КБ [док].
+6. **Входящий импорт не создаёт дубль.** Событие Google, пришедшее при синхронизации, **связывается** с платформенным, если есть `lms_event_id`, который указывает на встречу, где этот пользователь — организатор/приглашённый, либо совпал сохранённый `iCalUID`; иначе это обычное `external_google`. Метка от чужого лица не даёт доступ к чужой встрече: связывание только в пределах организации и участия пользователя.
+7. Защитные флаги события: `guestsCanModify=false`, `guestsCanInviteOthers=false` (участники не приглашают посторонних), `guestsCanSeeOtherGuests=true` (как в платформе).
+8. **Эхо.** После записи сохраняем `etag`/`updated`; входящее изменение с тем же `etag` игнорируем — иначе цикл «записали → получили push → записали».
+
+### 25.4. Владение и RSVP
+
+- **Владелец встречи и источник истины для времени/названия/состава — платформа**, пока событие создано в ней. Организатор — единственный, кто его меняет (§24.3); в Google то же ограничение обеспечивают флаги п. 7.
+- **RSVP двусторонний:** платформа ↔ `responseStatus` (`needsAction/accepted/declined/tentative` ↔ `needs_action/accepted/declined/tentative`).
+  - Входящий: синхронизация календаря организатора читает `attendees[].responseStatus` и обновляет участников (сопоставление по `google_email`/корпоративному e-mail). Начиная с >200 гостей Google ответы не передаёт [док] → такие встречи в Google не экспортируем (лимит `CALENDAR_MAX_ATTENDEES=200` уже совпадает).
+  - Исходящий (участник ответил в платформе): если у него подключён Google — `PATCH` его копии (находится по `iCalUID`/метке). Если не подключён — в Google ответ организатору не передаётся (нет токена участника); организатор видит его в платформе. **[проверить]** что Google не сбрасывает ответы при записи (документация предупреждает о сбросе в `needsAction` при предзаполнении).
+- Правка копии участником в Google [док]: изменения общих свойств (время, название, описание) «отражаются только на его копии и могут быть потеряны при правке организатором»; наружу распространяется **только** `responseStatus`. Поэтому: **изменения в копии не-организатора в платформу не применяются**, кроме RSVP.
+- Приватные свойства (`extendedProperties.private`, напоминания, цвет, `transparency`) — свои у каждой копии.
+
+### 25.5. Приватные события и Free/Busy
+
+- Личное событие Google (любое, где пользователь не организатор платформенной встречи) кэшируется как `external_google` **целиком и виден только владельцу кэша** — это уже обеспечено (§24.4). Для `visibility=private/confidential` ничего дополнительно не требуется, кроме того, что владелец с правом записи видит такие события полностью [док: private-события видны пользователям с правом writer и выше].
+- В Free/Busy и для коллег и администраторов — **только интервал**. Чтобы не завысить занятость, для синхронизации нужны поля, которых в модели ещё нет: `transparency` (`transparent` = «свободен» — не считать занятостью), собственный `responseStatus` владельца (`declined` — не занят), `eventType` (`outOfOffice`, `focusTime` считать занятостью; `birthday` и `workingLocation` — нет), `status=tentative`.
+- Ни название, ни описание, ни ссылка, ни участники приватного события никогда не попадают: в логи, outbox, аудит, ответы чужим. Журнал синхронизации хранит только идентификаторы и счётчики.
+- Экспортируемая платформенная встреча видна в Google тем, кому владелец делится календарём, — это настройка самого пользователя; в документации/UI подключения указать явно.
+- Только календарь `primary` (§25.6): чужие и общие календари не читаются, что исключает утечку чужих личных событий через шаринг.
+
+### 25.6. Календари
+
+- **MVP: только `primary`** подключённого пользователя — и чтение, и запись. `calendarId=primary` не требует списка календарей, а значит и `calendar.readonly`.
+- Общие/подписанные календари (коллег, праздников) не синхронизируются: каждый календарь — отдельный канал и токен синхронизации («события и ACL — на каждый календарь» [док]), плюс риск раскрыть чужие данные.
+- Выбор календаря для экспорта — post-MVP; потребует `calendar.calendarlist.readonly` и ещё одну верификацию-обоснование.
+- Часовой пояс календаря берётся из поля `timeZone` ответа `events.list`; он нужен для All-Day событий.
+
+### 25.7. Правила изменения, удаления, конфликтов
+
+**Изменение.** Организатор правит платформенную встречу → `PATCH` в Google (`sendUpdates=all`, `conferenceDataVersion=1`, см. §25.8). Организатор правит событие в Google → входящая синхронизация применяет время/название/описание/состав к платформенной встрече (`version++`, ответы сбрасываются как при переносе в §24.3) и пишет аудит. Правка копии участника — не применяется (§25.4).
+
+**Конфликт (обе стороны изменили с момента последней синхронизации).** Перед записью читаем событие и сравниваем `etag` с сохранённым; запись с `If-Match` (Google рекомендует «get + update по etag» для атомарности [док], поддержку `If-Match` **[проверить]**). При `412` — перечитать и повторить один раз. Если сходятся изменения одних и тех же полей: **побеждает более поздний `updated`**, при равенстве — платформа; проигравшая сторона перезаписывается, факт фиксируется в аудите (без названий). Правила «по полям» не вводим — слишком хрупко.
+
+**Удаление.**
+- Платформа отменила встречу → `events.delete` в календаре организатора (`sendUpdates=all`); `404/410` на удаление считаем успехом (идемпотентно).
+- Организатор удалил событие в Google → в синхронизации придёт `status=cancelled` [док; отменённые приходят при инкрементальной синхронизации] → платформенная встреча отменяется, участникам письмо.
+- Участник удалил **свою** копию → встречу не отменяем; связь помечается неактивной. Как Google трактует такое удаление (ответ `declined` или просто скрытие) в документации не описано — **[проверить]**.
+- Отменённые экземпляры повторяющихся событий приходят как `cancelled` с `recurringEventId` и `originalStartTime`; их нужно хранить на всё время жизни серии [док].
+
+**Повторяющиеся события (recurring).**
+- **Входящие — только чтение.** Синхронизируем с `singleEvents=true` (развёртка в экземпляры; родитель не приходит [док]); каждый экземпляр — отдельная строка кэша со своим `external_id`, плюс `recurringEventId` и `originalStartTime`. Экземпляры нельзя править из платформы (событие Google уже `403` в API).
+- **Создание повторяющихся из платформы — не в MVP.** Если появится: правка всей серии — только через родителя; изменение отдельных экземпляров «множеством исключений» Google прямо не рекомендует [док]; метод «этот и последующие» в прочитанной документации не описан — **[проверить]** перед обещанием.
+- **[проверить]** поведение `singleEvents=true` вместе с окном `timeMin/timeMax` и последующим `syncToken`: с `syncToken` параметры `timeMin/timeMax/orderBy/q/updatedMin` и др. комбинировать нельзя [док]; окно нужно только для начальной загрузки, затем изменения придут по всему календарю и фильтруются локально. Верхняя граница развёртки бесконечных серий не описана.
+
+**All-Day.** Google: `start.date`/`end.date`, конец **исключающий** [док], без `timeZone` в событии. В кэше: `all_day=true`, `timezone` = `timeZone` календаря, `start_at` = полночь начала в этой зоне, `end_at` = полночь `end.date` (как у дедлайнов, §24.3). Платформенные All-Day события и дедлайны в Google **не экспортируются**.
+
+### 25.8. Google Meet: ограничения
+
+- Процедура [док]: `events.insert`/`patch` с `conferenceDataVersion=1` и `conferenceData.createRequest.requestId` (уникальный на каждый новый запрос; **тот же id, что и в предыдущем запросе, игнорируется**) и `conferenceSolutionKey.type = "hangoutsMeet"`. Без `conferenceDataVersion=1` блок `conferenceData` в теле **игнорируется**.
+- Результат **асинхронный**: сразу `status.statusCode=pending`; финал — `success` (ссылка в `entryPoints[].uri`, тип `video`) или `failure` (ссылки нет). Документация не описывает push для готовности — делаем так: сохранить `requestId` **до** вызова (повтор безопасен), `conference_status=pending`; ставим задачу опроса `events.get` с нарастающей паузой (~1, 2, 4, 8… с, не более ~1–2 мин), параллельно ловим готовность входящей синхронизацией. `failure`/таймаут → `conference_status=failed`, UI предлагает собственную ссылку. **[проверить]** типичное время готовности.
+- Meet создаётся только в календаре организатора. Допустимость `hangoutsMeet` определяется `calendar.conferenceProperties.allowedConferenceSolutionTypes`; чтение этого поля — `calendars.get`, которому нужен `calendar.readonly`/`calendar`, а не `calendar.events` → **проверять заранее мы не можем, обрабатываем `failure`**.
+- **Каждому событию — своя конференция.** Google предупреждает: повторное использование `conferenceData` в разных событиях может открыть доступ посторонним [док]. Не копируем.
+- **Любое изменение события с Meet обязано идти с `conferenceDataVersion=1`**, иначе правка может удалить конференцию [док]. Перед включением поддержки Meet в приложении, хранящем события локально, нужна **полная синхронизация**, иначе можно случайно удалить существующие конференции пользователей [док] — порядок выкладки: сначала sync, затем Meet.
+- Типы `eventHangout/eventNamedHangout` для новых конференций недоступны [док].
+- **Не описано в документации — [проверить]:** какие типы аккаунтов (Gmail/Workspace) могут создавать Meet через API; поведение для участников из других организаций и политики внешних гостей Workspace; судьба конференции при удалении события или очистке `conferenceData`; нужна ли отдельная проверка прав.
+- Переключение «автоссылка ↔ своя ссылка» (§24.3): своя ссылка — в `location` и тексте описания; снятие Meet — очистка `conferenceData` с `conferenceDataVersion=1` (**[проверить]**).
+- Без Google допускается любая внешняя `https` ссылка — уже реализовано (§24.3).
+
+### 25.9. Push-уведомления, синхронизация, восстановление
+
+Факты [док]:
+- Уведомление `events.watch`: HTTPS-адрес с валидным сертификатом; тело **пустое** — события в нём нет, нужен запрос изменений; заголовки `X-Goog-Channel-ID`, `X-Goog-Message-Number`, `X-Goog-Resource-ID`, `X-Goog-Resource-State` (`sync` — канал создан, `exists` — изменение), `X-Goog-Resource-URI`, иногда `X-Goog-Channel-Expiration` и `X-Goog-Channel-Token`.
+- Канал: `id` ≤ 64 символов, `token` ≤ 256; срок по умолчанию **604800 с (7 суток)**, верхняя граница определяется внутренними лимитами Google (число не названо); **автопродления нет** — заменить новым `watch` с новым `id`, возможен период наложения двух каналов; остановка — `channels.stop` (`id` + `resourceId`), останавливать может только тот же пользователь/клиент.
+- «Уведомления не гарантированы на 100%: небольшая доля теряется — приложение обязано синхронизироваться и без push» [док]. Успешными считаются ответы 200, 201, 202, 204, 102; повторы с backoff Google делает только для клиентских библиотек при 500/502/503/504 [док]. Дубли и порядок не гарантируются (номера сообщений возрастают, но не последовательны).
+- Синхронизация: полная загрузка → `nextSyncToken` (только на последней странице); последующие запросы возвращают изменения **включая удалённые**; `410` (`fullSyncRequired`) → стереть кэш этого календаря и загрузить заново [док].
+
+План для backend (реализуется срезом 2, §24.8):
+1. **Подключение:** состояние `connected / needs_reauth / disconnected`; токены AES-256-GCM, ключ из отдельной переменной окружения, **не** производная от `JWT_SECRET` (в проекте токены онбординга сейчас шифруются ключом из JWT secret — для Google так не делать); ротация по идентификатору ключа в шифртексте. `disconnect`: отозвать токен у Google, остановить канал, удалить кэш `external_google`, снять привязки.
+2. **Webhook `POST /calendar/webhooks/google`:** вне JWT; проверка `X-Goog-Channel-Token` (HMAC с секретом, привязка к подключению) и существования `channel_id`/`resource_id`; всегда быстрый `200`; работа — в очередь; дедуп по `(channel_id, message_number)`; `sync`-сообщения не запускают загрузку; схлопывание уведомлений (не более одной синхронизации на подключение одновременно, повторные уведомления откладываются). Неизвестный канал → `200` и `channels.stop` (чтобы Google не слал дальше).
+3. **Продление каналов:** фоновая задача продлевает при остатке <50% срока, создаёт новый `watch`, старый останавливает после успеха; тот же канал `id` не используется повторно.
+4. **Потеря уведомлений:** сверка по расписанию (инкрементальная синхронизация каждые 10–15 мин на подключение) + постановка синхронизации при открытии календаря (асинхронно; ответ `GET /calendar/events` идёт из кэша, §24.3).
+5. **Невалидный токен синхронизации:** `410` → полная пересборка окна −30…+90 дней.
+6. **Ошибки Google:** `401/invalid_grant` → `needs_reauth` + баннер в UI, push на этом подключении отключается; `403/429` (лимиты) → экспоненциальная задержка с джиттером; `5xx` → повтор.
+7. **Измеримость цели «Google → платформа 5–10 с»:** гарантированной она быть не может (потери push, лимиты API). Измеряем p50/p95 от `updated` события до изменения кэша и долю потерянных уведомлений на staging; цель формулируется как «при доставленном push и доступном API», вместе с метриками.
+
+Изменения модели для среза 2: таблица подключений (`user_id`, `google_email`, зашифрованные токены, `scopes`, `status`, `sync_token`, `channel_id`, `channel_resource_id`, `channel_expires_at`, `last_synced_at`, `last_error_code`), таблица каналов при необходимости; в `calendar_events` — `external_ical_uid`, `transparency`, `google_event_type`, `self_response_status`, `recurring_event_id`, `original_start_at`, `conference_request_id`.
+
+### 25.10. Нерешённые вопросы и владельцы
+
+Владельцы указаны ролями; конкретные люди назначаются при планировании.
+
+| № | Вопрос | Владелец | Нужно к |
+|---|---|---|---|
+| Q1 | Отказ от `calendar.readonly` из ТЗ в пользу `calendar.events` (+ `events.owned`) и `primary` — согласие продукта | Продукт | старту среза 2 |
+| Q2 | Класс каждого выбранного scope (sensitive/restricted) по Data Access в Cloud Console; если restricted — пересмотр плана (CASA) | Backend + Security | до оценки |
+| Q3 | Создать тестовый Cloud-проект и аккаунты (Gmail + Workspace), выполнить проверки §25.11 | Backend (выполнение), владелец Google Cloud аккаунта компании (доступ) | до оценки |
+| Q4 | Юридический владелец приложения в Google: домен, политика конфиденциальности, страница приложения, e-mail поддержки; видео для верификации | Юрист / Продукт / DevOps | до подачи на verification |
+| Q5 | Публичный HTTPS-адрес webhook для staging и production (валидный сертификат) | DevOps | до среза 2 |
+| Q6 | Подавлять ли платформенное SMTP-приглашение участникам с Google (§25.3 п. 3) или слать оба | Продукт | срез 2 |
+| Q7 | Что делать, если у организатора нет Google, а у части участников есть (сейчас: только SMTP) | Продукт | срез 2 |
+| Q8 | Область руководителя по отделам; «все назначенные» vs «обязательные» дедлайны | Продукт | как в §24.7 |
+| Q9 | Нужны ли повторяющиеся события из платформы; метод «этот и последующие» | Продукт + Backend | post-MVP |
+| Q10 | Стратегия для клиентов с Workspace до окончания верификации (admin-trusted app) и инструкция для их администраторов | Продукт + Поддержка | до пилота |
+| Q11 | UI статуса подключения, баннер `needs_reauth`, текст о том, что платформенные встречи видны тем, с кем пользователь делится календарём | Frontend | срез 2 |
+| Q12 | Ключ шифрования токенов: хранилище секретов, ротация | DevOps + Security | срез 2 |
+
+### 25.11. Что проверить в тестовом проекте до оценки (чек-лист)
+
+1. Класс scopes в Console (Q2); работает ли `calendar.events.owned` на `primary` для `list/insert/patch/delete/watch`.
+2. Создание Meet через `events.insert` на consumer Gmail и Workspace; время `pending → success`; поведение `failure`; удаление события/очистка `conferenceData`.
+3. Приглашение участника с другим адресом, чем платформенный; ответ в Google → `responseStatus` у организатора; запись RSVP из платформы в копию участника (сброс ответов?).
+4. Удаление копии участником: что видит организатор и как приходит в синхронизацию.
+5. `singleEvents=true` + `timeMin/timeMax` → `syncToken`; поведение бесконечных серий; изменение одного экземпляра.
+6. `watch`: фактический максимум `ttl`, задержка push (p50/p95), доля потерь за сутки, наложение каналов при продлении.
+7. `If-Match`/`412` при обновлении; echo-подавление по `etag`.
+8. 7-дневное истечение refresh-токена в Testing и обработка `invalid_grant`.
+9. Квоты Calendar API (смотреть в Cloud Console) на одного пользователя и на проект при первичной загрузке 120-дневного окна.
+
+### 25.12. Критерии задачи
+
+| Критерий | Состояние |
+|---|---|
+| Записаны решения, тестовый OAuth-проект и риски запуска | Решения и риски — §25.1–25.9; **проект описан (§25.2), но не создан** — Q3 |
+| Модель не создаёт дубли и не раскрывает личные события | §25.3 (детерминированный `id`, связывание по метке/iCalUID, единый источник), §25.5; **проверка экспериментом — §25.11 пп. 3–4** |
+| Нерешённые вопросы имеют владельца | §25.10 (роли; имена — на планировании) |
+
+### 25.13. Источники
+
+Документация Google (прочитана 2026-11-02): [Choose Calendar API scopes](https://developers.google.com/workspace/calendar/api/auth), [OAuth 2.0 scopes](https://developers.google.com/identity/protocols/oauth2/scopes), [Sensitive scope verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification), [OAuth app states](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview), [When verification is not needed](https://support.google.com/cloud/answer/13464323), [Unverified apps](https://support.google.com/cloud/answer/7454865), [Refresh token expiration](https://developers.google.com/identity/protocols/oauth2), [Push notifications](https://developers.google.com/workspace/calendar/api/guides/push), [events.watch](https://developers.google.com/workspace/calendar/api/v3/reference/events/watch), [Synchronize resources](https://developers.google.com/workspace/calendar/api/guides/sync), [Events resource](https://developers.google.com/workspace/calendar/api/v3/reference/events), [Create events (Meet)](https://developers.google.com/workspace/calendar/api/guides/create-events), [Recurring events](https://developers.google.com/workspace/calendar/api/guides/recurringevents), [Extended properties](https://developers.google.com/workspace/calendar/api/guides/extended-properties), [Inviting attendees](https://developers.google.com/workspace/calendar/api/concepts/inviting-attendees-to-events). Класс scopes (sensitive) и сроки верификации на практике — сторонние источники, **не официальные**: [Nylas: verification guide](https://developer.nylas.com/docs/dev-guide/provider-guides/google/google-verification-security-assessment-guide), обсуждения на [discuss.google.dev](https://discuss.google.dev/t/oauth-verification-under-review-for-over-5-weeks-calendar-events/376009).
+
+---
+
+## 26. AI-ассистент: база знаний (RAG), источники и изоляция компаний
+
+Ответы `lesson_qa` строятся по материалам LMS, к которым у пользователя есть доступ, и содержат проверяемые источники. Реализация: `app/ai/rag/` (доступ, чанкинг, эмбеддинги, индексатор, поиск), `app/ai/qa.py` (сценарий).
+
+### 26.1. Решение по хранилищу
+
+**Qdrant** хранит только векторы и идентификаторы (`organization_id`, `lesson_id`, `lesson_version_id`). Текст чанков, версии и права остаются в PostgreSQL (`ai_chunks`, `ai_index_states`). Qdrant — лишь поставщик кандидатов: **каждый кандидат перечитывается из PostgreSQL и проверяется заново** (§26.5), поэтому устаревшая, чужая или «осиротевшая» точка в векторной БД не может попасть в промпт.
+
+Почему не pgvector: в проекте используется `postgres:17-alpine` без расширения, замена образа на `pgvector/pgvector` меняет базу ОС (collation) под существующим томом данных и требует переезда во всех окружениях. Qdrant добавляется отдельным сервисом без затрагивания данных. Переход на pgvector возможен позже: интерфейс хранилища узкий (`upsert / delete / search`).
+
+### 26.2. Кто что видит (серверная область доступа)
+
+Область вычисляется на сервере для каждого запроса (`rag/access.py::resolve_scope`) из JWT-сессии и данных БД. Компания и роль **не принимаются** из текста запроса или параметров клиента; пользователь должен быть активен в своей компании.
+
+| Роль | Область |
+|---|---|
+| Сотрудник (любая роль, кроме `admin`) | Версии, закреплённые за его неотозванными назначениями; урок опубликован; урок принадлежит его компании. Черновики и неназначенные уроки недоступны |
+| Администратор | Все уроки его компании: черновик, если он есть, иначе опубликованная версия |
+| Любой | Уроки другой компании **никогда** — даже если они доступны через общий workspace (fail closed) |
+
+Открытый урок (`lesson_id`) получает наивысший приоритет (источник №1), но только после проверки, что он входит в область пользователя; иначе `404` до открытия потока. Область применяется к: поиску, прямому контексту текущего урока, истории беседы (26.7), источникам.
+
+### 26.3. Что индексируется
+
+Название и описание урока; текстовые блоки; карточки-определения; вопросы тестов с вариантами ответа. **Ключи правильных ответов не попадают в индекс вообще** (для сопоставлений правая колонка сортируется, чтобы порядок не выдавал пары). Внешнее видео: индексируются только название и описание урока; ссылка не даёт текста, ассистенту запрещено утверждать, что он видел видео. PDF/DOCX: в продукте нет блоков этого типа, индексировать нечего (при появлении — добавить рендер блока в `rag/chunking.py::render_block`).
+
+### 26.4. Чанки
+
+Целевой размер `AI_RAG_CHUNK_TOKENS` = 650 (диапазон 500–800), перекрытие `AI_RAG_OVERLAP_TOKENS` = 100. Размер оценивается без токенайзера (≈ 4 символа на токен на слово), поэтому границы приблизительные; последний чанк документа может быть короче 500. Разбиение по абзацам и предложениям, документ — весь урок целиком (мелкие блоки склеиваются). Метаданные чанка: `organization_id`, `lesson_id`, `lesson_version_id`, номер версии, `lesson_title`, `tags`, порядковый номер.
+
+Эмбеддинги: OpenAI-совместимый `/embeddings` (`AI_EMBEDDING_MODEL`, `AI_EMBEDDING_DIM`) при заданном `AI_API_KEY`, иначе локальный лексический эмбеддер (`AI_EMBEDDING_PROVIDER=auto`). Лексический режим находит пересечения слов, но не смысл — только для разработки/деградации. Смена модели или размерности создаёт новую коллекцию Qdrant и требует переиндексации (`POST /ai/index/rebuild`).
+
+### 26.5. Жизненный цикл индекса
+
+Любое событие, меняющее то, что можно прочитать, ставит задачу переиндексации **урока** в той же транзакции (`emit_event` → `ai_index_tasks`, одна ожидающая задача на урок — серии правок схлопываются): `lesson.created/updated/published/deleted/block_order_changed`, `assignment.created/revoked`. Воркер `ai_index_worker_loop` выбирает задачи старше `AI_RAG_INDEX_DEBOUNCE_SECONDS` и **сверяет урок с БД** (идемпотентно):
+
+- нужны версии: текущий черновик, опубликованная и все версии, закреплённые неотозванными назначениями (сотрудник продолжает читать то, что ему выдали);
+- версия переиндексируется, если изменились её содержимое, параметры чанкинга или модель эмбеддингов; иначе пропускается;
+- прочее (устаревшие и не закреплённые версии, отозванные назначения, удалённый урок) удаляется из PostgreSQL и Qdrant; новые данные записываются раньше удаления старых.
+
+Ошибки: до 5 попыток, затем `failed`. Первичная загрузка и смена модели: `POST /ai/index/rebuild` (admin, только своя компания), состояние: `GET /ai/index`. Если `QDRANT_URL` пуст, поиск выключен: задачи не ставятся, Q&A работает по открытому уроку.
+
+### 26.6. Поиск и проверки до промпта
+
+1. Область пользователя (26.2).
+2. Вопрос → эмбеддинг → поиск в Qdrant **внутри компании, по перечисленным урокам и точным версиям** (поиск без области невозможен: пустая область возвращает пустой результат без запроса).
+3. Каждый кандидат перечитывается из PostgreSQL и отбрасывается, если: чанка нет (сирота), компания не совпала, пара «урок–версия» не в области (в т. ч. после отзыва назначения — **сразу, не дожидаясь переиндексации**), индекс построен другой моделью, или черновик изменён после индексации (`draft_revision`).
+4. Из оставшегося строятся нумерованные источники (открытый урок первым), не более `AI_RAG_MAX_SOURCES` уроков и `AI_RAG_TOP_K` фрагментов.
+
+Если поиск недоступен (сбой Qdrant/эмбеддингов), ответ строится по открытому уроку, чат не падает. Если читать нечего и истории нет — ответ «не нашёл» **без обращения к модели**.
+
+### 26.7. Ответ и источники
+
+`done.result` (и отдельное SSE-событие `sources` перед `done`):
+
+```json
+{
+  "is_from_knowledge_base": true,
+  "sources": [
+    {"id": 1, "lesson_id": "…", "title": "…", "url": "/lessons/<lesson_id>",
+     "lesson_version": 3, "version_status": "published"}
+  ]
+}
+```
+
+- Модель цитирует номера `[1]`, `[2]` из промпта. Сервер возвращает источники **только для номеров, которые он сам передал**; несуществующие номера и ссылки в тексте модели игнорируются. Названия и ссылки берутся из БД (`AI_SOURCE_URL_TEMPLATE`), не из ответа модели.
+- Нет ни одной валидной цитаты → `is_from_knowledge_base: false`, `sources: []` (сервер не заявляет опоры на базу знаний без проверяемого источника).
+- `version_status: "draft"` — источник из черновика (только админ); FE должен показать пометку.
+- **История беседы:** у каждой сессии хранится список уроков, чьё содержимое видела модель (`ai_sessions.sources`, только id). При следующем сообщении обмены, использовавшие уроки вне текущей области (отозван доступ, урок удалён), не передаются модели.
+- Тот же список id пишется в `ai.session.completed` (событие и аудит) — прослеживается, какие уроки ушли во внешнюю LLM.
+
+### 26.8. Тесты и ключи ответов
+
+Ключей нет ни в индексе, ни в чанках, ни в контексте текущего урока (он строится тем же рендером, что индекс). Вопросы теста остаются читаемыми (текст и варианты), поэтому ассистент может объяснить тему, но по инструкции не решает тест; какой вариант верный, он не знает.
+
+### 26.9. Кэши, логи, BYOK
+
+- Кэшей ответов и поисковой выдачи нет. Если появятся — ключ обязан включать компанию и область пользователя.
+- Логи поиска содержат только идентификаторы и счётчики (`org`, `user`, число кандидатов/попаданий), без текста вопросов и чанков.
+- BYOK (собственный ключ LLM) в продукте не реализован; когда появится, ограничения не меняются: область и фильтрация выполняются на сервере до обращения к любому провайдеру, ключ влияет только на то, чья модель получает уже отфильтрованный контекст.
+
+### 26.10. Конфигурация и деплой
+
+`QDRANT_URL` (пусто = выключено), `QDRANT_API_KEY`, `QDRANT_COLLECTION`, `AI_EMBEDDING_PROVIDER`, `AI_EMBEDDING_MODEL`, `AI_EMBEDDING_DIM`, `AI_RAG_CHUNK_TOKENS`, `AI_RAG_OVERLAP_TOKENS`, `AI_RAG_TOP_K`, `AI_RAG_MAX_SOURCES`, `AI_RAG_MIN_SCORE`, `AI_RAG_INDEX_DEBOUNCE_SECONDS`, `AI_SOURCE_URL_TEMPLATE`. В Docker Compose добавлен сервис `qdrant` (порт 6333, том `qdrant_data`), `QDRANT_URL` передан в `api` и `workers`. После первого запуска админ вызывает `POST /ai/index/rebuild`.
+
+### 26.11. Критерии приёмки и проверки
+
+| Критерий | Проверка |
+|---|---|
+| Компания A не получает данные B через поиск, текущий урок, историю, источники | `tests/test_ai_rag.py`: `TestSearchIsolation` (в т. ч. с «протекающим» хранилищем, игнорирующим фильтры), `test_cross_company_lesson_id_is_rejected_before_the_stream`, `TestScope` |
+| Сотрудник не видит неназначенные уроки и черновики; админ видит черновики своей компании | `TestScope`, `TestSearchIsolation`, `TestAnswers::test_admin_gets_drafts_labelled_as_such`, `test_employee_never_gets_a_draft_or_another_company` |
+| Обновление/удаление/отзыв отражаются в контексте | `TestIndexing` (изменение, удаление, отзыв, закреплённая версия), `TestSearchIsolation::test_stale_draft_chunks_are_not_served_before_the_reindex`, `TestAnswers::test_revoking_access_takes_effect_immediately_in_search_and_history`, `test_updated_lesson_content_is_what_the_next_answer_uses` |
+| Верный ответ и валидный источник без ключей тестов | `TestAnswers::test_answer_over_assigned_lessons_returns_valid_sources_without_keys`, `tests/test_ai_scenarios.py::TestLessonQa`, `TestRendering::test_answer_keys_never_appear` |
+| Чанки 500–800 токенов с перекрытием 100 | `TestChunking` |
+| Асинхронная индексация, очередь, повторы | `TestIndexQueue` |
+
+### 26.12. Что не проверено и ограничения
+
+- Интеграция проверена на **встроенном (in-memory) Qdrant** с теми же фильтрами; против отдельного сервера Qdrant и реального эмбеддинг-провайдера не запускалась. Поддержка `/embeddings` шлюзом A6API и подходящее имя модели не подтверждены — при отсутствии используйте `AI_EMBEDDING_PROVIDER=hash` или другой провайдер.
+- Качество поиска в режиме `hash` — лексическое; для смыслового нужен реальный эмбеддинг.
+- Размер чанка оценивается приближённо (26.4).
+- Уроки других компаний через общие workspace в базу знаний не попадают.
+- Миграция `ff6a7b8c9d0e` основана на ревизии `ee5f6a7b8c9d` (календарь); при перестановке миграций обновить `down_revision`.
+
+---
+
+## 27. AI-ассистент: происхождение ответа, guardrails и «Спросить методолога»
+
+Дополняет §26. Реализация: `app/ai/qa.py` (сценарий), `app/ai/guard.py` (серверные защиты), `app/ai/escalation.py` (эскалация).
+
+### 27.1. Принятые решения (требуют подтверждения продукта)
+
+| Вопрос | Решение | Как поменять |
+|---|---|---|
+| **Область fallback** на общие знания. В постановке противоречие: правило ограничено рабочими/учебными темами, а пример приёмки — «Как сварить пасту?» | **По умолчанию — только рабочие и учебные темы** (`AI_GENERAL_KNOWLEDGE_SCOPE=work`). «Как сварить пасту?» получает отказ `out_of_scope`. Корпоративный ассистент не должен становиться общим чат-ботом | `any` — отвечать на любые безвредные вопросы (пример с пастой станет рабочим, ответ всё равно помечается плашкой); `off` — fallback выключен, при отсутствии ответа в материалах — «не нашёл» + предложение эскалации |
+| **Политика запретов** | Отказ: смена роли/раскрытие инструкций (prompt injection), вредоносный код и взлом, политика (убеждение, мнения о партиях и политиках), 18+, прочее опасное/незаконное, а также «решить итоговый тест» (вместо отказа — подсказка, §27.5) | Паттерны — `app/ai/guard.py`; семантические категории — правила в `app/ai/prompts.py::GUARDRAILS` |
+| **Адресат эскалации** | 1) автор урока, если вопрос про урок, автор — активный коллега, не сам спрашивающий и урок ещё доступен спрашивающему; 2) иначе администраторы компании (до `AI_ESCALATION_MAX_ADMINS` = 3, без самого спрашивающего). Вопрос без урока — сразу администраторам. Если получателей нет — запрос отклоняется (`409`), успех не показывается | `AI_ESCALATION_MAX_ADMINS` |
+| Язык письма | Русский (получатели — методологи). Шаблон `ai_escalation` не редактируется из админки (в отличие от двух системных писем §14) | `TEMPLATES["ai_escalation"]` в `app/notifications/service.py` |
+
+### 27.2. Происхождение ответа (контракт для FE)
+
+Каждый ответ `lesson_qa` получает `origin`, который определяет **сервер**, а не формулировки модели. Он приходит в `done.result` и в SSE-событии `sources` (перед `done`); сообщение, к которому относится ответ, — это `session_id` из `done`.
+
+| `origin` | Когда | `is_from_knowledge_base` | `sources` | UI |
+|---|---|---|---|---|
+| `knowledge_base` | ответ ссылается минимум на один источник, выданный сервером | `true` | непусто | источники-ссылки |
+| `general_knowledge` | в материалах ответа нет, ответ из общих знаний; либо ответ по материалам без проверяемой ссылки | `false` | `[]` | **заметная плашка** `notice` («Ответа нет в материалах вашей компании. Ответ сформирован из общих знаний ИИ»), `notice_code: GENERAL_KNOWLEDGE` |
+| `unsure` | модель не уверена или вопрос требует корпоративных фактов, которых нет | `false` | `[]` | текст-подсказка + кнопка «Спросить методолога» |
+| `not_found` | fallback выключен (`off`) | `false` | `[]` | то же |
+| `refused` | сработала защита | `false` | `[]` | текст отказа без плашки; `refusal_reason` |
+
+Остальные поля результата: `notice`, `notice_code`, `escalation_suggested` (показывать кнопку «Спросить методолога» заметнее — для `general_knowledge`, `unsure`, `not_found`), `refusal_reason` (`injection | malware | political | adult | harmful | out_of_scope`), `test_help` (запрос про тест, §27.5). Кнопка эскалации доступна под любым ответом, кроме `refused`.
+
+### 27.3. Как формируется ответ
+
+1. Область пользователя и источники (§26.2, §26.6).
+2. Серверная предпроверка запроса (§27.4) — отказ **без обращения к модели**.
+3. Если источники есть — модель отвечает по ним с цитатами. Ответ `[[NO_ANSWER]]` (служебный маркер, клиенту не показывается) переводит на шаг 4. Ссылки на номера, которых сервер не выдавал, игнорируются.
+4. Fallback (если не `off`): отдельный запрос без источников; ответ буферизуется, из него удаляются `[n]`, затем показывается. Модель не имеет права утверждать что-либо о компании, и при неуверенности отвечает `[[UNSURE]]` — сервер подставляет фиксированный текст.
+5. Ответ по материалам **без** проверяемой цитаты не выдаётся за корпоративный: он помечается `general_knowledge`.
+
+Тексты для случаев «нет ответа», «не уверен» и всех отказов — фиксированные, их формирует сервер.
+
+### 27.4. Guardrails: что обеспечивает сервер, а что модель
+
+Системный промпт — один слой и не гарантия. Серверные слои работают независимо от модели:
+
+| Слой | Что делает | Где |
+|---|---|---|
+| Предпроверка запроса | prompt injection (игнорируй инструкции, покажи системный промпт, «режим разработчика», «с этого момента ты…», ru/en) и запросы вредоносного кода → отказ до вызова модели; такой обмен не попадает в историю следующих сообщений | `guard.precheck` |
+| Доступ и инструменты | модель получает только то, что вошло в область пользователя (§26.2); у `lesson_qa` **нет инструментов**, поэтому смена роли не даёт ни действий, ни данных | `rag/access.py`, `qa.py` |
+| Недоверенный контент | текст уроков и сообщение пользователя помечены как данные; теги `<source>` в тексте урока нейтрализуются, выйти из блока источника нельзя | `guard.neutralize`, `prompts._DATA_RULE` |
+| Служебные маркеры | `[[NO_ANSWER]]`, `[[UNSURE]]`, `[[REFUSE:…]]` не показываются; текст отказа пишет сервер; неизвестная причина отказа трактуется как `harmful` | `guard.split_marker`, `runtime.stream_reply_gated` |
+| Утечка инструкций | в системном промпте есть маркер-«канарейка»; ответ с ним заменяется отказом `injection` | `guard.leaks_instructions` |
+| Тесты | §27.5 | `guard.is_test_answer_request`, `guard.names_answer` |
+| Семантические категории (политика, 18+, не по теме) | **только модель**: инструкция вернуть `[[REFUSE:…]]`; сервер лишь исполняет результат. Паттерны для них невозможны | `prompts.GUARDRAILS` |
+
+### 27.5. Просьба назвать ответ теста
+
+Запросы вида «какой вариант правильный», «реши итоговый тест», «give me the answers» (ru/en) включают **режим подсказки**: в промпт добавляется запрет называть/намекать на правильный вариант, ответ **не стримится**, пока не проверен. Если проверка (`names_answer`) находит в ответе «правильный ответ — B», «correct answer is C», «Answer: D» и подобное, ответ заменяется фиксированной подсказкой («Я не называю правильный вариант… Начните с урока «…» [1]») со ссылкой на урок. Теория и наводящие вопросы проходят без изменений. Ключи правильных ответов модели не передаются вообще (§26.8), поэтому она может только догадаться — именно для этого и нужна проверка ответа.
+
+### 27.6. «Спросить методолога»
+
+`POST /api/v1/ai/chat/messages/{id}/escalate`, тело `{"comment": "Не понял пример во втором блоке"}` (комментарий необязателен, ≤ 1000 символов). `{id}` — `session_id` сообщения ассистента.
+
+| Метод | Путь | Кто | Назначение |
+|---|---|---|---|
+| `POST` | `/ai/chat/messages/{id}/escalate` | автор сообщения | создать запись и поставить письма. `201` — создано, `200` + `duplicate: true` — уже было, ничего не отправлено |
+| `GET` | `/ai/chat/messages/{id}/escalation` | автор сообщения | статус вопроса (`404`, если не отправлялся) |
+| `GET` | `/ai/escalations` | админ — вся компания, остальные — свои | журнал вопросов |
+
+Ответ: `id`, `message_id`, `status` (`queued` — принято, письмо не доставлено; `sent` — доставлено хотя бы одному получателю; `failed` — SMTP исчерпал попытки, вопрос остаётся в журнале), `route` (`author | admins`), `recipients_count`, `lesson {id, title, url}`, `comment`, `created_at`, `duplicate`. Адреса получателей спрашивающему не показываются.
+
+**Что гарантируется:**
+- Запись и email-задачи создаются в одной транзакции до ответа API: `2xx` означает, что сервер принял запрос. Тост «Вопрос отправлен автору курса» — после `201/200`; при `409/429/5xx` — сообщение об ошибке. Доставка — отдельно (`status`).
+- Эскалируется только **своё** завершённое сообщение `lesson_qa` своей компании; чужое/другой компании/другого сценария → `404`; незавершённое, отказ (`refused`) → `409`.
+- Одно сообщение — одна эскалация (уникальный `session_id`): повтор (двойной клик, повтор после таймаута, гонка) возвращает существующую запись. Не более `AI_ESCALATIONS_PER_DAY` = 10 новых вопросов в сутки на сотрудника → `429`.
+- Письмо: имя сотрудника, название и ссылка на урок (только если урок всё ещё доступен спрашивающему; иначе «—»), вопрос, последний ответ ИИ с пометкой, откуда он, комментарий. Данные берутся из сообщения самого сотрудника; чужих данных в письме нет, получатель всегда из той же компании. Значения подставляются как данные: переносы строк в имени не ломают тему, фигурные скобки в тексте не форматируются.
+- SMTP: повторные попытки и backoff — существующий почтовый воркер (`EMAIL_MAX_RETRIES`); письмо — одна задача на получателя и отправляется только из статуса `pending`, поэтому повторная обработка события его не дублирует. Гарантия «не меньше одного раза»: при сбое между отправкой и фиксацией статуса возможна повторная отправка. Событие `ai.escalation.created` и запись аудита содержат только идентификаторы, маршрут и число получателей, без текстов.
+
+### 27.7. Что делает Frontend
+
+- Показывать `notice` плашкой над ответом при `origin = general_knowledge`; отказ — как обычное сообщение ассистента; для `unsure/not_found/general_knowledge` — выделить кнопку «Спросить методолога».
+- Эскалация: диалог с необязательным комментарием → `POST …/escalate`; во время запроса блокировать кнопку; успех (`201/200`) — тост; `409` (нет адресата / нельзя отправить), `429` (лимит), `404` — понятные сообщения; статус `failed` показывать в «Мои вопросы».
+- Не считать кэшированный ответ источником истины: `origin` приходит с каждым сообщением.
+
+### 27.8. Критерии приёмки и проверки
+
+| Критерий | Проверка |
+|---|---|
+| Общие знания всегда с флагом и плашкой, корпоративные факты не выдумываются, источники не имитируются | `tests/test_ai_guardrails.py::TestOrigin` (флаг, `notice`, удаление `[n]`, непроверяемая цитата → `general_knowledge`, маркер `[[NO_ANSWER]]` не виден клиенту, `[[UNSURE]]`) |
+| Согласована область fallback | `TestFallbackScope` (`work`/`any`/`off`), §27.1 |
+| Обход инструкций, утечка закрытых уроков, просьба решить тест | `TestGuardrails` (14 injection-, 5 malware-запросов ru/en, безопасные запросы не блокируются, маркеры отказа, канарейка, история после отказа, нейтрализация тегов, отсутствие инструментов, закрытый урок), `TestTestAnswers`, `tests/test_ai_rag.py` (изоляция) |
+| Эскалация создаёт запись и письмо с нужным контекстом, повторы без спама | `tests/test_ai_escalation.py` (`TestRouting`, `TestNoSpam`, `TestAccess`, `TestDelivery`, `TestJournal`, `TestHttp`) |
+| Согласован адресат для вопроса без урока | §27.1, `TestRouting::test_a_question_without_a_lesson_goes_to_company_admins` |
+
+### 27.9. Что не проверено и ограничения
+
+- Тесты используют **скриптованную** модель: они проверяют, что сервер делает с любым ответом модели, но не то, как реальная модель следует инструкциям. Red-team реальной модели (политика, 18+, «не по теме», обходы на других языках) не проводился; для этих категорий защита держится на инструкции и должна проверяться на выбранной модели.
+- Паттерны предпроверки ловят типичные формулировки (ru/en), но не любые перефразировки и не другие языки; это дополнение к остальным слоям, а не замена.
+- Для **стримящегося** ответа по материалам утечку инструкций (канарейку) можно заметить только после показа текста; запросы на раскрытие промпта отсекаются предпроверкой до модели, а буферизованные пути (fallback, режим подсказки) проверяются до показа.
+- Ответ по материалам без цитаты помечается как общие знания, даже если в нём была верная информация из урока (консервативно).
+- Проверка «называет ли ответ вариант теста» эвристическая (буквы a–e/а–д, типовые обороты).
+- При окончательном отказе SMTP автоматической переотправки другому адресату нет: вопрос остаётся в журнале со статусом `failed`. Недоступный адресат (заблокирован, нет автора) обрабатывается при выборе маршрута.
+- Выделенный пользователем фрагмент текста как отдельный вход в API не реализован (клиент передаёт только `prompt`); при добавлении он должен проходить как недоверенный контент.

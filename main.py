@@ -40,6 +40,7 @@ from app.api.catalog_controller import CatalogController
 from app.api.ai_controller import AiController
 from app.api.notifications_controller import NotificationsController
 from app.api.offline_controller import OfflineController
+from app.api.calendar_controller import CalendarController
 from app.auth.jwt_auth import jwt_auth
 from app.infrastructure.config import get_settings
 from app.infrastructure.db.engine import dispose_engine
@@ -184,6 +185,7 @@ def create_app() -> Litestar:
             AiController,
             NotificationsController,
             OfflineController,
+            CalendarController,
             version_handler(settings),
         ],
     )

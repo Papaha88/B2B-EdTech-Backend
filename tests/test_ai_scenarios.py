@@ -70,9 +70,10 @@ class _SharedFactory:
 
 def _patch_db(monkeypatch, session) -> None:
     factory = _SharedFactory(session)
-    from app.ai import editor, runners, service, tools
+    from app.ai import editor, qa, runners, service, tools
+    from app.ai.rag import indexer
 
-    for module in (agent_module, editor, runners, service, tools):
+    for module in (agent_module, editor, indexer, qa, runners, service, tools):
         monkeypatch.setattr(module, "get_session_factory", lambda: factory)
 
 
@@ -93,14 +94,16 @@ class ScriptedClient:
             yield "done", StreamResult(content=reply, tool_calls=[], usage_tokens=5)
 
 
-def _settings() -> Settings:
-    return Settings(_env_file=None, ai_api_key=SecretStr("test-key"))
+def _settings(**overrides) -> Settings:
+    return Settings(
+        _env_file=None, ai_api_key=SecretStr("test-key"), ai_rag_min_score=0.05, **overrides
+    )
 
 
-async def _run(monkeypatch, session, *, user, ctx, prompt, replies):
+async def _run(monkeypatch, session, *, user, ctx, prompt, replies, client=None, **settings_overrides):
     _patch_db(monkeypatch, session)
-    client = ScriptedClient(replies)
-    settings = _settings()
+    client = client or ScriptedClient(replies)
+    settings = _settings(**settings_overrides)
     monkeypatch.setattr(agent_module, "get_settings", lambda: settings)
     monkeypatch.setattr(agent_module, "AIClient", lambda **kw: client)
 
@@ -630,51 +633,51 @@ class TestRecommend:
 
 
 class TestLessonQa:
-    async def test_open_lesson_in_prompt_and_other_lessons_via_scoped_tools(
+    """Q&A without a search index: the open lesson alone (see test_ai_rag.py for search)."""
+
+    async def test_open_lesson_is_the_cited_source_and_no_answer_keys_are_sent(
         self, monkeypatch, session, organization, admin
     ):
         emp = await _employee(session, organization)
-        other = await _employee(session, organization, "Other")
-        open_lesson, ov = await _lesson(session, organization, admin, title="Open one")
-        second, sv = await _lesson(
-            session, organization, admin, title="Second", texts=["<p>Second lesson says: wear helmets.</p>"]
-        )
-        hidden, hv = await _lesson(
-            session, organization, admin, title="Hidden", texts=["<p>Top secret payroll.</p>"]
-        )
-        await _assign(session, organization, admin, emp, open_lesson, ov)
-        await _assign(session, organization, admin, emp, second, sv)
-        await _assign(session, organization, admin, other, hidden, hv)
-
+        lesson, version = await _lesson(session, organization, admin, title="Open one")
+        await _assign(session, organization, admin, emp, lesson, version)
         ctx = await prepare_scenario(
             session, user=emp,
-            **_prep_kwargs(action_type=ActionType.LESSON_QA, prompt="what about helmets?", lesson_id=open_lesson.id),
+            **_prep_kwargs(action_type=ActionType.LESSON_QA, prompt="where are exits?", lesson_id=lesson.id),
         )
-        calls = [
-            {"tool_calls": [{"id": "1", "name": "get_my_lesson_text", "arguments": {"lesson_id": str(second.id)}}]},
-            {"tool_calls": [{"id": "2", "name": "get_my_lesson_text", "arguments": {"lesson_id": str(hidden.id)}}]},
-            {"tool_calls": [{"id": "3", "name": "delete_lesson", "arguments": {"lesson_id": str(second.id)}}]},
-            "Wear helmets.",
-        ]
         events, client = await _run(
-            monkeypatch, session, user=emp, ctx=ctx, prompt="what about helmets?", replies=calls
+            monkeypatch, session, user=emp, ctx=ctx, prompt="where are exits?",
+            replies=["Exits have green signs [1]."],
         )
         done = _done(events)
-        assert done["summary"] == "Wear helmets."
+        assert done["result"]["is_from_knowledge_base"] is True
+        (source,) = done["result"]["sources"]
+        assert source["lesson_id"] == str(lesson.id) and source["title"] == "Open one"
+        assert source["url"] == f"/lessons/{lesson.id}" and source["lesson_version"] == version.version_number
 
         system = client.calls[0]["messages"][0]["content"]
-        assert "Fire exits are marked" in system and "SECRET-QUESTION" not in system
-        names = [t["function"]["name"] for t in client.calls[0]["tools"]]
-        assert names == ["list_my_lessons", "get_my_lesson_text"]
+        assert "Fire exits are marked" in system
+        assert "correct_option_key" not in system and "correct" not in system.split("<sources>")[1]
+        assert client.calls[0]["tools"] == []  # no tools: the model only reads the sources
 
-        results = [r["result"] for r in _events(events, "tool_result")]
-        assert results[0]["success"] and "wear helmets" in results[0]["text"]
-        assert not results[1]["success"]  # another employee's lesson
-        assert not results[2]["success"] and "not available" in results[2]["error"]
-        assert "Top secret" not in json.dumps(results)
-        # the destructive tool name never reached the executor
-        still = await session.get(type(second), second.id)
-        assert still is not None
+    async def test_unprovided_citations_are_not_sources(
+        self, monkeypatch, session, organization, admin
+    ):
+        emp = await _employee(session, organization)
+        lesson, version = await _lesson(session, organization, admin)
+        await _assign(session, organization, admin, emp, lesson, version)
+        ctx = await prepare_scenario(
+            session, user=emp,
+            **_prep_kwargs(action_type=ActionType.LESSON_QA, prompt="exits?", lesson_id=lesson.id),
+        )
+        events, _ = await _run(
+            monkeypatch, session, user=emp, ctx=ctx, prompt="exits?",
+            replies=["See [7] and [2], also https://evil.example/fake [3]."],
+        )
+        result = _done(events)["result"]
+        # a citation the server did not provide is not a source; the answer is not "from the base"
+        assert result["is_from_knowledge_base"] is False and result["sources"] == []
+        assert result["origin"] == "general_knowledge"
 
     async def test_follow_up_replays_history(self, monkeypatch, session, organization, admin):
         emp = await _employee(session, organization)
@@ -686,7 +689,7 @@ class TestLessonQa:
         )
         events, _ = await _run(
             monkeypatch, session, user=emp, ctx=ctx, prompt="What is evacuation?",
-            replies=["Leaving a building in an organized way."],
+            replies=["Leaving a building in an organized way [1]."],
         )
         conversation_id = uuid.UUID(_done(events)["conversation_id"])
 
@@ -697,9 +700,11 @@ class TestLessonQa:
                 conversation_id=conversation_id,
             ),
         )
-        assert ctx.history == [("What is evacuation?", "Leaving a building in an organized way.")]
+        assert [(e.prompt, e.answer, e.lessons) for e in ctx.history] == [
+            ("What is evacuation?", "Leaving a building in an organized way [1].", [str(lesson.id)])
+        ]
         _, client = await _run(
-            monkeypatch, session, user=emp, ctx=ctx, prompt="Simpler please", replies=["Getting out."]
+            monkeypatch, session, user=emp, ctx=ctx, prompt="Simpler please", replies=["Getting out [1]."]
         )
         roles = [m["role"] for m in client.calls[0]["messages"]]
         assert roles == ["system", "user", "assistant", "user"]

@@ -23,9 +23,18 @@ from app.events.models import OutboxEvent
 from app.notifications.models import EmailTask, NotificationTemplate
 from app.audit.models import AuditRecord
 from app.reviews.models import LessonReview
-from app.ai.models import AiSession, AiActionLog, AiProposal
+from app.ai.models import (
+    AiActionLog,
+    AiChunk,
+    AiEscalation,
+    AiIndexState,
+    AiIndexTask,
+    AiProposal,
+    AiSession,
+)
 from app.notifications.in_app_models import Notification
 from app.achievements.models import AchievementAward
+from app.calendar.models import CalendarEvent, CalendarEventAttendee
 
 __all__ = [
     "Base",
@@ -57,6 +66,12 @@ __all__ = [
     "AiSession",
     "AiActionLog",
     "AiProposal",
+    "AiChunk",
+    "AiIndexState",
+    "AiIndexTask",
+    "AiEscalation",
     "Notification",
     "AchievementAward",
+    "CalendarEvent",
+    "CalendarEventAttendee",
 ]

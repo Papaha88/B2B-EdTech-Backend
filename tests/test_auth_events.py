@@ -89,7 +89,13 @@ class TestEventEnvelope:
             "ai.proposal.applied",
             "ai.proposal.rejected",
             "ai.practice.completed",
+            "ai.index.rebuild_requested",
+            "ai.escalation.created",
             "achievement.earned",
+            "calendar.event_created",
+            "calendar.event_updated",
+            "calendar.event_cancelled",
+            "calendar.rsvp_responded",
         }
         assert expected == EVENT_TYPES
 

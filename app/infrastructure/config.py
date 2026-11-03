@@ -141,6 +141,41 @@ class Settings(BaseSettings):
     ai_analytics_max_rows: int = 30  # lessons / laggards listed in the summary
     ai_learner_max_turns: int = 6  # tool-call turns for employee scenarios
 
+    # Knowledge-base search (RAG) over lesson content (docs/AGENTS.md §26).
+    # Qdrant holds only vectors + ids; text and access rules stay in PostgreSQL.
+    # Empty URL = search disabled (Q&A then uses the open lesson only).
+    qdrant_url: str = ""
+    qdrant_api_key: SecretStr = Field(default=SecretStr(""))
+    qdrant_collection: str = "lms_chunks"
+    # "auto" = OpenAI-compatible embeddings when AI_API_KEY is set, else the
+    # local lexical "hash" embedder (dev / offline; no semantic matching).
+    ai_embedding_provider: Literal["auto", "openai", "hash"] = "auto"
+    ai_embedding_model: str = "text-embedding-3-small"
+    ai_embedding_dim: int = 1536
+    ai_rag_chunk_tokens: int = 650  # target chunk size, 500-800
+    ai_rag_overlap_tokens: int = 100
+    ai_rag_top_k: int = 6  # chunks put into the prompt
+    ai_rag_max_sources: int = 4  # distinct lessons put into the prompt
+    ai_rag_min_score: float = 0.2
+    ai_rag_index_debounce_seconds: float = 3.0  # coalesce bursts of lesson edits
+    # Where a source link points in the web client; {lesson_id} is substituted.
+    ai_source_url_template: str = "/lessons/{lesson_id}"
+    # When the company's materials have no answer: what the assistant may still answer
+    # from general knowledge (always flagged, never as a company fact).
+    #   work = work/learning topics only; any = any harmless topic; off = never.
+    ai_general_knowledge_scope: Literal["work", "any", "off"] = "work"
+    # "Ask the methodologist" escalations (docs/AGENTS.md §27)
+    ai_escalations_per_day: int = 10  # per employee
+    ai_escalation_max_admins: int = 3  # fallback recipients when there is no usable author
+
+    # Corporate calendar (docs/AGENTS.md §24)
+    calendar_max_attendees: int = 200  # per meeting, organizer included
+    calendar_max_range_days: int = 100  # widest window of GET /calendar/events
+    calendar_free_busy_max_users: int = 50
+    calendar_free_busy_max_range_days: int = 62
+    # Study-slot length when the lesson has no duration yet.
+    calendar_default_study_slot_minutes: int = 15
+
     # Rate limiting (auth endpoints), attempts per window
     rate_limit_attempts: int = 10
     rate_limit_window_seconds: int = 60

@@ -389,33 +389,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
-# Read-only tools for employee scenarios (lesson Q&A). They only ever see the
-# calling employee's own assignments — the actor id comes from the session, not
-# from the model.
-LEARNER_TOOL_DEFINITIONS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "list_my_lessons",
-            "description": "List the lessons assigned to the current employee: id, title, assignment status, deadline and progress.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_my_lesson_text",
-            "description": "Get the readable text of one of the employee's assigned lessons (text, definitions, video links; tests are not included).",
-            "parameters": {
-                "type": "object",
-                "properties": {"lesson_id": {"type": "string", "description": "Lesson ID from list_my_lessons"}},
-                "required": ["lesson_id"],
-            },
-        },
-    },
-]
-
-
 def tool_names(definitions: list[dict[str, Any]]) -> frozenset[str]:
     return frozenset(d["function"]["name"] for d in definitions)
 
@@ -1030,40 +1003,6 @@ async def _get_review_summary(session, args, *, organization_id, actor_id):
     return _ok(**summary)
 
 
-# --- Employee tool handlers ---
-
-async def _list_my_lessons(session, args, *, organization_id, actor_id):
-    from datetime import datetime, timezone
-
-    from app.ai.learner import list_assigned_lessons
-
-    now = datetime.now(timezone.utc)
-    items = await list_assigned_lessons(
-        session, organization_id=organization_id, employee_id=actor_id
-    )
-    return _ok(lessons=[i.as_dict(now) for i in items])
-
-
-async def _get_my_lesson_text(session, args, *, organization_id, actor_id):
-    from app.ai.learner import get_assigned_lesson, lesson_version_text
-    from app.infrastructure.config import get_settings
-
-    lesson_id = _uuid_arg(args, "lesson_id")
-    if lesson_id is None:
-        return _err("lesson_id is required")
-    assigned = await get_assigned_lesson(
-        session, organization_id=organization_id, employee_id=actor_id, lesson_id=lesson_id
-    )
-    if assigned is None:
-        return _err("Lesson not found among your assigned lessons")
-    text = await lesson_version_text(
-        session,
-        version_id=assigned.version_id,
-        max_chars=get_settings().ai_lesson_context_max_chars,
-    )
-    return _ok(lesson_id=str(lesson_id), title=assigned.title, text=text)
-
-
 # --- Registry ---
 
 _TOOL_HANDLERS = {
@@ -1091,6 +1030,4 @@ _TOOL_HANDLERS = {
     "list_lesson_versions": _list_lesson_versions,
     "get_lesson_version": _get_lesson_version,
     "get_review_summary": _get_review_summary,
-    "list_my_lessons": _list_my_lessons,
-    "get_my_lesson_text": _get_my_lesson_text,
 }

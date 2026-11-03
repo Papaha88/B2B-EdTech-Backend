@@ -100,6 +100,7 @@ app/
   analytics/           # dashboards, leaderboard, CSV report, ClickHouse
   events/              # transactional outbox, Kafka publisher
   notifications/       # email tasks, SMTP, editable templates
+  calendar/            # corporate calendar: meetings, study slots, RSVP, Free/Busy
   subscriptions/       # plans (Free, Starter, Team)
   audit/               # AuditRecord, request_id correlation
   infrastructure/      # config, db engine, workers
@@ -138,7 +139,11 @@ app/
 - Сотрудник: `lesson_qa` (вопросы по назначенным урокам), `lesson_summary` (TL;DR в 5–7 пунктах), `practice` («проверь меня»: три вопроса по очереди), `recommend` («что поучить дальше» — только из назначенных незавершённых).
 - Администратор: `improve_text` / `shorten_text` / `generate_block` (`block_type`: `text`, `question_single`, `definition_card`) — результат приходит как предложение (`proposal`) и применяется только после `POST /ai/proposals/{id}/apply`; `analytics_qa` — ответы по текстовой сводке; `agent` — свободный агент с инструментами.
 
-Полный контракт для FE и BE, права и границы MVP: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 21.
+Ответы `lesson_qa` строятся по базе знаний уроков (векторный поиск в Qdrant, права проверяются в PostgreSQL до промпта) и возвращают `is_from_knowledge_base` и проверенные `sources`. Для работы поиска задайте `QDRANT_URL` и один раз вызовите `POST /api/v1/ai/index/rebuild` (admin).
+
+Полный контракт для FE и BE, права и границы MVP: [`docs/AGENTS.md`](docs/AGENTS.md), разделы 21, 26 и 27.
+
+Если ответа нет в материалах, ассистент отвечает из общих знаний (по умолчанию только по рабочим/учебным темам; `AI_GENERAL_KNOWLEDGE_SCOPE`) и помечает такой ответ (`is_from_knowledge_base: false`, `notice`). Под ответом можно нажать «Спросить методолога» — `POST /api/v1/ai/chat/messages/{id}/escalate` создаёт запись в журнале и письмо автору урока или администраторам.
 
 ## Веб-клиент и офлайн-режим (серверная часть)
 
@@ -147,6 +152,10 @@ app/
 ### Офлайн-пакеты уроков
 
 `GET /api/v1/offline/lessons` — манифест открытых назначений сотрудника (версия пакета, размеры, ограничения); `GET /api/v1/offline/lessons/{assignment_id}` — пакет урока: блоки без ключей правильных ответов и список ресурсов (изображения с размером и SHA-256; внешние видео помечены `offline_available: false`). Режим скачивания, матрица типов контента и статус «Доступно офлайн»: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 23.
+
+## Корпоративный календарь
+
+`GET/POST /api/v1/calendar/events`, `PATCH/DELETE /calendar/events/{id}`, `POST /calendar/events/{id}/rsvp`, `POST /calendar/free-busy`, `GET /calendar/lessons` (панель назначенных уроков), `GET /calendar/people` (поиск коллег). Внутренние встречи, учебные слоты (длительность из урока), дедлайны назначений как All-Day, RSVP, приглашения по SMTP; Free/Busy отдаёт только занятые интервалы своей компании. Синхронизация с Google Calendar — следующий этап. Контракт, приватность, допущения и открытые вопросы: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 24.
 
 ## Департаменты (древовидные)
 
