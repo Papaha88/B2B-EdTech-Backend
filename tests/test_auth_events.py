@@ -76,6 +76,7 @@ class TestEventEnvelope:
             "workspace.invited",
             "workspace.deleted",
             "assignment.created",
+            "assignment.revoked",
             "attempt.started",
             "attempt.answer_submitted",
             "attempt.completed",
@@ -84,6 +85,17 @@ class TestEventEnvelope:
             "lesson.review_submitted",
             "ai.session.started",
             "ai.session.completed",
+            "ai.proposal.created",
+            "ai.proposal.applied",
+            "ai.proposal.rejected",
+            "ai.practice.completed",
+            "ai.index.rebuild_requested",
+            "ai.escalation.created",
+            "achievement.earned",
+            "calendar.event_created",
+            "calendar.event_updated",
+            "calendar.event_cancelled",
+            "calendar.rsvp_responded",
         }
         assert expected == EVENT_TYPES
 

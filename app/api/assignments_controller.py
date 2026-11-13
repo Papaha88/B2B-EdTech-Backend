@@ -26,6 +26,7 @@ from app.assignments.service import (
     create_assignments,
     get_assignment,
     list_assignments,
+    revoke_assignment,
 )
 from app.attempts.service import (
     complete_attempt,
@@ -143,6 +144,23 @@ class AssignmentsController(Controller):
             from app.api.errors import AuthorizationError
             raise AuthorizationError("Use the scoped assignments list")
         assignment = await get_assignment(session, organization_id=user.organization_id, assignment_id=assignment_id, employee_id=employee_filter)
+        return AssignmentResponse.model_validate(assignment, from_attributes=True)
+
+    @post("/{assignment_id:uuid}/revoke")
+    async def revoke(
+        self,
+        session: AsyncSession,
+        assignment_id: uuid.UUID,
+        user: User,
+    ) -> AssignmentResponse:
+        """Revoke (unassign) a lesson from an employee. Admin only."""
+        await require_admin(user, session)
+        assignment = await revoke_assignment(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            assignment_id=assignment_id,
+        )
         return AssignmentResponse.model_validate(assignment, from_attributes=True)
 
     @post("/{assignment_id:uuid}/attempts")

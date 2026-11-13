@@ -20,8 +20,14 @@ services:
       - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
       - AI_API_KEY=${AI_API_KEY:-}
       - AI_BASE_URL=${AI_BASE_URL:-https://api.a6api.com/v1}
-      - AI_MODEL=${AI_MODEL:-glm-5.3}
+      - AI_MODEL=${AI_MODEL:-gpt-6-luna}
+      - AI_AVAILABLE_MODELS=${AI_AVAILABLE_MODELS:-gpt-6-luna,glm-5.3}
       - LESSON_IMAGE_STORAGE_PATH=/data/lesson-images
+      - APP_VERSION=${APP_VERSION:-dev}
+      - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
+      - MIN_CLIENT_VERSION=${MIN_CLIENT_VERSION:-}
+      - STATIC_DIR=${STATIC_DIR:-}
+      - HTTPS_REDIRECT=${HTTPS_REDIRECT:-false}
     volumes:
       - lesson_images:/data/lesson-images
     depends_on:
@@ -57,6 +63,9 @@ services:
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_SENDER_EMAIL=${SMTP_USER:-}
       - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
+      - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
+      - AI_API_KEY=${AI_API_KEY:-}
+      - AI_BASE_URL=${AI_BASE_URL:-https://api.a6api.com/v1}
     depends_on:
       postgres:
         condition: service_healthy
@@ -140,7 +149,16 @@ services:
         soft: 262144
         hard: 262144
 
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
 volumes:
+  qdrant_data:
   lesson_images:
   postgres_data:
   redis_data:

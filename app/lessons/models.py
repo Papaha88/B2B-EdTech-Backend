@@ -83,7 +83,7 @@ class LessonVersion(UUIDPrimaryKeyMixin, Base):
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
     draft_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(
-        Enum("draft", "published", name="lesson_version_status"),
+        Enum("draft", "published", "archived", name="lesson_version_status"),
         default="draft",
         nullable=False,
     )

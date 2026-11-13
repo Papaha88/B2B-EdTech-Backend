@@ -335,6 +335,82 @@ async def create_assignments(
     return created
 
 
+async def revoke_assignment(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    assignment_id: uuid.UUID,
+) -> Assignment:
+    """Revoke (unassign) a lesson assignment from an employee.
+
+    Only assignments not yet completed can be revoked. The attempt (if any)
+    is marked abandoned. Event ``assignment.revoked`` notifies the employee
+    through the in-app notification consumer.
+    """
+    assignment = await session.get(Assignment, assignment_id)
+    if assignment is None or assignment.organization_id != organization_id:
+        raise NotFoundError("Assignment not found")
+
+    if assignment.status == "completed":
+        raise ValidationError(
+            "A completed assignment cannot be revoked",
+            errors=[{"field": "assignment_id", "code": "ASSIGNMENT_COMPLETED"}],
+        )
+    if assignment.status == "revoked":
+        return assignment  # idempotent
+
+    # Mark the active attempt as abandoned (if any)
+    from app.assignments.models import Attempt
+
+    attempt_result = await session.execute(
+        select(Attempt).where(
+            Attempt.assignment_id == assignment_id,
+            Attempt.status == "in_progress",
+        )
+    )
+    attempt = attempt_result.scalar_one_or_none()
+    if attempt is not None:
+        from app.infrastructure.db.base import utcnow
+
+        attempt.status = "abandoned"
+        attempt.completed_at = utcnow()
+
+    prior_status = assignment.status
+    assignment.status = "revoked"
+
+    from app.audit.service import record_action
+    from app.lessons.models import Lesson
+
+    lesson = await session.get(Lesson, assignment.lesson_id)
+
+    await record_action(
+        session,
+        organization_id=organization_id,
+        actor_id=actor_id,
+        action="assignment.revoked",
+        target_type="assignment",
+        target_id=assignment_id,
+        workspace_id=lesson.workspace_id if lesson else None,
+        changes={"status": {"before": prior_status, "after": "revoked"}, "employee_id": str(assignment.employee_id)},
+    )
+    await emit_event(
+        session,
+        event_type="assignment.revoked",
+        aggregate_type="assignment",
+        aggregate_id=assignment.id,
+        actor_id=actor_id,
+        organization_id=organization_id,
+        workspace_id=lesson.workspace_id if lesson else None,
+        payload={
+            "lesson_id": str(assignment.lesson_id),
+            "employee_id": str(assignment.employee_id),
+        },
+    )
+    await session.flush()
+    return assignment
+
+
 async def list_assignments(
     session: AsyncSession,
     *,

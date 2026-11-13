@@ -8,6 +8,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
+from app.ai.scenarios import ActionType, GeneratedBlockType
+
 PASSWORD_MIN = 8
 
 
@@ -170,6 +172,35 @@ class PaginatedUsers(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class AchievementLevelResponse(BaseModel):
+    level: int
+    title: str
+    target: int
+    progress: int
+    progress_percent: int
+    achieved: bool
+
+
+class AchievementProgressResponse(BaseModel):
+    id: str
+    title: str
+    description: str
+    current_value: int
+    current_rank: int | None
+    unit: str
+    earned_levels: int
+    current_level: int
+    next_level: int | None
+    levels: list[AchievementLevelResponse]
+
+
+class EmployeeAchievementsResponse(BaseModel):
+    employee_id: uuid.UUID
+    earned_levels: int
+    total_levels: int
+    achievements: list[AchievementProgressResponse]
 
 
 class CsvImportJobResponse(BaseModel):
@@ -422,7 +453,42 @@ class PaginatedMyReviews(BaseModel):
 
 
 class AiExecuteRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=10000)
+    # What to do (see docs/AGENTS.md §21). Defaults to the free-form admin agent.
+    action_type: ActionType = ActionType.AGENT
+    # Required or optional depending on action_type (GET /ai/scenarios).
+    prompt: str | None = Field(default=None, max_length=10000)
+    # Optional; must be one of GET /ai/models. Admins only.
+    model: str | None = Field(default=None, max_length=64)
+    lesson_id: uuid.UUID | None = None
+    block_id: uuid.UUID | None = None
+    # generate_block only: which block to produce.
+    block_type: GeneratedBlockType | None = None
+    # Continue an earlier conversation (lesson_qa, analytics_qa, practice).
+    conversation_id: uuid.UUID | None = None
+
+    @field_validator("prompt")
+    @classmethod
+    def _blank_prompt_is_none(cls, v: str | None) -> str | None:
+        return v if v is not None and v.strip() else None
+
+
+class AiModelInfo(BaseModel):
+    id: str
+    # Subset of: text, documents, images
+    capabilities: list[str]
+
+
+class AiAttachmentLimits(BaseModel):
+    max_files: int
+    max_file_size_bytes: int
+    image_extensions: list[str]
+    document_extensions: list[str]
+
+
+class AiModelsResponse(BaseModel):
+    default: str
+    models: list[AiModelInfo]
+    attachments: AiAttachmentLimits
 
 
 class AiActionLogResponse(BaseModel):
@@ -438,6 +504,9 @@ class AiSessionResponse(BaseModel):
     id: str
     status: str
     model: str
+    action_type: str
+    conversation_id: str | None
+    lesson_id: str | None
     prompt: str
     turns: int
     total_tokens: int
@@ -451,6 +520,9 @@ class AiSessionDetailResponse(BaseModel):
     id: str
     status: str
     model: str
+    action_type: str
+    conversation_id: str | None
+    lesson_id: str | None
     prompt: str
     turns: int
     total_tokens: int
@@ -466,6 +538,72 @@ class PaginatedAiSessions(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class AiScenarioInfo(BaseModel):
+    action_type: str
+    audience: Literal["admin", "any"]
+    required: list[str]
+    optional: list[str]
+    attachments: bool
+    conversational: bool
+
+
+class AiScenariosResponse(BaseModel):
+    scenarios: list[AiScenarioInfo]
+    # Values of ``block_type`` accepted by generate_block.
+    generated_block_types: list[str]
+
+
+class AiProposalResponse(BaseModel):
+    proposal_id: str
+    session_id: str
+    lesson_id: str
+    action_type: str
+    operation: Literal["replace_block", "add_block"]
+    block_id: str | None
+    block_type: str
+    before: dict[str, Any] | None
+    payload: dict[str, Any]
+    status: Literal["pending", "applied", "rejected"]
+    created_at: str | None
+    resolved_at: str | None
+
+
+class AiAppliedBlock(BaseModel):
+    id: str
+    type: str
+    position: int
+
+
+class AiProposalApplyResponse(BaseModel):
+    proposal: AiProposalResponse
+    block: AiAppliedBlock
+    draft_revision: int | None
+
+
+# --- In-app notifications ---
+
+
+class NotificationResponse(BaseModel):
+    id: str
+    type: str
+    title: str
+    body: str
+    data: dict[str, Any]
+    read_at: str | None
+    created_at: str | None
+
+
+class PaginatedNotifications(BaseModel):
+    items: list[NotificationResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class UnreadCountResponse(BaseModel):
+    unread: int
 
 
 # --- Assignments / attempts ---
@@ -616,3 +754,160 @@ class SubscriptionResponse(BaseModel):
     max_employees: int | None
     started_at: str
     expires_at: str | None
+
+
+# --- Offline lesson packages ---
+
+
+class OfflineManifestItem(BaseModel):
+    assignment_id: str
+    lesson_id: str
+    lesson_version_id: str
+    title: str
+    description: str | None
+    status: str
+    is_required: bool
+    due_at: str | None
+    # Changes only when the downloadable content changes; compare with the stored copy.
+    package_version: str
+    package_url: str
+    blocks_count: int
+    resources_count: int
+    downloadable_resources_count: int
+    # Subset of: external_video, missing_resource
+    limitations: list[str]
+    json_bytes: int
+    resources_bytes: int
+    total_bytes: int
+
+
+class OfflineManifestResponse(BaseModel):
+    items: list[OfflineManifestItem]
+    total: int
+    limit: int
+    offset: int
+    generated_at: str
+
+
+class OfflineResource(BaseModel):
+    resource_id: str
+    block_id: str
+    kind: Literal["image", "external_video"]
+    url: str | None
+    mime_type: str | None
+    size_bytes: int | None
+    checksum_sha256: str | None
+    provider: str | None
+    offline_available: bool
+    reason: Literal["external_provider", "missing"] | None
+
+
+class OfflineBlock(BaseModel):
+    id: str
+    type: str
+    position: int
+    payload: dict[str, Any]
+
+
+class OfflineAssignment(BaseModel):
+    id: str
+    status: str
+    is_required: bool
+    due_at: str | None
+
+
+class OfflineLesson(BaseModel):
+    id: str
+    title: str
+    description: str | None
+    tags: list[str]
+    duration_seconds: int | None
+    retry_on_incorrect: bool
+
+
+class OfflineVersion(BaseModel):
+    id: str
+    version_number: int
+    published_at: str | None
+
+
+class OfflinePackageResponse(BaseModel):
+    package_version: str
+    generated_at: str
+    assignment: OfflineAssignment
+    lesson: OfflineLesson
+    version: OfflineVersion
+    blocks: list[OfflineBlock]
+    resources: list[OfflineResource]
+    limitations: list[str]
+    json_bytes: int
+    resources_bytes: int
+    total_bytes: int
+
+
+# --- AI knowledge-base index ---
+
+
+class AiIndexStatusResponse(BaseModel):
+    enabled: bool
+    embedding: str
+    lessons: int
+    versions_indexed: int
+    chunks: int
+    tasks_pending: int
+    tasks_failed: int
+
+
+class AiIndexRebuildResponse(BaseModel):
+    enqueued: int
+
+
+# --- "Ask the methodologist" ---
+
+
+class AiEscalateRequest(BaseModel):
+    # What the employee did not understand; optional.
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class AiEscalationLesson(BaseModel):
+    id: str
+    title: str | None
+    url: str
+
+
+class AiEscalationResponse(BaseModel):
+    id: str
+    message_id: str
+    # queued = accepted, mail not delivered yet; sent = delivered to at least one
+    # recipient; failed = SMTP gave up (the question stays in the journal).
+    status: Literal["queued", "sent", "failed"]
+    route: Literal["author", "admins"]
+    recipients_count: int
+    lesson: AiEscalationLesson | None
+    comment: str | None
+    created_at: str | None
+    # True when this message had already been sent: nothing new was queued.
+    duplicate: bool
+
+
+class AiEscalationJournalItem(BaseModel):
+    id: str
+    message_id: str
+    requester: str
+    status: Literal["queued", "sent", "failed"]
+    route: Literal["author", "admins"]
+    recipients_count: int
+    lesson: AiEscalationLesson | None
+    question: str
+    ai_answer: str
+    origin: str | None
+    comment: str | None
+    created_at: str | None
+
+
+class PaginatedAiEscalations(BaseModel):
+    items: list[AiEscalationJournalItem]
+    total: int
+    limit: int
+    offset: int

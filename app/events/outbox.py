@@ -41,9 +41,11 @@ EVENT_TYPES = {
     "user.role_revoked",
 
     "assignment.created",
+    "assignment.revoked",
     "attempt.started",
     "attempt.answer_submitted",
     "attempt.completed",
+    "achievement.earned",
     "notification.requested",
     "subscription.viewed",
     "workspace.created",
@@ -54,6 +56,16 @@ EVENT_TYPES = {
     "lesson.review_submitted",
     "ai.session.started",
     "ai.session.completed",
+    "ai.proposal.created",
+    "ai.proposal.applied",
+    "ai.proposal.rejected",
+    "ai.practice.completed",
+    "ai.index.rebuild_requested",
+    "ai.escalation.created",
+    "calendar.event_created",
+    "calendar.event_updated",
+    "calendar.event_cancelled",
+    "calendar.rsvp_responded",
 }
 
 
@@ -87,4 +99,16 @@ async def emit_event(
         payload=payload or {},
     )
     session.add(event)
+    if event_type.startswith(("lesson.", "assignment.")):
+        # Same transaction as the change: the knowledge-base index must follow it.
+        from app.ai.rag.indexer import maybe_enqueue_for_event
+
+        await maybe_enqueue_for_event(
+            session,
+            event_type=event_type,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            organization_id=organization_id,
+            payload=payload or {},
+        )
     return event

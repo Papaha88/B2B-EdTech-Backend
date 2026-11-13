@@ -44,7 +44,7 @@ class Assignment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     is_required: Mapped[bool] = mapped_column(nullable=False, default=False)
     status: Mapped[str] = mapped_column(
-        Enum("assigned", "in_progress", "completed", "expired", name="assignment_status"),
+        Enum("assigned", "in_progress", "completed", "expired", "revoked", name="assignment_status"),
         default="assigned",
         nullable=False,
         index=True,

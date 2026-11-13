@@ -128,6 +128,23 @@ async def csv_import_worker_loop() -> None:
             await asyncio.sleep(settings.worker_poll_interval)
 
 
+async def ai_index_worker_loop() -> None:
+    """Keep the AI knowledge-base index in step with lessons and assignments."""
+    from app.ai.rag.indexer import process_index_tasks
+    from app.ai.rag.store import rag_enabled
+
+    settings = get_settings()
+    while True:
+        handled = 0
+        try:
+            if rag_enabled():
+                handled = await process_index_tasks()
+        except Exception:  # noqa: BLE001
+            logger.exception("AI index worker iteration failed")
+        if handled == 0:
+            await asyncio.sleep(settings.worker_poll_interval)
+
+
 async def analytics_consumer_loop() -> None:
     """Consume domain events from Kafka and batch-insert into ClickHouse."""
     settings = get_settings()
@@ -207,10 +224,16 @@ async def _wait_for_schema() -> None:
 async def run_workers() -> None:
     """Run all background workers concurrently."""
     await _wait_for_schema()
+    from app.notifications.consumer import in_app_notifications_consumer_loop
+    from app.notifications.cleanup import notification_cleanup_loop
+
     await asyncio.gather(
         outbox_publisher_loop(),
         email_worker_loop(),
         notifications_consumer_loop(),
         csv_import_worker_loop(),
         analytics_consumer_loop(),
+        ai_index_worker_loop(),
+        in_app_notifications_consumer_loop(),
+        notification_cleanup_loop(),
     )

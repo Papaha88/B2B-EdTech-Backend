@@ -55,6 +55,7 @@ jwt_auth = JWTAuth[AuthContext](
         "/api/v1/auth/refresh",
         "/api/v1/plans",
         "/api/v1/health",
+        "/api/v1/version",
         # OpenAPI docs (schema/swagger/redoc/elements) contain no business
         # data and must be reachable without a token.
         "/api/v1/schema",

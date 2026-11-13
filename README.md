@@ -96,9 +96,11 @@ app/
   lessons/             # lessons, versions, blocks, MDX validation, image storage
   assignments/         # assignment lifecycle (employee / department)
   attempts/            # player, answers, progress and scoring
+  achievements/        # employee achievements and level progress
   analytics/           # dashboards, leaderboard, CSV report, ClickHouse
   events/              # transactional outbox, Kafka publisher
   notifications/       # email tasks, SMTP, editable templates
+  calendar/            # corporate calendar: meetings, study slots, RSVP, Free/Busy
   subscriptions/       # plans (Free, Starter, Team)
   audit/               # AuditRecord, request_id correlation
   infrastructure/      # config, db engine, workers
@@ -112,6 +114,48 @@ app/
 - **Сервер — источник истины**: порядок блоков, правильность ответов, progress, score и completion рассчитываются только на сервере; `correct_option_key` никогда не отдаётся клиенту.
 - **Идемпотентность**: повторный ответ с тем же `idempotency_key` не дублирует результат; повторный CSV-импорт не создаёт дубликаты сотрудников.
 - **Audit log**: неизменяемый журнал бизнес-действий с tenant и department scope.
+
+## Достижения сотрудников
+
+`GET /api/v1/achievements/me` возвращает достижения текущего сотрудника: общий
+прогресс, заработанные уровни и все уровни каждой ачивки. Для каждого уровня
+указаны цель, текущий прогресс, процент выполнения и статус `achieved`, поэтому
+клиент может показать как уже выполненные, так и ожидающие уровни. В список
+входят первый урок, этапы за 5/10/25/50/75 уроков, серии занятий в течение
+3/7/30 дней, идеальные результаты (5/20), средний балл 90%, завершение урока
+в день назначения, обязательные назначения и места в рейтинге организации.
+Также есть бонус за завершённый урок после незавершённой попытки. Серия —
+максимум последовательных календарных дней по UTC; рейтинг использует тот же
+порядок сортировки, что и рейтинг организации. Когда сотрудник впервые
+получает уровень, после завершения урока он получает уведомление в приложении;
+повторная обработка события не создаёт повторных уведомлений. Выдача уровня
+фиксируется audit-записью `achievement.earned` и одноимённым доменным событием
+в transactional outbox; уведомление создаётся из этого события.
+
+## AI-ассистент
+
+`POST /api/v1/ai/execute` (SSE) выбирает сценарий параметром `action_type`; `GET /api/v1/ai/scenarios` отдаёт список доступных вызывающему сценариев и нужных им полей.
+
+- Сотрудник: `lesson_qa` (вопросы по назначенным урокам), `lesson_summary` (TL;DR в 5–7 пунктах), `practice` («проверь меня»: три вопроса по очереди), `recommend` («что поучить дальше» — только из назначенных незавершённых).
+- Администратор: `improve_text` / `shorten_text` / `generate_block` (`block_type`: `text`, `question_single`, `definition_card`) — результат приходит как предложение (`proposal`) и применяется только после `POST /ai/proposals/{id}/apply`; `analytics_qa` — ответы по текстовой сводке; `agent` — свободный агент с инструментами.
+
+Ответы `lesson_qa` строятся по базе знаний уроков (векторный поиск в Qdrant, права проверяются в PostgreSQL до промпта) и возвращают `is_from_knowledge_base` и проверенные `sources`. Для работы поиска задайте `QDRANT_URL` и один раз вызовите `POST /api/v1/ai/index/rebuild` (admin).
+
+Полный контракт для FE и BE, права и границы MVP: [`docs/AGENTS.md`](docs/AGENTS.md), разделы 21, 26 и 27.
+
+Если ответа нет в материалах, ассистент отвечает из общих знаний (по умолчанию только по рабочим/учебным темам; `AI_GENERAL_KNOWLEDGE_SCOPE`) и помечает такой ответ (`is_from_knowledge_base: false`, `notice`). Под ответом можно нажать «Спросить методолога» — `POST /api/v1/ai/chat/messages/{id}/escalate` создаёт запись в журнале и письмо автору урока или администраторам.
+
+## Веб-клиент и офлайн-режим (серверная часть)
+
+Если задан `STATIC_DIR`, API раздаёт собранный PWA с того же origin: `index.html`, `sw.js` и манифест всегда ревалидируются, `assets/*` — immutable, отсутствующий файл — JSON 404 (не HTML). Ответы API — `no-store`. `GET /api/v1/version` и заголовок `X-App-Version` сообщают версию; клиент шлёт `X-Client-Version`, при `MIN_CLIENT_VERSION` старая сборка получает `426 CLIENT_OUTDATED`. HSTS и редирект на HTTPS настраиваются `HSTS_MAX_AGE_SECONDS` и `HTTPS_REDIRECT`. Контракт и порядок выкладки: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 22.
+
+### Офлайн-пакеты уроков
+
+`GET /api/v1/offline/lessons` — манифест открытых назначений сотрудника (версия пакета, размеры, ограничения); `GET /api/v1/offline/lessons/{assignment_id}` — пакет урока: блоки без ключей правильных ответов и список ресурсов (изображения с размером и SHA-256; внешние видео помечены `offline_available: false`). Режим скачивания, матрица типов контента и статус «Доступно офлайн»: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 23.
+
+## Корпоративный календарь
+
+`GET/POST /api/v1/calendar/events`, `PATCH/DELETE /calendar/events/{id}`, `POST /calendar/events/{id}/rsvp`, `POST /calendar/free-busy`, `GET /calendar/lessons` (панель назначенных уроков), `GET /calendar/people` (поиск коллег). Внутренние встречи, учебные слоты (длительность из урока), дедлайны назначений как All-Day, RSVP, приглашения по SMTP; Free/Busy отдаёт только занятые интервалы своей компании. Синхронизация с Google Calendar — следующий этап. Контракт, приватность, допущения и открытые вопросы: [`docs/AGENTS.md`](docs/AGENTS.md), раздел 24.
 
 ## Департаменты (древовидные)
 
