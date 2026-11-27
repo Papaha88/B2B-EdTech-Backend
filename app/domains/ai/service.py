@@ -1,0 +1,269 @@
+"""Conversations, messages with attachments and run lifecycle (API side)."""
+
+import uuid
+from dataclasses import dataclass
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.core.audit import record_action
+from app.core.errors import AppError, ConflictError, NotFoundError, ValidationError, field_error
+from app.core.events import emit_event
+from app.core.permissions import CurrentUser
+from app.db.base import AI_ACTIVE_RUN_STATUSES, AIAttachmentKind, AIMessageRole, AIRunStatus, utcnow
+from app.db.models import AIAttachment, AIConversation, AIMessage, AIRun
+from app.domains.ai import attachments as files
+from app.domains.ai.catalog import get_catalog
+from app.domains.ai.runtime import add_message, close_dangling_tool_calls
+
+DEFAULT_TITLE = "Новый диалог"
+
+
+class AINotConfiguredError(AppError):
+    status_code = 503
+    code = "AI_NOT_CONFIGURED"
+    title = "AI agent is not configured"
+
+
+@dataclass(slots=True)
+class Upload:
+    filename: str
+    content: bytes
+
+
+async def get_conversation(
+    session: AsyncSession, user: CurrentUser, conversation_id: uuid.UUID
+) -> AIConversation:
+    conversation = await session.scalar(
+        select(AIConversation).where(
+            AIConversation.id == conversation_id,
+            AIConversation.organization_id == user.organization_id,
+            AIConversation.user_id == user.id,
+        )
+    )
+    if conversation is None:
+        raise NotFoundError("Conversation not found")
+    return conversation
+
+
+async def get_run(
+    session: AsyncSession, user: CurrentUser, run_id: uuid.UUID, *, lock: bool = False
+) -> AIRun:
+    stmt = select(AIRun).where(
+        AIRun.id == run_id, AIRun.organization_id == user.organization_id, AIRun.user_id == user.id
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    run = await session.scalar(stmt)
+    if run is None:
+        raise NotFoundError("Run not found")
+    return run
+
+
+async def active_run(session: AsyncSession, conversation_id: uuid.UUID) -> AIRun | None:
+    return await session.scalar(
+        select(AIRun).where(
+            AIRun.conversation_id == conversation_id, AIRun.status.in_(AI_ACTIVE_RUN_STATUSES)
+        )
+    )
+
+
+async def create_conversation(
+    session: AsyncSession, user: CurrentUser, title: str | None, model: str | None
+) -> AIConversation:
+    spec = get_catalog().get(model)
+    conversation = AIConversation(
+        id=uuid.uuid4(),
+        organization_id=user.organization_id,
+        user_id=user.id,
+        title=(title or "").strip()[:255] or DEFAULT_TITLE,
+        model=spec.id,
+    )
+    session.add(conversation)
+    await session.flush()
+    return conversation
+
+
+async def _prepare_uploads(
+    session: AsyncSession,
+    user: CurrentUser,
+    conversation: AIConversation,
+    uploads: list[Upload],
+    model_id: str,
+) -> list[AIAttachment]:
+    settings = get_settings()
+    model = get_catalog().get(model_id)
+    if len(uploads) > settings.ai_max_files_per_message:
+        raise ValidationError(
+            "Too many files",
+            errors=[
+                field_error("files", "TOO_MANY_FILES", f"At most {settings.ai_max_files_per_message} files")
+            ],
+        )
+    if sum(len(u.content) for u in uploads) > settings.ai_message_max_bytes:
+        raise ValidationError.single("files", "FILE_TOO_LARGE", "Attachments are too large in total")
+    detected = []
+    for upload in uploads:
+        if not upload.content:
+            raise ValidationError.single("files", "EMPTY_FILE", f"{upload.filename}: file is empty")
+        if len(upload.content) > settings.ai_attachment_max_bytes:
+            raise ValidationError.single("files", "FILE_TOO_LARGE", f"{upload.filename}: file is too large")
+        kind = files.detect(upload.filename, upload.content)
+        if kind.kind == "image" and not model.supports_images:
+            raise ValidationError.single(
+                "files", "MODEL_DOES_NOT_SUPPORT_IMAGES", f"Model {model.display_name} does not accept images"
+            )
+        if kind.kind == "document" and not model.supports_documents:
+            raise ValidationError.single(
+                "files",
+                "MODEL_DOES_NOT_SUPPORT_DOCUMENTS",
+                f"Model {model.display_name} does not accept documents",
+            )
+        detected.append((upload, kind))
+
+    created: list[AIAttachment] = []
+    for upload, kind in detected:
+        text, note = (None, None)
+        if kind.kind == "document":
+            text, note = await files.extract_text(kind.file_format, upload.content)
+        key, checksum = await files.store(user.organization_id, upload.content, kind.file_format)
+        attachment = AIAttachment(
+            id=uuid.uuid4(),
+            organization_id=user.organization_id,
+            conversation_id=conversation.id,
+            uploaded_by=user.id,
+            filename=(upload.filename or f"file.{kind.file_format}")[:255],
+            mime_type=kind.mime_type,
+            file_format=kind.file_format,
+            kind=AIAttachmentKind(kind.kind),
+            size_bytes=len(upload.content),
+            checksum=checksum,
+            storage_key=key,
+            extracted_text=text,
+            extraction_note=note[:500] if note else None,
+        )
+        session.add(attachment)
+        created.append(attachment)
+    await session.flush()
+    return created
+
+
+async def post_message(
+    session: AsyncSession,
+    user: CurrentUser,
+    conversation_id: uuid.UUID,
+    *,
+    content: str,
+    uploads: list[Upload],
+    model_id: str | None,
+) -> tuple[AIMessage, AIRun, list[AIAttachment]]:
+    settings = get_settings()
+    if not settings.ai_api_key:
+        raise AINotConfiguredError("Set AI_API_KEY to enable the AI agent")
+    conversation = await get_conversation(session, user, conversation_id)
+    if await active_run(session, conversation.id) is not None:
+        raise ConflictError(
+            "The agent is still working on the previous request",
+            errors=[field_error(None, "RUN_IN_PROGRESS")],
+        )
+    content = (content or "").strip()
+    if not content and not uploads:
+        raise ValidationError.single(
+            "content", "REQUIRED_FIELD_MISSING", "Message text or files are required"
+        )
+    if len(content) > 20_000:
+        raise ValidationError.single("content", "TOO_LONG", "Message is too long")
+    if model_id:
+        conversation.model = get_catalog().get(model_id).id
+    attachments = await _prepare_uploads(session, user, conversation, uploads, conversation.model)
+    run = AIRun(
+        id=uuid.uuid4(),
+        conversation_id=conversation.id,
+        organization_id=user.organization_id,
+        user_id=user.id,
+        model=conversation.model,
+        status=AIRunStatus.queued,
+    )
+    session.add(run)
+    await session.flush()
+    message = await add_message(
+        session,
+        conversation.id,
+        run_id=run.id,
+        role=AIMessageRole.user,
+        content=content,
+        attachment_ids=[str(a.id) for a in attachments],
+    )
+    if conversation.title == DEFAULT_TITLE and content:
+        conversation.title = content.splitlines()[0][:80]
+    conversation.updated_at = utcnow()
+    await session.flush()
+    record_action(
+        session,
+        organization_id=user.organization_id,
+        actor_id=user.id,
+        action="ai.request_submitted",
+        target_type="ai_conversation",
+        target_id=conversation.id,
+        metadata={"run_id": run.id, "model": run.model, "attachments": len(attachments)},
+    )
+    emit_event(
+        session,
+        "ai.request_submitted",
+        aggregate_type="ai_run",
+        aggregate_id=run.id,
+        actor_id=user.id,
+        organization_id=user.organization_id,
+        payload={"run_id": run.id, "conversation_id": conversation.id, "model": run.model},
+    )
+    return message, run, attachments
+
+
+async def decide(
+    session: AsyncSession, user: CurrentUser, run_id: uuid.UUID, approve: bool, comment: str | None
+) -> AIRun:
+    run = await get_run(session, user, run_id, lock=True)
+    if run.status != AIRunStatus.awaiting_confirmation or not run.pending_action:
+        raise ConflictError("The run is not waiting for a confirmation")
+    run.pending_action = {
+        **run.pending_action,
+        "decision": "approved" if approve else "rejected",
+        "comment": (comment or "").strip() or None,
+    }
+    run.status = AIRunStatus.queued
+    return run
+
+
+async def cancel(
+    session: AsyncSession, user: CurrentUser, run_id: uuid.UUID
+) -> tuple[AIRun, list[AIMessage]]:
+    run = await get_run(session, user, run_id, lock=True)
+    if run.status not in AI_ACTIVE_RUN_STATUSES:
+        return run, []
+    previous = run.status
+    run.status = AIRunStatus.cancelled
+    run.pending_action = None
+    run.finished_at = utcnow()
+    closed: list[AIMessage] = []
+    if previous != AIRunStatus.running:  # a running executor closes its own tool calls when it notices
+        closed = await close_dangling_tool_calls(
+            session, run.conversation_id, "cancelled by the administrator"
+        )
+    return run, closed
+
+
+async def delete_conversation(
+    session: AsyncSession, user: CurrentUser, conversation_id: uuid.UUID
+) -> list[str]:
+    conversation = await get_conversation(session, user, conversation_id)
+    if await active_run(session, conversation.id) is not None:
+        raise ConflictError("Cancel the active run first", errors=[field_error(None, "RUN_IN_PROGRESS")])
+    keys = list(
+        await session.scalars(
+            select(AIAttachment.storage_key).where(AIAttachment.conversation_id == conversation.id)
+        )
+    )
+    await session.delete(conversation)
+    await session.flush()
+    return keys

@@ -1,0 +1,170 @@
+"""Litestar application factory."""
+
+import logging
+from typing import Any
+
+from advanced_alchemy.extensions.litestar import (
+    AsyncSessionConfig,
+    SQLAlchemyAsyncConfig,
+    SQLAlchemyPlugin,
+)
+from litestar import Litestar, Request, Router
+from litestar.config.cors import CORSConfig
+from litestar.di import Provide
+from litestar.logging import LoggingConfig
+from litestar.middleware.rate_limit import RateLimitConfig
+from litestar.openapi import OpenAPIConfig
+from litestar.openapi.plugins import SwaggerRenderPlugin
+from litestar.stores.base import Store
+from litestar.stores.memory import MemoryStore
+from litestar.stores.redis import RedisStore
+from litestar.stores.registry import StoreRegistry
+
+from app.config import Settings, get_settings
+from app.core import log_redaction
+from app.core.auth import API_PREFIX, build_jwt_auth
+from app.core.errors import EXCEPTION_HANDLERS
+from app.core.middleware import DeliveryMiddleware, RequestIdMiddleware
+from app.core.permissions import CurrentUser
+from app.db.session import get_engine
+from app.domains.ai.controller import AIController, AIStreamController
+from app.domains.analytics.controller import AnalyticsController, DashboardController, GamificationController
+from app.domains.assignments.controller import AssignmentController, AttemptController
+from app.domains.assistant.controller import (
+    AIProviderSettingsController,
+    AssistantController,
+    AssistantExtrasController,
+    AssistantQuotaController,
+    EscalationController,
+)
+from app.domains.audit.controller import AuditController
+from app.domains.auth.controller import build_auth_controller
+from app.domains.calendar.controller import CalendarController
+from app.domains.calendar.google_controller import CalendarGoogleController
+from app.domains.courses.controller import CatalogController, CourseController
+from app.domains.departments.controller import DepartmentController
+from app.domains.kb.controller import KnowledgeIndexController, LessonDocumentController
+from app.domains.lessons.controller import LessonController
+from app.domains.notifications.controller import NotificationController, NotificationTemplateController
+from app.domains.system.controller import SystemController
+from app.domains.users.controller import EmployeeController, MeController
+from app.domains.web.static import build_static_handlers
+from app.domains.workspaces.controller import WorkspaceController
+
+
+def provide_current_user(request: Request[CurrentUser, Any, Any]) -> CurrentUser:
+    return request.user
+
+
+def _client_identifier(request: Request[Any, Any, Any]) -> str:
+    host = request.client.host if request.client else "anonymous"
+    return f"{host}:{request.scope['path']}"
+
+
+def _stores(settings: Settings) -> StoreRegistry:
+    rate_store: Store
+    if settings.redis_url:
+        rate_store = RedisStore.with_client(url=settings.redis_url, namespace="edtech:rate_limit")
+    else:
+        rate_store = MemoryStore()
+    return StoreRegistry(stores={"rate_limit": rate_store})
+
+
+def create_app(settings: Settings | None = None) -> Litestar:
+    settings = settings or get_settings()
+    jwt_auth = build_jwt_auth(settings)
+
+    rate_limit = RateLimitConfig(
+        rate_limit=("minute", settings.rate_limit_attempts),
+        identifier_for_request=_client_identifier,
+        store="rate_limit",
+        set_rate_limit_headers=True,
+    )
+
+    api = Router(
+        path=API_PREFIX,
+        route_handlers=[
+            SystemController,
+            build_auth_controller(rate_limit),
+            MeController,
+            EmployeeController,
+            DepartmentController,
+            WorkspaceController,
+            CatalogController,
+            CourseController,
+            LessonController,
+            AssignmentController,
+            AttemptController,
+            DashboardController,
+            AnalyticsController,
+            GamificationController,
+            NotificationTemplateController,
+            NotificationController,
+            AuditController,
+            AIController,
+            AIStreamController,
+            AssistantController,
+            EscalationController,
+            AssistantQuotaController,
+            AssistantExtrasController,
+            AIProviderSettingsController,
+            LessonDocumentController,
+            KnowledgeIndexController,
+            CalendarController,
+            CalendarGoogleController,
+        ],
+    )
+
+    db_config = SQLAlchemyAsyncConfig(
+        engine_instance=get_engine(),
+        before_send_handler="autocommit",
+        session_config=AsyncSessionConfig(expire_on_commit=False),
+        session_dependency_key="db_session",
+        create_all=False,
+    )
+
+    return Litestar(
+        route_handlers=[api, *build_static_handlers(settings)],
+        plugins=[SQLAlchemyPlugin(config=db_config)],
+        dependencies={"current_user": Provide(provide_current_user, sync_to_thread=False)},
+        middleware=[DeliveryMiddleware(settings), RequestIdMiddleware(), jwt_auth.middleware],
+        exception_handlers=EXCEPTION_HANDLERS,
+        cors_config=CORSConfig(
+            allow_origins=settings.cors_origin_list,
+            allow_headers=["*"],
+            allow_credentials=settings.cors_origin_list != ["*"],
+            expose_headers=[
+                "X-App-Version",
+                "X-Min-Client-Version",
+                "ETag",
+                "X-Request-ID",
+                "Content-Disposition",
+            ],
+        ),
+        openapi_config=OpenAPIConfig(
+            title="EdTech LMS API",
+            version="1.0.0",
+            path=f"{API_PREFIX}/schema",
+            render_plugins=[SwaggerRenderPlugin()],
+            components=[jwt_auth.openapi_components],
+            security=[jwt_auth.security_requirement],
+        ),
+        stores=_stores(settings),
+        logging_config=LoggingConfig(
+            root={"level": "DEBUG" if settings.debug else "INFO", "handlers": ["queue_listener"]},
+            log_exceptions="debug" if settings.debug else "never",
+        ),
+        request_max_body_size=max(
+            settings.csv_max_file_size_bytes,
+            settings.lesson_image_max_file_size_bytes,
+            settings.ai_message_max_bytes,
+        )
+        + 1024 * 1024,
+        debug=settings.debug,
+    )
+
+
+logging.getLogger("aiokafka").setLevel(logging.WARNING)
+log_redaction.install()
+
+app = create_app()

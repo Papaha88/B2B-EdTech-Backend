@@ -1,147 +1,153 @@
-services:
-  api:
-    build: .
-    ports:
-      - "8000:8000"
-    environment:
-      - ENVIRONMENT=local
-      - DATABASE_URL=postgresql+asyncpg://edtech:edtech@postgres:5432/edtech
-      - REDIS_URL=redis://redis:6379/0
-      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
-      - CLICKHOUSE_HOST=clickhouse
-      - CLICKHOUSE_PORT=9000
-      - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=smtp.yandex.ru
-      - SMTP_PORT=587
-      - SMTP_USE_TLS=true
-      - SMTP_USER=${SMTP_USER:-}
-      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
-      - SMTP_SENDER_EMAIL=${SMTP_USER:-}
-      - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
-      - LESSON_IMAGE_STORAGE_PATH=/data/lesson-images
-    volumes:
-      - lesson_images:/data/lesson-images
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      kafka:
-        condition: service_healthy
-      clickhouse:
-        condition: service_started
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
-  workers:
-    build: .
-    command: ["python", "-m", "app.infrastructure.workers"]
-    environment:
-      - ENVIRONMENT=local
-      - DATABASE_URL=postgresql+asyncpg://edtech:edtech@postgres:5432/edtech
-      - REDIS_URL=redis://redis:6379/0
-      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
-      - CLICKHOUSE_HOST=clickhouse
-      - CLICKHOUSE_PORT=9000
-      - CLICKHOUSE_DATABASE=edtech_analytics
-      - SMTP_HOST=smtp.yandex.ru
-      - SMTP_PORT=587
-      - SMTP_USE_TLS=true
-      - SMTP_USER=${SMTP_USER:-}
-      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
-      - SMTP_SENDER_EMAIL=${SMTP_USER:-}
-      - JWT_SECRET=${JWT_SECRET:-replace-with-a-random-secret-at-least-32-bytes-long}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      kafka:
-        condition: service_healthy
-      clickhouse:
-        condition: service_started
-      api:
-        condition: service_healthy
-    restart: unless-stopped
+name: edtech
 
+x-app-env: &app-env
+  ENVIRONMENT: ${ENVIRONMENT:-local}
+  DEBUG: ${DEBUG:-false}
+  DATABASE_URL: postgresql+asyncpg://edtech:edtech@postgres:5432/edtech
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  CLICKHOUSE_HOST: clickhouse
+  CLICKHOUSE_PORT: 8123
+  CLICKHOUSE_USER: edtech
+  CLICKHOUSE_PASSWORD: edtech
+  SMTP_HOST: ${SMTP_HOST:-mailpit}
+  SMTP_PORT: ${SMTP_PORT:-1025}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+  SMTP_SENDER_EMAIL: ${SMTP_SENDER_EMAIL:-no-reply@edtech.local}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+  APP_VERSION: ${APP_VERSION:-dev}
+  MIN_CLIENT_VERSION: ${MIN_CLIENT_VERSION:-}
+  STATIC_DIR: ${STATIC_DIR:-}
+  LESSON_IMAGE_STORAGE_PATH: /data/lesson-images
+  AI_BASE_URL: ${AI_BASE_URL:-https://api.a6api.vip/v1}
+  AI_API_KEY: ${AI_API_KEY:-}
+  AI_SECRETS_KEY: ${AI_SECRETS_KEY:-}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost:8000/calendar/google/callback}
+  GOOGLE_TOKENS_KEY: ${GOOGLE_TOKENS_KEY:-}
+  AI_MODELS_FILE: /app/config/ai_models.toml
+  AI_ATTACHMENT_STORAGE_PATH: /data/ai-attachments
+  AI_EMBEDDING_MODEL: ${AI_EMBEDDING_MODEL:-text-embedding-3-small}
+  LESSON_DOCUMENT_STORAGE_PATH: /data/lesson-documents
+
+services:
   postgres:
-    image: postgres:17-alpine
+    image: pgvector/pgvector:pg17
     environment:
-      - POSTGRES_USER=edtech
-      - POSTGRES_PASSWORD=edtech
-      - POSTGRES_DB=edtech
+      POSTGRES_USER: edtech
+      POSTGRES_PASSWORD: edtech
+      POSTGRES_DB: edtech
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     ports:
       - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U edtech -d edtech"]
       interval: 5s
-      timeout: 5s
-      retries: 10
+      timeout: 3s
+      retries: 20
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
-      timeout: 5s
-      retries: 10
-
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.7.1
-    environment:
-      - ZOOKEEPER_CLIENT_PORT=2181
-      - ZOOKEEPER_TICK_TIME=2000
-    volumes:
-      - zookeeper_data:/var/lib/zookeeper/data
-      - zookeeper_logs:/var/lib/zookeeper/log
+      timeout: 3s
+      retries: 20
 
   kafka:
-    image: confluentinc/cp-kafka:7.7.1
-    depends_on:
-      - zookeeper
-    ports:
-      - "9092:9092"
+    image: apache/kafka:3.9.1
     environment:
-      - KAFKA_BROKER_ID=1
-      - KAFKA_ZOOKEEPER_CONNECT=zookeeper:2181
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
-      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
-      - KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
-      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
-      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=true
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 6
     volumes:
-      - kafka_data:/var/lib/kafka/data
+      - kafkadata:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
-      interval: 15s
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
       timeout: 10s
-      retries: 10
+      retries: 20
 
   clickhouse:
-    image: clickhouse/clickhouse-server:24-alpine
-    ports:
-      - "8123:8123"
-      - "9000:9000"
+    image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_USER: edtech
+      CLICKHOUSE_PASSWORD: edtech
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     volumes:
-      - clickhouse_data:/var/lib/clickhouse
+      - chdata:/var/lib/clickhouse
     ulimits:
-      nofile:
-        soft: 262144
-        hard: 262144
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+
+  migrate:
+    build: { context: ., target: runtime }
+    image: edtech-backend:latest
+    environment: *app-env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    image: edtech-backend:latest
+    environment: *app-env
+    ports:
+      - "8000:8000"
+    volumes: &app-volumes
+      - uploads:/data/lesson-images
+      - ai_attachments:/data/ai-attachments
+      - lesson_documents:/data/lesson-documents
+      - ./config:/app/config:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  workers:
+    image: edtech-backend:latest
+    environment: *app-env
+    command: ["python", "-m", "app.workers"]
+    # the AI agent runs API calls in-process here, so it needs the same file storage and model config
+    volumes: *app-volumes
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      kafka: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+    restart: unless-stopped
 
 volumes:
-  lesson_images:
-  postgres_data:
-  redis_data:
-  zookeeper_data:
-  zookeeper_logs:
-  kafka_data:
-  clickhouse_data:
+  pgdata:
+  kafkadata:
+  chdata:
+  uploads:
+  ai_attachments:
+  lesson_documents:
