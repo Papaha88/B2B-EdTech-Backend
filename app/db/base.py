@@ -202,3 +202,48 @@ class RsvpStatus(enum.StrEnum):
     accepted = "accepted"
     declined = "declined"
     tentative = "tentative"
+
+
+class KBDocumentKind(enum.StrEnum):
+    page = "page"
+    file = "file"
+
+
+class KBAccessLevel(enum.StrEnum):
+    view = "view"
+    edit = "edit"
+    approve = "approve"
+    manage = "manage"
+
+
+class KBSubjectType(enum.StrEnum):
+    all = "all"
+    department = "department"
+    user = "user"
+    role = "role"
+
+
+class KBFileRole(enum.StrEnum):
+    source = "source"
+    inline = "inline"
+
+
+class KBVersionReason(enum.StrEnum):
+    autosave = "autosave"
+    checkpoint = "checkpoint"
+    import_ = "import"
+    proposal = "proposal"
+    restore = "restore"
+    convert = "convert"
+
+
+class KBLinkOrigin(enum.StrEnum):
+    manual = "manual"
+    content = "content"
+
+
+class KBProposalStatus(enum.StrEnum):
+    pending = "pending"
+    applied = "applied"
+    partially_applied = "partially_applied"
+    rejected = "rejected"

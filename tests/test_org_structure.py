@@ -243,6 +243,7 @@ async def test_me_reports_roles_permissions_and_grants(client: AsyncTestClient[A
     assert methodist["permissions"] == [
         "courses:manage",
         "courses:read",
+        "kb:spaces:create",
         "lessons:manage",
         "lessons:publish",
         "notification_templates:manage",

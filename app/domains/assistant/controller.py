@@ -21,6 +21,7 @@ from app.db.session import get_sessionmaker
 from app.domains.ai.llm import LLMClient, OpenAICompatibleClient
 from app.domains.assistant import escalation, logs, providers, quota, service, widget
 from app.domains.assistant.knowledge import access_scope
+from app.domains.knowledge_base import documents as kb_documents
 
 ActionType = Literal[
     "qa", "summarize", "quiz_me", "editor_improve", "editor_generate_block", "recommend", "analytics"
@@ -46,11 +47,15 @@ class ChatMessageIn(Schema):
 
 
 class SourceOut(Schema):
-    lesson_id: uuid.UUID
+    lesson_id: uuid.UUID | None
     title: str
     url: str
     # false in history when the lesson was deleted or the user lost access to it since the answer
     available: bool = True
+    # lesson | kb_document (a knowledge-base document; block_id points at the cited place)
+    kind: str = "lesson"
+    document_id: uuid.UUID | None = None
+    block_id: str | None = None
 
 
 class Quota(Schema):
@@ -111,16 +116,36 @@ def get_assistant_llm(app: Litestar) -> LLMClient:
     return llm
 
 
-def _sources(raw: list[Any], accessible: set[uuid.UUID] | None = None) -> list[SourceOut]:
-    return [
-        SourceOut(
-            lesson_id=uuid.UUID(s["lesson_id"]),
-            title=s["title"],
-            url=s["url"],
-            available=accessible is None or uuid.UUID(s["lesson_id"]) in accessible,
+def _sources(
+    raw: list[Any],
+    accessible: set[uuid.UUID] | None = None,
+    documents: set[uuid.UUID] | None = None,
+) -> list[SourceOut]:
+    result = []
+    for s in raw or []:
+        if s.get("kind") == "kb_document":
+            document_id = uuid.UUID(s["document_id"])
+            result.append(
+                SourceOut(
+                    lesson_id=None,
+                    title=s["title"],
+                    url=s["url"],
+                    available=documents is None or document_id in documents,
+                    kind="kb_document",
+                    document_id=document_id,
+                    block_id=s.get("block_id"),
+                )
+            )
+            continue
+        result.append(
+            SourceOut(
+                lesson_id=uuid.UUID(s["lesson_id"]),
+                title=s["title"],
+                url=s["url"],
+                available=accessible is None or uuid.UUID(s["lesson_id"]) in accessible,
+            )
         )
-        for s in raw or []
-    ]
+    return result
 
 
 class AssistantController(Controller):
@@ -214,7 +239,17 @@ class AssistantController(Controller):
         stmt = select(AIChatMessage).where(AIChatMessage.thread_id == thread.id)
         total = await db_session.scalar(select(func.count()).select_from(stmt.subquery()))
         rows = await db_session.scalars(stmt.order_by(AIChatMessage.seq).limit(limit).offset(offset))
+        messages = list(rows)
         accessible = set(await access_scope(db_session, current_user))
+        cited = {
+            uuid.UUID(src["document_id"])
+            for m in messages
+            for src in m.sources or []
+            if src.get("kind") == "kb_document"
+        }
+        readable = {
+            f.id for f in await kb_documents.lookup(db_session, current_user, list(cited)) if f.accessible
+        }
         ratings = {
             message_id: logs.rating_name(value)
             for message_id, value in (
@@ -236,7 +271,7 @@ class AssistantController(Controller):
                     content=m.content,
                     action_type=m.action_type,
                     is_from_knowledge_base=m.is_from_knowledge_base,
-                    sources=_sources(m.sources, accessible),
+                    sources=_sources(m.sources, accessible, readable),
                     suggestion=(m.meta or {}).get("suggestion"),
                     quiz=(m.meta or {}).get("quiz"),
                     created_at=m.created_at,
@@ -247,7 +282,7 @@ class AssistantController(Controller):
                     escalated=m.id in escalated,
                     rating=ratings.get(m.id),
                 )
-                for m in rows
+                for m in messages
             ],
             total=total or 0,
             limit=limit,

@@ -29,6 +29,7 @@ services:
       AI_ATTACHMENT_STORAGE_PATH: /tmp/ai-attachments
       AI_EMBEDDING_MODEL: ""
       LESSON_DOCUMENT_STORAGE_PATH: /tmp/lesson-documents
+      KB_FILE_STORAGE_PATH: /tmp/kb-files
     command: ["pytest", "-q"]
     depends_on:
       postgres-test: { condition: service_healthy }

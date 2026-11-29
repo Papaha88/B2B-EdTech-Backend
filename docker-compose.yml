@@ -34,6 +34,9 @@ x-app-env: &app-env
   AI_ATTACHMENT_STORAGE_PATH: /data/ai-attachments
   AI_EMBEDDING_MODEL: ${AI_EMBEDDING_MODEL:-text-embedding-3-small}
   LESSON_DOCUMENT_STORAGE_PATH: /data/lesson-documents
+  KB_FILE_STORAGE_PATH: /data/kb-files
+  COLLAB_INTERNAL_URL: ${COLLAB_INTERNAL_URL:-http://collab:1234}
+  COLLAB_INTERNAL_SECRET: ${COLLAB_INTERNAL_SECRET:-dev-collab-secret-change-me}
 
 services:
   postgres:
@@ -124,9 +127,24 @@ services:
       - uploads:/data/lesson-images
       - ai_attachments:/data/ai-attachments
       - lesson_documents:/data/lesson-documents
+      - kb_files:/data/kb-files
       - ./config:/app/config:ro
     depends_on:
       migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Knowledge-base collaboration (Hocuspocus); lives in the frontend repository next to the editor schema.
+  collab:
+    build: { context: ../B2B-EdTech-Frontend, dockerfile: Dockerfile.collab }
+    environment:
+      API_URL: http://api:8000
+      COLLAB_INTERNAL_SECRET: ${COLLAB_INTERNAL_SECRET:-dev-collab-secret-change-me}
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "1234:1234"
+    depends_on:
+      api: { condition: service_started }
       redis: { condition: service_healthy }
     restart: unless-stopped
 
@@ -151,3 +169,4 @@ volumes:
   uploads:
   ai_attachments:
   lesson_documents:
+  kb_files:

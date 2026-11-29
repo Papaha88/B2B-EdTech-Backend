@@ -290,20 +290,23 @@ def storage_root() -> Path:
     return Path(get_settings().ai_attachment_storage_path)
 
 
-async def store(organization_id: uuid.UUID, content: bytes, file_format: str) -> tuple[str, str]:
+async def store(
+    organization_id: uuid.UUID, content: bytes, file_format: str, root: Path | None = None
+) -> tuple[str, str]:
+    """Save a file under `root` (default: agent attachments). Returns (storage key, sha256)."""
     key = f"{organization_id}/{uuid.uuid4().hex}.{file_format}"
-    target = anyio.Path(storage_root() / key)
+    target = anyio.Path((root or storage_root()) / key)
     await target.parent.mkdir(parents=True, exist_ok=True)
     await target.write_bytes(content)
     return key, hashlib.sha256(content).hexdigest()
 
 
-async def load(storage_key: str) -> bytes:
-    return await anyio.Path(storage_root() / storage_key).read_bytes()
+async def load(storage_key: str, root: Path | None = None) -> bytes:
+    return await anyio.Path((root or storage_root()) / storage_key).read_bytes()
 
 
-async def remove(storage_key: str) -> None:
-    await anyio.Path(storage_root() / storage_key).unlink(missing_ok=True)
+async def remove(storage_key: str, root: Path | None = None) -> None:
+    await anyio.Path((root or storage_root()) / storage_key).unlink(missing_ok=True)
 
 
 def data_url(mime_type: str, content: bytes) -> str:

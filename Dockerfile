@@ -36,9 +36,10 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     LESSON_IMAGE_STORAGE_PATH=/data/lesson-images \
     AI_ATTACHMENT_STORAGE_PATH=/data/ai-attachments \
-    LESSON_DOCUMENT_STORAGE_PATH=/data/lesson-documents
+    LESSON_DOCUMENT_STORAGE_PATH=/data/lesson-documents \
+    KB_FILE_STORAGE_PATH=/data/kb-files
 RUN groupadd --system app && useradd --system --gid app --home /app app \
-    && mkdir -p /data/lesson-images /data/ai-attachments /data/lesson-documents && chown -R app:app /data
+    && mkdir -p /data/lesson-images /data/ai-attachments /data/lesson-documents /data/kb-files && chown -R app:app /data
 WORKDIR /app
 COPY --from=deps /opt/venv /opt/venv
 COPY --chown=app:app alembic.ini ./

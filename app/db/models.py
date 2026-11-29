@@ -39,6 +39,13 @@ from app.db.base import (
     GoogleAccountStatus,
     ImportStatus,
     InvitationStatus,
+    KBAccessLevel,
+    KBDocumentKind,
+    KBFileRole,
+    KBLinkOrigin,
+    KBProposalStatus,
+    KBSubjectType,
+    KBVersionReason,
     LessonStatus,
     OrganizationStatus,
     OutboxStatus,
@@ -707,6 +714,10 @@ class AIChatThread(UUIDPk, Timestamps, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(String(255))
     lesson_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("lessons.id", ondelete="SET NULL"))
+    # a document chat (scenario kb_edit) is bound to its knowledge-base document
+    kb_document_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_documents.id", ondelete="CASCADE"), index=True
+    )
     # scenario state, e.g. the three-question trainer: {"scenario": "quiz_me", "lesson_id", "questions", ...}
     state: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
 
@@ -762,18 +773,28 @@ class LessonDocument(UUIDPk, CreatedAt, Base):
 
 
 class KBChunk(UUIDPk, CreatedAt, Base):
-    """A searchable piece of a lesson version or of a lesson document. Never contains answer keys."""
+    """A searchable piece of a lesson version, of a lesson document or of a knowledge-base document.
+    Never contains answer keys."""
 
     __tablename__ = "kb_chunks"
     __table_args__ = (
         Index("ix_kb_chunks_org_lesson", "organization_id", "lesson_id"),
         Index("ix_kb_chunks_version", "lesson_version_id"),
         Index("ix_kb_chunks_document", "document_id"),
+        Index("ix_kb_chunks_kb_document", "kb_document_id"),
+        Index("ix_kb_chunks_org_space", "organization_id", "kb_space_id"),
         Index("ix_kb_chunks_tsv", "tsv", postgresql_using="gin"),
+        CheckConstraint("(lesson_id IS NULL) <> (kb_document_id IS NULL)", name="one_source"),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
-    lesson_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("lessons.id", ondelete="CASCADE"))
+    lesson_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("lessons.id", ondelete="CASCADE"))
+    kb_document_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_documents.id", ondelete="CASCADE")
+    )
+    kb_space_id: Mapped[uuid.UUID | None] = mapped_column()
+    # ids of the top-level blocks of a knowledge-base document this chunk was built from
+    block_ids: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
     # exactly one of the two: a chunk of a lesson version or of a lesson document
     lesson_version_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("lesson_versions.id", ondelete="CASCADE")
@@ -802,11 +823,15 @@ class KBIndexJob(UUIDPk, CreatedAt, Base):
     __table_args__ = (
         Index("ix_kb_index_jobs_status_created", "status", "created_at"),
         Index("ix_kb_index_jobs_lesson_status", "lesson_id", "status"),
+        Index("ix_kb_index_jobs_kb_document_status", "kb_document_id", "status"),
+        CheckConstraint("(lesson_id IS NULL) <> (kb_document_id IS NULL)", name="one_source"),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
-    # no FK: the job must outlive a deleted lesson to be a no-op, and the lesson may not be flushed yet
-    lesson_id: Mapped[uuid.UUID] = mapped_column()
+    # no FK: the job must outlive a deleted source to be a no-op, and the source may not be flushed yet;
+    # exactly one of the two is set
+    lesson_id: Mapped[uuid.UUID | None] = mapped_column()
+    kb_document_id: Mapped[uuid.UUID | None] = mapped_column()
     reason: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|processing|done|failed
     attempts: Mapped[int] = mapped_column(Integer, default=0)
@@ -1135,3 +1160,215 @@ class CalendarGoogleExport(UUIDPk, Timestamps, Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     available_at: Mapped[datetime] = mapped_column(server_default=func.now(), default=utcnow)
     last_error: Mapped[str | None] = mapped_column(String(64))
+
+
+# --------------------------------------------------------------------------- knowledge base
+
+
+class KBSpace(UUIDPk, Timestamps, Base):
+    """A knowledge base: company-wide or of a project/team. Holds a tree of documents."""
+
+    __tablename__ = "kb_spaces"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    archived_at: Mapped[datetime | None]
+
+
+class KBDocument(UUIDPk, Timestamps, Base):
+    """A page (editable block document) or a file (PDF shown as is). Pages nest like in Notion:
+    adjacency list (source of truth) + materialized path `/{root}/.../{self}/`."""
+
+    __tablename__ = "kb_documents"
+    __table_args__ = (
+        Index("ix_kb_documents_space_parent", "space_id", "parent_id", "position"),
+        Index(
+            "ix_kb_documents_org_path", "organization_id", "path", postgresql_ops={"path": "text_pattern_ops"}
+        ),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_spaces.id", ondelete="CASCADE"))
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_documents.id", ondelete="CASCADE"), index=True
+    )
+    path: Mapped[str] = mapped_column(Text)
+    depth: Mapped[int] = mapped_column(Integer)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[KBDocumentKind] = mapped_column(str_enum(KBDocumentKind, "kb_document_kind"))
+    title: Mapped[str] = mapped_column(String(255))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    content_updated_at: Mapped[datetime | None]
+    archived_at: Mapped[datetime | None]
+    archived_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    cover_file_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_files.id", ondelete="SET NULL", use_alter=True)
+    )
+
+
+class KBDocumentContent(Base):
+    """Content of a page. `ydoc_state` is the live collaborative state (Yjs), `content_json` the
+    ProseMirror JSON derived from it on every store; a page without Yjs state is seeded from the JSON."""
+
+    __tablename__ = "kb_document_contents"
+
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("kb_documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    ydoc_state: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    content_json: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict)
+    plain_text: Mapped[str] = mapped_column(Text, default="", deferred=True)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), default=utcnow)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class KBDocumentVersion(UUIDPk, CreatedAt, Base):
+    """Immutable snapshot of a page."""
+
+    __tablename__ = "kb_document_versions"
+    __table_args__ = (UniqueConstraint("document_id", "number"),)
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
+    number: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(255))
+    content_json: Mapped[dict[str, object]] = mapped_column(JSONB, deferred=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[KBVersionReason] = mapped_column(str_enum(KBVersionReason, "kb_version_reason"))
+    author_ids: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    proposal_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_change_proposals.id", ondelete="SET NULL", use_alter=True)
+    )
+
+
+class KBFile(UUIDPk, CreatedAt, Base):
+    """A stored file of a document: its original upload (`source`) or an image/attachment in it (`inline`)."""
+
+    __tablename__ = "kb_files"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("kb_documents.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[KBFileRole] = mapped_column(str_enum(KBFileRole, "kb_file_role"))
+    filename: Mapped[str] = mapped_column(String(255))
+    mime_type: Mapped[str] = mapped_column(String(128))
+    file_format: Mapped[str] = mapped_column(String(16))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    checksum: Mapped[str] = mapped_column(String(64))
+    storage_key: Mapped[str] = mapped_column(String(255), unique=True)
+    extracted_text: Mapped[str | None] = mapped_column(Text, deferred=True)
+    extraction_note: Mapped[str | None] = mapped_column(String(500))
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class KBLink(UUIDPk, CreatedAt, Base):
+    """A link between documents. `manual`: a symmetric relation ("related materials"), one row per pair;
+    `content`: derived from mentions/link blocks of the source page, rebuilt on every content store."""
+
+    __tablename__ = "kb_links"
+    __table_args__ = (
+        Index(
+            "uq_kb_links_manual_pair",
+            func.least(text("source_document_id"), text("target_document_id")),
+            func.greatest(text("source_document_id"), text("target_document_id")),
+            unique=True,
+            postgresql_where=text("origin = 'manual'"),
+        ),
+        Index("ix_kb_links_source", "source_document_id", "origin"),
+        Index("ix_kb_links_target", "target_document_id", "origin"),
+        CheckConstraint("source_document_id <> target_document_id", name="not_self"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    source_document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
+    target_document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
+    source_block_id: Mapped[str | None] = mapped_column(String(64))
+    target_block_id: Mapped[str | None] = mapped_column(String(64))
+    origin: Mapped[KBLinkOrigin] = mapped_column(str_enum(KBLinkOrigin, "kb_link_origin"))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class KBAccessRule(UUIDPk, CreatedAt, Base):
+    """Who may do what in a space (document_id NULL) or in a document subtree. Rules only add rights."""
+
+    __tablename__ = "kb_access_rules"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id",
+            "document_id",
+            "subject_type",
+            "subject_id",
+            "subject_role",
+            postgresql_nulls_not_distinct=True,
+        ),
+        Index("ix_kb_access_rules_org", "organization_id"),
+        CheckConstraint(
+            "(subject_type = 'all' AND subject_id IS NULL AND subject_role IS NULL)"
+            " OR (subject_type IN ('department', 'user') AND subject_id IS NOT NULL AND subject_role IS NULL)"
+            " OR (subject_type = 'role' AND subject_id IS NULL AND subject_role IS NOT NULL)",
+            name="subject",
+        ),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_spaces.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
+    subject_type: Mapped[KBSubjectType] = mapped_column(str_enum(KBSubjectType, "kb_subject_type"))
+    subject_id: Mapped[uuid.UUID | None] = mapped_column()
+    subject_role: Mapped[str | None] = mapped_column(String(32))
+    level: Mapped[KBAccessLevel] = mapped_column(str_enum(KBAccessLevel, "kb_access_level"))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class KBResponsible(UUIDPk, CreatedAt, Base):
+    """A person accountable for a space (document_id NULL) or a document subtree: approves changes there
+    and receives proposals."""
+
+    __tablename__ = "kb_responsibles"
+    __table_args__ = (
+        UniqueConstraint("space_id", "document_id", "user_id", postgresql_nulls_not_distinct=True),
+        Index("ix_kb_responsibles_org_user", "organization_id", "user_id"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_spaces.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class KBChangeProposal(UUIDPk, Timestamps, Base):
+    """Proposed block-level changes of a page (by the AI or a person). Nothing changes until a user with
+    the `approve` level applies it. operations: [{id, op, block_id, before, after, status}]."""
+
+    __tablename__ = "kb_change_proposals"
+    __table_args__ = (Index("ix_kb_change_proposals_document_status", "document_id", "status"),)
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_spaces.id", ondelete="CASCADE"))
+    document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
+    author_type: Mapped[str] = mapped_column(String(8))  # ai | user
+    source: Mapped[str] = mapped_column(String(16))  # ai_chat | user | meeting
+    requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    chat_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("ai_chat_messages.id", ondelete="SET NULL")
+    )
+    summary: Mapped[str] = mapped_column(Text)
+    base_revision: Mapped[int] = mapped_column(Integer)
+    operations: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list)
+    status: Mapped[KBProposalStatus] = mapped_column(
+        str_enum(KBProposalStatus, "kb_proposal_status"), default=KBProposalStatus.pending
+    )
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    decided_at: Mapped[datetime | None]
+    applied_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("kb_document_versions.id", ondelete="SET NULL")
+    )

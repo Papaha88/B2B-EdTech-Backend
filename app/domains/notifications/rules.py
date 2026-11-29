@@ -162,6 +162,12 @@ RULES: dict[str, Rule] = {
         "Сотрудник просит помощи по уроку «{lesson_title}»",
     ),
     "ai.run_failed": Rule("ai_run_failed", actor, "ИИ-агент не смог выполнить запрос", "{error}"),
+    "kb.proposal.created": Rule(
+        "kb_proposal_created",
+        payload_users("notify_ids"),
+        "Предложены изменения документа",
+        "Проверьте изменения документа «{document_title}»",
+    ),
 }
 
 

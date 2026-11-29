@@ -23,6 +23,8 @@ dependencies = [
     "pypdf>=5.1",
     "defusedxml>=0.7",
     "pgvector>=0.3",
+    "mammoth>=1.13",
+    "markdown-it-py>=4.0",
 ]
 
 [dependency-groups]

@@ -126,6 +126,21 @@ class Settings(BaseSettings):
     lesson_document_max_file_size_bytes: int = 20 * 1024 * 1024
     lesson_document_storage_path: str = "uploads/lesson-documents"
 
+    # Knowledge base: spaces of nested pages and files, edited collaboratively through the collab service.
+    kb_file_storage_path: str = "uploads/kb-files"
+    kb_file_max_bytes: int = 20 * 1024 * 1024
+    kb_content_max_bytes: int = 5 * 1024 * 1024
+    # a store of a page opens a new version when the last one is older than this
+    kb_version_interval_minutes: int = 10
+    kb_tree_max_depth: int = 10
+    # Collab service (Hocuspocus): internal URL the API calls for server-side edits, shared secret both ways
+    collab_internal_url: str = ""
+    collab_internal_secret: str = ""
+    collab_request_timeout_seconds: float = 15.0
+    # AI edits of a page (assistant scenario kb_edit): synchronous, below a typical 60 s proxy timeout
+    ai_kb_edit_timeout_seconds: float = 55.0
+    ai_kb_edit_context_chars: int = 40_000
+
     # Corporate calendar. A range read may span at most this many days (a month grid shows 42).
     calendar_max_range_days: int = 62
     calendar_max_events_per_request: int = 2000

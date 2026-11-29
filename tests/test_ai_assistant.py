@@ -119,6 +119,9 @@ async def test_qa_respects_assignments_tenants_and_hides_answer_keys(
             "title": "Охрана труда",
             "url": f"/lessons/{safety['id']}",
             "available": True,
+            "kind": "lesson",
+            "document_id": None,
+            "block_id": None,
         }
     ]
     assert body["quota"] == {"remaining_today": 9, "limit_today": 10} and body["action_type"] == "qa"

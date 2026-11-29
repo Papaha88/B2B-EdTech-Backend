@@ -31,12 +31,21 @@ from app.db.models import (
 )
 from app.domains.assistant.knowledge import ACCESS_GRANTING_STATUSES, plain, render_block
 from app.domains.assistant.providers import uses_custom_provider
-from app.domains.kb import embeddings
+from app.domains.kb import embeddings, kb_documents
 from app.domains.kb.chunking import build_chunks, estimate_tokens
 
 logger = logging.getLogger("app.kb.indexer")
 
 INDEX_VERSION = "v1"
+KB_DOCUMENT_EVENTS = frozenset(
+    {
+        "kb.document.created",
+        "kb.document.updated",
+        "kb.document.converted",
+        "kb.document.content_checkpointed",
+        "kb.document.restored",
+    }
+)
 INDEX_EVENTS = frozenset(
     {
         "lesson.created",
@@ -66,8 +75,32 @@ def enqueue(session: AsyncSession, organization_id: uuid.UUID, lesson_id: uuid.U
     )
 
 
+def enqueue_document(
+    session: AsyncSession, organization_id: uuid.UUID, document_id: uuid.UUID, reason: str
+) -> None:
+    """Add an index job for a knowledge-base document (once per document per transaction)."""
+    seen: set[uuid.UUID] = session.info.setdefault("kb_documents_enqueued", set())
+    if document_id in seen:
+        return
+    seen.add(document_id)
+    session.add(
+        KBIndexJob(
+            id=uuid.uuid4(), organization_id=organization_id, kb_document_id=document_id, reason=reason[:64]
+        )
+    )
+
+
 def _on_event(session: AsyncSession, event: OutboxEvent) -> None:
-    if event.event_type not in INDEX_EVENTS or event.organization_id is None:
+    if event.organization_id is None:
+        return
+    if event.event_type in KB_DOCUMENT_EVENTS:
+        try:
+            document_id = uuid.UUID(str((event.payload or {}).get("document_id") or event.aggregate_id))
+        except TypeError, ValueError:
+            return
+        enqueue_document(session, event.organization_id, document_id, event.event_type)
+        return
+    if event.event_type not in INDEX_EVENTS:
         return
     raw = (event.payload or {}).get("lesson_id") or (
         event.aggregate_id if event.aggregate_type == "lesson" else None
@@ -261,23 +294,32 @@ async def process_next_job(sessionmaker: async_sessionmaker[AsyncSession]) -> bo
         job.status = "processing"
         job.attempts += 1
         job.started_at = utcnow()
-        # jobs for the same lesson committed before this point are covered by this run
+        # jobs for the same source committed before this point are covered by this run
+        same_source = (
+            KBIndexJob.lesson_id == job.lesson_id
+            if job.lesson_id is not None
+            else KBIndexJob.kb_document_id == job.kb_document_id
+        )
         await session.execute(
             update(KBIndexJob)
-            .where(
-                KBIndexJob.lesson_id == job.lesson_id, KBIndexJob.status == "pending", KBIndexJob.id != job.id
-            )
+            .where(same_source, KBIndexJob.status == "pending", KBIndexJob.id != job.id)
             .values(status="done", finished_at=utcnow(), error="superseded")
         )
-        job_id, lesson_id = job.id, job.lesson_id
+        job_id, lesson_id, document_id = job.id, job.lesson_id, job.kb_document_id
 
     error: str | None = None
+    source = f"lesson {lesson_id}" if lesson_id is not None else f"kb document {document_id}"
     try:
         async with sessionmaker() as session, session.begin():
-            written = await reindex_lesson(session, lesson_id)
-        logger.info("indexed lesson %s: %s chunks written", lesson_id, written)
+            if lesson_id is not None:
+                written = await reindex_lesson(session, lesson_id)
+            elif document_id is not None:
+                written = await kb_documents.reindex_document(session, document_id)
+            else:
+                written = 0
+        logger.info("indexed %s: %s chunks written", source, written)
     except Exception as exc:
-        logger.exception("indexing lesson %s failed", lesson_id)
+        logger.exception("indexing %s failed", source)
         error = f"{type(exc).__name__}: {exc}"[:2000]
 
     async with sessionmaker() as session, session.begin():

@@ -278,6 +278,9 @@ async def test_lesson_documents_are_indexed_with_lesson_access(
             "title": "Охрана труда",
             "url": f"/lessons/{lesson['id']}",
             "available": True,
+            "kind": "lesson",
+            "document_id": None,
+            "block_id": None,
         }
     ]
     assert "[фрагмент (документ «rules.docx»)]" in llm.last_prompt and "Регламент продаж" in llm.last_prompt

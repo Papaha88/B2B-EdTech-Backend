@@ -7,6 +7,7 @@ persistence and reply.
 
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +33,7 @@ from app.domains.assistant.scenarios import (
 )
 
 # free-form user requests; quiz answers, summaries and recommendations are not policed by keywords
-GUARDED_ACTIONS = frozenset({"qa", "editor_improve", "editor_generate_block", "analytics"})
+GUARDED_ACTIONS = {"qa", "editor_improve", "editor_generate_block", "analytics"}
 
 SCENARIO_LABELS = {
     "qa": "Вопрос по урокам",
@@ -45,6 +46,19 @@ SCENARIO_LABELS = {
 }
 
 
+_handlers: dict[str, Callable[[ChatContext], Awaitable[Reply]]] = dict(HANDLERS)
+
+
+def register_scenario(
+    action_type: str, handler: Callable[[ChatContext], Awaitable[Reply]], *, label: str, guarded: bool
+) -> None:
+    """Scenarios of other domains (e.g. the knowledge base) plug into the same quotas, guardrails and logs."""
+    _handlers[action_type] = handler
+    SCENARIO_LABELS[action_type] = label
+    if guarded:
+        GUARDED_ACTIONS.add(action_type)
+
+
 @dataclass(slots=True)
 class ChatRequest:
     message: str
@@ -55,6 +69,7 @@ class ChatRequest:
     block_type: str | None
     page_type: str | None
     client_message_id: str | None = None
+    kb_document_id: uuid.UUID | None = None
 
 
 @dataclass(slots=True)
@@ -84,7 +99,7 @@ async def get_thread(
 
 
 def _validate(request: ChatRequest, settings: Settings) -> None:
-    if request.action_type not in ACTION_TYPES:
+    if request.action_type not in _handlers:
         raise ValidationError.single(
             "action_type", "UNKNOWN_ACTION_TYPE", f"action_type: {', '.join(ACTION_TYPES)}"
         )
@@ -219,6 +234,7 @@ async def send_message(
         history=history,
         state=dict(thread.state or {}),
         provider_type=provider.provider_type,
+        kb_document_id=request.kb_document_id,
     )
     started = time.monotonic()
     blocked = guard.check_request(request.message) if request.action_type in GUARDED_ACTIONS else None
@@ -233,7 +249,7 @@ async def send_message(
                 current_quota = await quota.reserve(sessionmaker, user, provider.limit)
                 reserved = provider.limit.per_day is not None
             try:
-                reply = await HANDLERS[request.action_type](ctx)
+                reply = await _handlers[request.action_type](ctx)
             except GuardRefusal as exc:
                 reply = refusal(exc.reason)
         if not reply.origin:
@@ -286,6 +302,7 @@ async def _persist(
     context = {
         "page_type": request.page_type,
         "lesson_id": str(request.lesson_id) if request.lesson_id else None,
+        "kb_document_id": str(request.kb_document_id) if request.kb_document_id else None,
         "block_type": request.block_type,
         "has_selected_text": bool(request.selected_text),
     }
@@ -367,7 +384,7 @@ async def _persist(
             "origin": reply.origin,
             "refusal_reason": reply.refusal_reason,
             "provider_type": provider_type,
-            "sources": [s["lesson_id"] for s in reply.sources],
+            "sources": [s.get("lesson_id") or s.get("document_id") for s in reply.sources],
             "latency_ms": latency_ms,
         },
     )

@@ -24,7 +24,9 @@ BASE_PERMISSIONS: dict[str, frozenset[str]] = {
     "admin": frozenset({"*"}),
     "employee": frozenset({"profile:read:self", "assignments:read:self", "lessons:take"}),
     # Content managers publish their own work and see answer keys (spec §12.10).
-    "methodist": frozenset({"lessons:manage", "lessons:publish", "courses:manage", "courses:read"}),
+    "methodist": frozenset(
+        {"lessons:manage", "lessons:publish", "courses:manage", "courses:read", "kb:spaces:create"}
+    ),
     "department_manager": frozenset(
         {
             "employees:read:department",
@@ -39,10 +41,17 @@ BASE_PERMISSIONS: dict[str, frozenset[str]] = {
 GRANTABLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "employee": frozenset(),
     "methodist": frozenset(
-        {"lessons:manage", "courses:manage", "lessons:publish", "notification_templates:manage"}
+        {
+            "lessons:manage",
+            "courses:manage",
+            "lessons:publish",
+            "notification_templates:manage",
+            "kb:spaces:create",
+        }
     ),
     "department_manager": frozenset(
         {
+            "kb:spaces:create",
             "assignments:create:department",
             "employees:read:department",
             "assignments:read:department",
