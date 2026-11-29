@@ -20,8 +20,8 @@ from litestar.response import ServerSentEvent, ServerSentEventMessage
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import admin_guard, load_current_user
-from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError, field_error
+from app.core.auth import load_current_user
+from app.core.errors import ConflictError, NotFoundError, ValidationError, field_error
 from app.core.permissions import CurrentUser
 from app.core.schemas import Limit, Offset, Page
 from app.core.security import decode_stream_ticket, decode_token
@@ -198,7 +198,6 @@ async def _rollback(
 class AIController(Controller):
     path = "/ai"
     tags = ["AI agent"]
-    guards = [admin_guard]
 
     # ------------------------------------------------------------- models
 
@@ -529,8 +528,6 @@ async def _stream_principal(request: Request[Any, Any, Any], run_id: uuid.UUID, 
         user = await load_current_user(session, organization_id, user_id)
         if user is None:
             raise NotAuthorizedException("Authentication required")
-        if not user.is_admin:
-            raise ForbiddenError("Administrator role required")
         owned = await session.scalar(
             select(AIRun.id).where(
                 AIRun.id == run_id, AIRun.user_id == user.id, AIRun.organization_id == user.organization_id

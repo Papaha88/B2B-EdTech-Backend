@@ -1,7 +1,7 @@
 """Journal of agent actions: human-readable descriptions, "before" snapshots and compensations for rollback.
 
 Every mutating API call of the agent is recorded with how to undo it. Undo is semantic (compensating API
-calls made as the administrator), not a database restore: creations are deleted, updates restore the
+calls made as the user), not a database restore: creations are deleted, updates restore the
 previous values, assignments are revoked. Operations that cannot be undone through the API (deletions,
 publishing a new version of an existing lesson, sent invitations) are marked irreversible — the agent asks
 for confirmation before deletions anyway.

@@ -2,7 +2,7 @@
 
 A run is resumable: every step re-reads its state from the database, so a run paused for confirmation
 continues from the first tool call of the last assistant message that has no tool result yet.
-Everything the administrator should see live (tokens, tool calls, actions, statuses) is published to the
+Everything the user should see live (tokens, tool calls, actions, statuses) is published to the
 run's event stream; persisted messages are published as `message` events.
 """
 
@@ -64,7 +64,7 @@ class Snapshot:
     model_id: str
     conversation_id: uuid.UUID
     principal: Principal | None
-    admin_name: str
+    user_name: str
     org_name: str
     messages: list[AIMessage]
     attachments: dict[str, AIAttachment]
@@ -335,7 +335,7 @@ class RunExecutor:
                 )
             }
             principal = None
-            if user is not None and user.status == UserStatus.active and user.role_code == "admin":
+            if user is not None and user.status == UserStatus.active:
                 principal = Principal(user.id, user.organization_id, user.role_code, user.email)
             return Snapshot(
                 run_id=run.id,
@@ -346,7 +346,7 @@ class RunExecutor:
                 model_id=run.model or (conversation.model if conversation else ""),
                 conversation_id=run.conversation_id,
                 principal=principal,
-                admin_name=user.full_name if user else "",
+                user_name=user.full_name if user else "",
                 org_name=org_name or "",
                 messages=messages,
                 attachments=attachments,
@@ -365,7 +365,7 @@ class RunExecutor:
                 run = await session.get(AIRun, self.run_id, with_for_update=True)
                 if run is not None and run.status == AIRunStatus.cancelled:
                     closed = await close_dangling_tool_calls(
-                        session, run.conversation_id, "cancelled by the administrator"
+                        session, run.conversation_id, "cancelled by the user"
                     )
             await publish_messages(self.deps.bus, self.run_id, closed)
         except Exception as exc:
@@ -392,8 +392,8 @@ class RunExecutor:
                 return
             if state.principal is None:
                 await self._fail(
-                    "The requesting user is no longer an active administrator",
-                    "Запрос остановлен: у пользователя больше нет прав администратора.",
+                    "The requesting user is no longer active",
+                    "Запрос остановлен: учётная запись пользователя неактивна.",
                 )
                 return
             try:
@@ -641,7 +641,7 @@ class RunExecutor:
             reversible=prepared.reversible_hint,
         )
         if decision is not None and decision.get("decision") != "approved":
-            payload = {"status": "declined_by_administrator", "comment": decision.get("comment")}
+            payload = {"status": "declined_by_user", "comment": decision.get("comment")}
             return ToolOutcome(
                 json.dumps(payload, ensure_ascii=False),
                 True,
@@ -751,8 +751,9 @@ class RunExecutor:
             for a in state.attachments.values()
         )
         system = build_system_prompt(
-            admin_name=state.admin_name,
-            admin_email=state.principal.email,
+            user_name=state.user_name,
+            user_email=state.principal.email,
+            role_code=state.principal.role_code,
             org_name=state.org_name,
             model=model,
             now=utcnow(),
@@ -792,7 +793,7 @@ class RunExecutor:
         if message.role == AIMessageRole.assistant:
             content = message.content or ""
             if message.kind == "rollback":
-                content = f"[System note: the administrator rolled back actions]\n{content}"
+                content = f"[System note: the user rolled back actions]\n{content}"
             entry: dict[str, Any] = {"role": "assistant", "content": content}
             if message.tool_calls:
                 entry["tool_calls"] = [

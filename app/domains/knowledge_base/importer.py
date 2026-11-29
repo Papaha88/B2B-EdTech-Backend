@@ -107,6 +107,12 @@ class Imported:
     note: str | None
 
 
+async def markdown_page(session: AsyncSession, space_id: uuid.UUID, text: str) -> Node:
+    """A page from Markdown; [[Title]] links resolve to documents of the same space."""
+    resolved = await documents.resolve_titles(session, space_id, markdown.wiki_titles(text))
+    return markdown.parse(text, lambda t: resolved.get(t.lower()))
+
+
 async def import_file(
     session: AsyncSession,
     user: CurrentUser,
@@ -143,8 +149,7 @@ async def import_file(
     elif detected.file_format == "txt":
         text = content.decode("utf-8-sig", "replace")
         if suffix in MARKDOWN_SUFFIXES:
-            resolved = await documents.resolve_titles(session, space.id, markdown.wiki_titles(text))
-            doc = markdown.parse(text, lambda t: resolved.get(t.lower()))
+            doc = await markdown_page(session, space.id, text)
         else:
             doc = doc_from_blocks(text_blocks(text))
     kind = KBDocumentKind.page if doc is not None else KBDocumentKind.file

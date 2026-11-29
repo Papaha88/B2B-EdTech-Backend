@@ -11,7 +11,7 @@ from litestar.testing import AsyncTestClient
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.base import AIRunStatus
+from app.db.base import AIRunStatus, UserStatus
 from app.db.models import AIRun, Assignment, AuditRecord, Course, Lesson, User
 from app.db.session import get_sessionmaker
 from app.domains.ai.attachments import detect, extract_text_sync
@@ -273,7 +273,7 @@ async def test_destructive_actions_need_confirmation(client: AsyncTestClient[Any
     assert declined.json()["status"] == "queued"
     await run_agent(app, llm)
     run = (await client.get(f"/api/v1/ai/runs/{run_id}", headers=org.h)).json()
-    assert run["status"] == "completed" and run["messages"][-1]["content"] == "declined_by_administrator"
+    assert run["status"] == "completed" and run["messages"][-1]["content"] == "declined_by_user"
     assert (await client.get(f"/api/v1/employees/{victim['id']}", headers=org.h)).status_code == 200
     again = await client.post(f"/api/v1/ai/runs/{run_id}/confirm", json={"approve": True}, headers=org.h)
     assert again.status_code == 409
@@ -304,13 +304,23 @@ async def test_destructive_actions_need_confirmation(client: AsyncTestClient[Any
     assert roles[-3:] == ["assistant", "tool", "user"]  # history stays a valid tool-calling transcript
 
 
-async def test_agent_cannot_escape_admin_rights(client: AsyncTestClient[Any], app: Any) -> None:
+async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any], app: Any) -> None:
     org = await register(client)
     other = await register(client, "Other Org")
     foreign = await other.department("Secret")
     emp, eh = await org.employee("plain@example.com")
-    assert (await client.get("/api/v1/ai/models", headers=eh)).status_code == 403
-    assert (await client.post("/api/v1/ai/conversations", json={}, headers=eh)).status_code == 403
+    assert (await client.get("/api/v1/ai/models", headers=eh)).status_code == 200
+    before = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
+    mine = await start_conversation(client, eh)
+    assert (await send(client, eh, mine["id"], "Создай отдел Hack")).status_code == 202
+    after = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
+    assert after == before - 1  # an employee's agent request is charged to the tariff quota
+    llm = ScriptedLLM(tools(api("POST", "/departments", body={"name": "Hack"})), say("Нет прав"))
+    await run_agent(app, llm)
+    assert "employee" in llm.requests[0]["messages"][0]["content"]
+    denied = [m for m in llm.requests[1]["messages"] if m["role"] == "tool"]
+    assert json.loads(denied[0]["content"])["status"] == 403  # the employee's agent has the employee's rights
+    assert (await client.get(f"/api/v1/ai/conversations/{mine['id']}", headers=org.h)).status_code == 404
 
     conv = await start_conversation(client, org.h)
     assert (await client.get(f"/api/v1/ai/conversations/{conv['id']}", headers=other.h)).status_code == 404
@@ -331,13 +341,13 @@ async def test_agent_cannot_escape_admin_rights(client: AsyncTestClient[Any], ap
     assert json.loads(results[0]["content"])["status"] == 404  # tenant isolation applies to the agent too
     assert all("error" in json.loads(r["content"]) for r in results[1:])
 
-    # the requester loses admin rights -> the run stops before calling the model again
+    # the requester is blocked -> the run stops before calling the model again
     await send(client, org.h, conv["id"], "Ещё раз")
     async with get_sessionmaker()() as session:
         admin = await session.scalar(
             select(User).where(User.organization_id == uuid.UUID(org.id), User.role_code == "admin")
         )
-        admin.role_code = "employee"
+        admin.status = UserStatus.blocked
         await session.commit()
     llm = ScriptedLLM()
     await run_agent(app, llm)

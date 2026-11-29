@@ -13,9 +13,12 @@ from app.core.events import emit_event
 from app.core.permissions import CurrentUser
 from app.db.base import AI_ACTIVE_RUN_STATUSES, AIAttachmentKind, AIMessageRole, AIRunStatus, utcnow
 from app.db.models import AIAttachment, AIConversation, AIMessage, AIRun
+from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
 from app.domains.ai.catalog import get_catalog
 from app.domains.ai.runtime import add_message, close_dangling_tool_calls
+from app.domains.assistant import quota
+from app.domains.assistant.providers import plan_ai
 
 DEFAULT_TITLE = "Новый диалог"
 
@@ -177,6 +180,8 @@ async def post_message(
     if model_id:
         conversation.model = get_catalog().get(model_id).id
     attachments = await _prepare_uploads(session, user, conversation, uploads, conversation.model)
+    if not user.is_admin:
+        await quota.reserve(get_sessionmaker(), user, (await plan_ai(session, user.organization_id)).limit)
     run = AIRun(
         id=uuid.uuid4(),
         conversation_id=conversation.id,
@@ -247,9 +252,7 @@ async def cancel(
     run.finished_at = utcnow()
     closed: list[AIMessage] = []
     if previous != AIRunStatus.running:  # a running executor closes its own tool calls when it notices
-        closed = await close_dangling_tool_calls(
-            session, run.conversation_id, "cancelled by the administrator"
-        )
+        closed = await close_dangling_tool_calls(session, run.conversation_id, "cancelled by the user")
     return run, closed
 
 

@@ -1,4 +1,4 @@
-"""Rollback of agent actions: compensating API calls in reverse order, made as the administrator."""
+"""Rollback of agent actions: compensating API calls in reverse order, made as the user who ran the agent."""
 
 import uuid
 from collections import defaultdict

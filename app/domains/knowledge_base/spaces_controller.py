@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ValidationError
 from app.core.permissions import CurrentUser
+from app.db.base import KBVersionReason
 from app.domains.knowledge_base import access, documents, importer, links, spaces, views
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.schemas import (
@@ -132,8 +133,15 @@ class KBSpaceController(Controller):
         self, db_session: AsyncSession, current_user: CurrentUser, space_id: uuid.UUID, data: DocumentCreate
     ) -> DocumentResponse:
         space, _ = await access.get_space(db_session, current_user, space_id)
+        content = await importer.markdown_page(db_session, space.id, data.markdown) if data.markdown else None
         document = await documents.create(
-            db_session, current_user, space, parent_id=data.parent_id, title=data.title
+            db_session,
+            current_user,
+            space,
+            parent_id=data.parent_id,
+            title=data.title,
+            doc=content,
+            reason=KBVersionReason.import_ if content is not None else None,
         )
         for related_id in dict.fromkeys(data.related_ids):
             await links.add_relation(db_session, current_user, document, related_id)

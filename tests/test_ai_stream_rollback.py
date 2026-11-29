@@ -92,7 +92,7 @@ async def test_live_stream_of_tokens_and_actions(client: AsyncTestClient[Any], a
     ticket = other_run["stream_url"].split("ticket=")[1]
     assert (await client.get(f"{url}?ticket={ticket}")).status_code == 401
     emp, eh = await org.employee("e@example.com")
-    assert (await client.get(url, headers=eh)).status_code == 403
+    assert (await client.get(url, headers=eh)).status_code == 404  # a colleague's run is not visible
 
 
 async def test_failed_run_streams_failure(client: AsyncTestClient[Any], app: Any) -> None:
@@ -195,7 +195,7 @@ async def test_rollback_of_a_whole_run(client: AsyncTestClient[Any], app: Any) -
     llm = ScriptedLLM(say("ok"))
     await run_agent(app, llm)
     notes = [m["content"] for m in llm.requests[0]["messages"] if m["role"] == "assistant" and m["content"]]
-    assert any(n.startswith("[System note: the administrator rolled back actions]") for n in notes)
+    assert any(n.startswith("[System note: the user rolled back actions]") for n in notes)
     audit = (await client.get("/api/v1/audit-log?action=ai.rollback", headers=org.h)).json()["items"]
     assert audit and audit[0]["metadata"]["rolled_back"] == 5
 

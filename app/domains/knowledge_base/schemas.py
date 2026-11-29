@@ -67,6 +67,7 @@ class DocumentCreate(Schema, kw_only=True):
     title: Title = ""
     parent_id: uuid.UUID | None = None
     related_ids: Annotated[list[uuid.UUID], msgspec.Meta(max_length=50)] = []
+    markdown: Annotated[str, msgspec.Meta(max_length=200_000)] | None = None
 
 
 class DocumentUpdate(Schema, kw_only=True):
@@ -196,6 +197,24 @@ class ProposalResponse(Schema, kw_only=True):
     applied_version_id: uuid.UUID | None
     created_at: datetime
     can_apply: bool
+
+
+class ProposalOperationIn(Schema, kw_only=True):
+    op: Literal["replace", "insert_after", "insert_before", "delete"]
+    block_id: Annotated[str, msgspec.Meta(min_length=1, max_length=64)]
+    markdown: Annotated[str, msgspec.Meta(max_length=50_000)] = ""
+
+
+class ProposalCreate(Schema, kw_only=True):
+    summary: Annotated[str, msgspec.Meta(max_length=500)] = ""
+    operations: Annotated[list[ProposalOperationIn], msgspec.Meta(min_length=1, max_length=50)]
+
+
+class PageMarkdownResponse(Schema, kw_only=True):
+    id: uuid.UUID
+    title: str
+    revision: int
+    markdown: str
 
 
 class ProposalApply(Schema, kw_only=True):

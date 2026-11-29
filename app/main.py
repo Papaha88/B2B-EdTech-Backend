@@ -44,6 +44,7 @@ from app.domains.calendar.google_controller import CalendarGoogleController
 from app.domains.courses.controller import CatalogController, CourseController
 from app.domains.departments.controller import DepartmentController
 from app.domains.kb.controller import KnowledgeIndexController, LessonDocumentController
+from app.domains.kb.search_controller import KnowledgeSearchController
 from app.domains.knowledge_base.ai_controller import KBAIController
 from app.domains.knowledge_base.documents_controller import KBDocumentController, KBLookupController
 from app.domains.knowledge_base.proposals_controller import KBCollabInternalController, KBProposalController
@@ -116,6 +117,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
             AIProviderSettingsController,
             LessonDocumentController,
             KnowledgeIndexController,
+            KnowledgeSearchController,
             KBSpaceController,
             KBDocumentController,
             KBLookupController,

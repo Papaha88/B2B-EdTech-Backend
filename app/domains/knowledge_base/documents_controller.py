@@ -11,10 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ValidationError
 from app.core.permissions import CurrentUser
-from app.db.base import KBFileRole
+from app.db.base import KBDocumentKind, KBFileRole
+from app.domains.ai.tools import AGENT_HEADER
 from app.domains.kb import search as kb_search
 from app.domains.knowledge_base import (
     access,
+    contents,
     documents,
     files,
     importer,
@@ -26,6 +28,8 @@ from app.domains.knowledge_base import (
 )
 from app.domains.knowledge_base import graph as kb_graph
 from app.domains.knowledge_base.access import Level
+from app.domains.knowledge_base.content import render
+from app.domains.knowledge_base.proposals import Draft
 from app.domains.knowledge_base.schemas import (
     CollabAccess,
     CollabUser,
@@ -40,6 +44,8 @@ from app.domains.knowledge_base.schemas import (
     GraphResponse,
     LinkResponse,
     LookupItem,
+    PageMarkdownResponse,
+    ProposalCreate,
     ProposalResponse,
     RelationCreate,
     ResponsiblesReplace,
@@ -291,6 +297,52 @@ class KBDocumentController(Controller):
         document, level = await access.get_document(db_session, current_user, document_id)
         rows = await proposals.list_for_document(db_session, document, pending_only=pending)
         return [views.proposal(p, level) for p in rows]
+
+    @post(
+        "/{document_id:uuid}/proposals",
+        status_code=201,
+        summary="Propose block-level changes of a page (readers propose, approvers apply)",
+    )
+    async def create_proposal(
+        self,
+        db_session: AsyncSession,
+        current_user: CurrentUser,
+        document_id: uuid.UUID,
+        data: ProposalCreate,
+        request: Request[CurrentUser, Token, State],
+    ) -> ProposalResponse:
+        """Operations target top-level blocks by the ids from GET .../markdown; new content is Markdown.
+        Nothing changes until someone with the approve level applies the proposal."""
+        document, level = await access.get_document(db_session, current_user, document_id)
+        by_agent = request.headers.get(AGENT_HEADER) is not None
+        proposal = await proposals.create(
+            db_session,
+            current_user,
+            document,
+            summary=data.summary,
+            drafts=[Draft(op=o.op, block_id=o.block_id, markdown=o.markdown) for o in data.operations],
+            author_type="ai" if by_agent else "user",
+            source="ai_agent" if by_agent else "user",
+        )
+        return views.proposal(proposal, level)
+
+    @get(
+        "/{document_id:uuid}/markdown", summary="A page as Markdown with a block-id marker before every block"
+    )
+    async def page_markdown(
+        self, db_session: AsyncSession, current_user: CurrentUser, document_id: uuid.UUID
+    ) -> PageMarkdownResponse:
+        """Every top-level block starts with `<!-- block:ID -->`; the ids are what proposals refer to."""
+        document, _ = await access.get_document(db_session, current_user, document_id)
+        if document.kind != KBDocumentKind.page:
+            raise ValidationError.single("document_id", "NOT_A_PAGE", "The document is a file, not a page")
+        stored = await contents.get_content(db_session, document.id)
+        return PageMarkdownResponse(
+            id=document.id,
+            title=document.title,
+            revision=stored.revision,
+            markdown=render.blocks_with_ids(stored.content_json),
+        )
 
     @get("/{document_id:uuid}/collab-access", summary="Rights of the caller for the collab connection")
     async def collab_access(

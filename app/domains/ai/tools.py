@@ -1,5 +1,5 @@
-"""Agent tools. Every action goes through the real HTTP API in-process, authenticated as the admin
-who asked — so the agent has exactly the admin's rights, validation, audit trail and domain events."""
+"""Agent tools. Every action goes through the real HTTP API in-process, authenticated as the user
+who asked — so the agent has exactly the user's rights, validation, audit trail and domain events."""
 
 import json
 import re
@@ -22,6 +22,7 @@ BLOCKED_PREFIXES = (
 )
 HIDDEN_FROM_CATALOG = BLOCKED_PREFIXES + (f"{API_PREFIX}/health", f"{API_PREFIX}/version")
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+AGENT_HEADER = "X-AI-Agent"
 DESTRUCTIVE_SUFFIXES = ("/revoke", "/archive")
 
 
@@ -71,7 +72,7 @@ def is_destructive(method: str, path: str) -> bool:
 
 
 class ApiGateway:
-    """Calls the Litestar app in-process (ASGI) with a freshly minted token of the acting admin."""
+    """Calls the Litestar app in-process (ASGI) with a freshly minted token of the acting user."""
 
     def __init__(self, app: Litestar) -> None:
         self.app = app
@@ -110,7 +111,11 @@ class ApiGateway:
             if files is None and method.upper() not in ("GET", "DELETE") and body is not None
             else None,
             files=files,
-            headers={"Authorization": f"Bearer {token}", "X-Request-ID": request_id},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Request-ID": request_id,
+                AGENT_HEADER: "1",
+            },
         )
         content_type = response.headers.get("content-type", "")
         if response.status_code == 204 or not response.content:
@@ -249,9 +254,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "function": {
             "name": "call_api",
             "description": (
-                "Call one LMS REST API operation on behalf of the administrator (same permissions). "
+                "Call one LMS REST API operation on behalf of the user (same permissions). "
                 "Use the API catalog from the system prompt. Returns the HTTP status and JSON body. "
-                "DELETE and .../revoke, .../archive operations pause for the administrator's confirmation."
+                "DELETE and .../revoke, .../archive operations pause for the user's confirmation."
             ),
             "parameters": {
                 "type": "object",
@@ -274,7 +279,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "intent": {
                         "type": "string",
                         "description": (
-                            "One short sentence for the administrator, in their language, saying what this call "
+                            "One short sentence for the user, in their language, saying what this call "
                             "does, e.g. 'Создаю урок «Холодные звонки»'. Shown live in the UI."
                         ),
                     },
@@ -302,7 +307,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_attachment",
-            "description": "Read the extracted text of a document the administrator attached (paged by characters).",
+            "description": "Read the extracted text of a document the user attached (paged by characters).",
             "parameters": {
                 "type": "object",
                 "properties": {

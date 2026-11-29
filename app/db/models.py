@@ -1356,7 +1356,7 @@ class KBChangeProposal(UUIDPk, Timestamps, Base):
     space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_spaces.id", ondelete="CASCADE"))
     document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_documents.id", ondelete="CASCADE"))
     author_type: Mapped[str] = mapped_column(String(8))  # ai | user
-    source: Mapped[str] = mapped_column(String(16))  # ai_chat | user | meeting
+    source: Mapped[str] = mapped_column(String(16))  # ai_chat | ai_agent | user | meeting
     requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     chat_message_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("ai_chat_messages.id", ondelete="SET NULL")
