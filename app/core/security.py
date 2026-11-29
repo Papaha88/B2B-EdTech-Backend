@@ -3,6 +3,8 @@
 import hashlib
 import secrets
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache
 from typing import Any
@@ -70,25 +72,63 @@ def _encode(sub: str, ttl: timedelta, extras: dict[str, Any]) -> str:
     return token.encode(secret=settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
+LINKED_ACCOUNTS_CLAIM = "linked_user_ids"
+MAX_LINKED_ACCOUNTS = 20
+
+
+@dataclass(frozen=True, slots=True)
+class TokenClaims:
+    organization_id: uuid.UUID
+    user_id: uuid.UUID
+    linked_user_ids: tuple[uuid.UUID, ...]
+
+
+def linked_user_ids(extras: dict[str, Any], user_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+    """Accounts (same person, other organizations) proven with credentials at sign-in; always includes `user_id`."""
+    raw = extras.get(LINKED_ACCOUNTS_CLAIM)
+    ids: list[uuid.UUID] = [user_id]
+    if isinstance(raw, list):
+        for item in raw[:MAX_LINKED_ACCOUNTS]:
+            try:
+                parsed = uuid.UUID(str(item))
+            except ValueError:
+                continue
+            if parsed not in ids:
+                ids.append(parsed)
+    return tuple(ids)
+
+
 def create_token_pair(
-    *, user_id: uuid.UUID, organization_id: uuid.UUID, role_code: str, email: str
+    *,
+    user_id: uuid.UUID,
+    organization_id: uuid.UUID,
+    role_code: str,
+    email: str,
+    linked: Sequence[uuid.UUID] = (),
 ) -> dict[str, str]:
     settings = get_settings()
+    linked_claim = [str(i) for i in dict.fromkeys([user_id, *linked])][:MAX_LINKED_ACCOUNTS]
     access = _encode(
         str(organization_id),
         timedelta(minutes=settings.jwt_access_token_expire_minutes),
-        {"user_id": str(user_id), "token_type": "access", "role_code": role_code, "email": email},
+        {
+            "user_id": str(user_id),
+            "token_type": "access",
+            "role_code": role_code,
+            "email": email,
+            LINKED_ACCOUNTS_CLAIM: linked_claim,
+        },
     )
     refresh = _encode(
         str(organization_id),
         timedelta(days=settings.jwt_refresh_token_expire_days),
-        {"user_id": str(user_id), "token_type": "refresh"},
+        {"user_id": str(user_id), "token_type": "refresh", LINKED_ACCOUNTS_CLAIM: linked_claim},
     )
     return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
 
 
-def decode_token(encoded: str, expected_type: str) -> tuple[uuid.UUID, uuid.UUID]:
-    """Return (organization_id, user_id) or raise NotAuthorizedException."""
+def decode_token_claims(encoded: str, expected_type: str) -> TokenClaims:
+    """Decode a signed token of `expected_type` or raise NotAuthorizedException."""
     settings = get_settings()
     try:
         token = Token.decode(
@@ -96,11 +136,22 @@ def decode_token(encoded: str, expected_type: str) -> tuple[uuid.UUID, uuid.UUID
         )
         if token.extras.get("token_type") != expected_type:
             raise NotAuthorizedException("Invalid token type")
-        return uuid.UUID(token.sub), uuid.UUID(str(token.extras["user_id"]))
+        user_id = uuid.UUID(str(token.extras["user_id"]))
+        return TokenClaims(
+            organization_id=uuid.UUID(token.sub),
+            user_id=user_id,
+            linked_user_ids=linked_user_ids(token.extras, user_id),
+        )
     except NotAuthorizedException:
         raise
     except Exception as exc:  # malformed claims
         raise NotAuthorizedException("Invalid token") from exc
+
+
+def decode_token(encoded: str, expected_type: str) -> tuple[uuid.UUID, uuid.UUID]:
+    """Return (organization_id, user_id) or raise NotAuthorizedException."""
+    claims = decode_token_claims(encoded, expected_type)
+    return claims.organization_id, claims.user_id
 
 
 # ------------------------------------------------------------------ Fernet (secrets inside the email queue)

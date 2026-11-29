@@ -38,7 +38,7 @@ from app.domains.assistant.controller import (
     EscalationController,
 )
 from app.domains.audit.controller import AuditController
-from app.domains.auth.controller import build_auth_controller
+from app.domains.auth.controller import SessionController, build_auth_controller
 from app.domains.calendar.controller import CalendarController
 from app.domains.calendar.google_controller import CalendarGoogleController
 from app.domains.courses.controller import CatalogController, CourseController
@@ -92,6 +92,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
         route_handlers=[
             SystemController,
             build_auth_controller(rate_limit),
+            SessionController,
             MeController,
             EmployeeController,
             DepartmentController,

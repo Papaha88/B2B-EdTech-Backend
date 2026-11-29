@@ -208,6 +208,7 @@ class User(UUIDPk, Timestamps, Base):
         str_enum(UserStatus, "user_status"), default=UserStatus.pending
     )
     role_code: Mapped[str] = mapped_column(ForeignKey("roles.code"), default="employee")
+    last_login_at: Mapped[datetime | None]
 
     grants: Mapped[list[UserRoleAssignment]] = relationship(
         back_populates="user",
