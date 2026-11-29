@@ -1,0 +1,35 @@
+# Isolated test stack: docker compose -f docker-compose.test.yml run --rm --build tests
+name: edtech-test
+
+services:
+  postgres-test:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: edtech
+      POSTGRES_PASSWORD: edtech
+      POSTGRES_DB: edtech_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edtech -d edtech_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  tests:
+    build: { context: ., target: dev }
+    environment:
+      ENVIRONMENT: test
+      DATABASE_URL: postgresql+asyncpg://edtech:edtech@postgres-test:5432/edtech_test
+      REDIS_URL: ""
+      JWT_SECRET: test-secret-test-secret-test-secret
+      LESSON_IMAGE_STORAGE_PATH: /tmp/lesson-images
+      RATE_LIMIT_ATTEMPTS: "1000"
+      AI_API_KEY: test-key
+      AI_ATTACHMENT_STORAGE_PATH: /tmp/ai-attachments
+      AI_EMBEDDING_MODEL: ""
+      LESSON_DOCUMENT_STORAGE_PATH: /tmp/lesson-documents
+      KB_FILE_STORAGE_PATH: /tmp/kb-files
+    command: ["pytest", "-q"]
+    depends_on:
+      postgres-test: { condition: service_healthy }

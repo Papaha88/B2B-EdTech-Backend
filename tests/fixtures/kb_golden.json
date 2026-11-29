@@ -1,0 +1,80 @@
+{
+  "type": "doc",
+  "content": [
+    { "type": "heading", "attrs": { "id": "h1", "level": 1 }, "content": [{ "type": "text", "text": "Регламент" }] },
+    {
+      "type": "paragraph",
+      "attrs": { "id": "p1" },
+      "content": [
+        { "type": "text", "text": "Жирный", "marks": [{ "type": "bold" }] },
+        { "type": "text", "text": " курсив", "marks": [{ "type": "italic" }, { "type": "underline" }] },
+        { "type": "text", "text": " зачёркнутый", "marks": [{ "type": "strike" }] },
+        { "type": "text", "text": " код", "marks": [{ "type": "code" }] },
+        { "type": "hardBreak" },
+        { "type": "text", "text": "ссылка", "marks": [{ "type": "link", "attrs": { "href": "https://example.com" } }] },
+        {
+          "type": "docMention",
+          "attrs": { "documentId": "6f0b7f2a-8b1e-4c5e-9d8a-1f2e3d4c5b6a", "blockId": "b-7", "label": "Политика" }
+        }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "attrs": { "id": "ul" },
+      "content": [
+        { "type": "listItem", "attrs": { "id": "li1" }, "content": [{ "type": "paragraph", "attrs": { "id": "p2" }, "content": [{ "type": "text", "text": "пункт" }] }] }
+      ]
+    },
+    {
+      "type": "orderedList",
+      "attrs": { "id": "ol", "start": 3 },
+      "content": [
+        { "type": "listItem", "attrs": { "id": "li2" }, "content": [{ "type": "paragraph", "attrs": { "id": "p3" }, "content": [{ "type": "text", "text": "три" }] }] }
+      ]
+    },
+    {
+      "type": "taskList",
+      "attrs": { "id": "tl" },
+      "content": [
+        { "type": "taskItem", "attrs": { "id": "ti", "checked": true }, "content": [{ "type": "paragraph", "attrs": { "id": "p4" }, "content": [{ "type": "text", "text": "готово" }] }] }
+      ]
+    },
+    { "type": "blockquote", "attrs": { "id": "q" }, "content": [{ "type": "paragraph", "attrs": { "id": "p5" }, "content": [{ "type": "text", "text": "цитата" }] }] },
+    { "type": "codeBlock", "attrs": { "id": "c", "language": "python" }, "content": [{ "type": "text", "text": "print(1)" }] },
+    { "type": "horizontalRule", "attrs": { "id": "hr" } },
+    {
+      "type": "table",
+      "attrs": { "id": "t" },
+      "content": [
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableHeader", "attrs": { "colspan": 1, "rowspan": 1, "colwidth": [120] }, "content": [{ "type": "paragraph", "attrs": { "id": "p6" }, "content": [{ "type": "text", "text": "A" }] }] },
+            { "type": "tableHeader", "attrs": { "colspan": 1, "rowspan": 1, "colwidth": null }, "content": [{ "type": "paragraph", "attrs": { "id": "p7" }, "content": [{ "type": "text", "text": "B" }] }] }
+          ]
+        },
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableCell", "attrs": { "colspan": 2, "rowspan": 1, "colwidth": null }, "content": [{ "type": "paragraph", "attrs": { "id": "p8" }, "content": [{ "type": "text", "text": "1" }] }] }
+          ]
+        }
+      ]
+    },
+    { "type": "image", "attrs": { "id": "img", "fileId": "0b8a3f5e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", "alt": "схема" } },
+    {
+      "type": "fileAttachment",
+      "attrs": { "id": "fa", "fileId": "1c9b4a6f-2d3e-4f5a-9b0c-1d2e3f4a5b6c", "name": "договор.pdf", "size": 1024, "mime": "application/pdf" }
+    },
+    { "type": "callout", "attrs": { "id": "co", "variant": "warning" }, "content": [{ "type": "paragraph", "attrs": { "id": "p9" }, "content": [{ "type": "text", "text": "Внимание" }] }] },
+    {
+      "type": "details",
+      "attrs": { "id": "d", "open": true },
+      "content": [
+        { "type": "detailsSummary", "content": [{ "type": "text", "text": "Подробнее" }] },
+        { "type": "detailsContent", "content": [{ "type": "paragraph", "attrs": { "id": "p10" }, "content": [{ "type": "text", "text": "скрыто" }] }] }
+      ]
+    },
+    { "type": "docLink", "attrs": { "id": "dl", "documentId": "6f0b7f2a-8b1e-4c5e-9d8a-1f2e3d4c5b6a", "blockId": null, "label": "Политика" } }
+  ]
+}

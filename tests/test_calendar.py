@@ -1,893 +1,767 @@
-"""Corporate calendar (docs/AGENTS.md §24)."""
+"""Corporate calendar: storage (task 03), access rules and private projections (04), range read (05)."""
 
-from __future__ import annotations
-
+import os
+import subprocess
+import sys
+import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from litestar.testing import AsyncTestClient
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, insert, select, text
+from sqlalchemy.exc import IntegrityError
 
-from app.api.errors import (
-    AuthorizationError,
-    ConflictError,
-    NotFoundError,
-    ValidationError,
-)
-from app.assignments.models import Assignment
-from app.auth.jwt_auth import create_access_token
-from app.calendar import service
-from app.calendar.freebusy import get_free_busy, merge_intervals
-from app.calendar.models import CalendarEvent, CalendarEventAttendee
-from app.departments.models import Department
-from app.events.models import OutboxEvent
-from app.infrastructure.db.engine import dispose_engine, get_session_factory
-from app.lessons.service import add_block, create_lesson, publish_lesson
-from app.notifications.models import EmailTask
-from app.organizations.models import Organization
-from app.users.models import User
+from app.config import get_settings
+from app.core.permissions import CurrentUser
+from app.db.models import Assignment, CalendarEvent, CalendarEventAttendee, Lesson, User
+from app.db.session import get_sessionmaker
+from app.domains.calendar import access, timeutil
+from tests.conftest import Org, register
 
-T0 = datetime(2026, 10, 25, 11, 0, tzinfo=UTC)
-HOUR = timedelta(hours=1)
+EVENTS = "/api/v1/calendar/events"
+MSK = "Europe/Moscow"
+
+SECRET_TITLE = "Приём у врача"
+SECRET_DESCRIPTION = "Клиника на Ленина, кабинет 12"
+SECRET_URL = "https://meet.google.com/abc-private"
 
 
-def at(hours: float) -> datetime:
-    return T0 + timedelta(hours=hours)
+def at(day: int, hour: int = 0, minute: int = 0, month: int = 10) -> datetime:
+    return datetime(2026, month, day, hour, minute, tzinfo=UTC)
 
 
-async def _user(session, organization, name="Emp", role="employee", department=None):
-    user = User(
-        organization_id=organization.id,
-        email=f"{name.lower()}-{uuid.uuid4().hex[:8]}@test.local",
-        first_name=name,
-        last_name="Worker",
-        status="active",
-        role_code=role,
-        department_id=department.id if department else None,
-    )
-    session.add(user)
-    await session.flush()
-    return user
+async def me(client: AsyncTestClient[Any], headers: dict[str, str]) -> str:
+    return (await client.get("/api/v1/me", headers=headers)).json()["id"]
 
 
-async def _lesson(session, organization, admin, *, title="Cloud basics"):
-    lesson = await create_lesson(
-        session, organization_id=organization.id, actor_id=admin.id, title=title
-    )
-    await session.flush()
-    await add_block(
-        session, organization_id=organization.id, actor_id=admin.id,
-        lesson_id=lesson.id, block_type="text", payload={"content": "<p>" + "x" * 3000 + "</p>"},
-    )
-    version = await publish_lesson(
-        session, organization_id=organization.id, actor_id=admin.id, lesson_id=lesson.id
-    )
-    return lesson, version
-
-
-async def _assign(session, organization, admin, employee, lesson, version, **kw):
-    assignment = Assignment(
-        organization_id=organization.id, employee_id=employee.id, lesson_id=lesson.id,
-        lesson_version_id=version.id, assigned_by=admin.id,
-        is_required=kw.pop("required", True), status=kw.pop("status", "assigned"), **kw,
-    )
-    session.add(assignment)
-    await session.flush()
-    return assignment
-
-
-async def _meeting(session, organizer, attendees=(), **kw):
-    return await service.create_event(
-        session,
-        user=organizer,
-        type="internal_meeting",
-        title=kw.pop("title", "Sync"),
-        start_at=kw.pop("start_at", at(0)),
-        end_at=kw.pop("end_at", at(1)),
-        attendee_ids=[u.id for u in attendees],
-        **kw,
-    )
-
-
-async def _emails(session, template=None):
-    query = select(EmailTask)
-    if template:
-        query = query.where(EmailTask.template == template)
-    return list((await session.execute(query)).scalars())
-
-
-@pytest.fixture
-async def team(session, organization, admin):
-    return {
-        "org": organization,
-        "admin": admin,
-        "ann": await _user(session, organization, "Ann"),
-        "bob": await _user(session, organization, "Bob"),
-        "eve": await _user(session, organization, "Eve"),
+async def add_event(org_id: str, owner_id: str, **fields: Any) -> uuid.UUID:
+    """Store an event directly: creating events through the API belongs to later tasks."""
+    values: dict[str, Any] = {
+        "id": uuid.uuid4(),
+        "organization_id": uuid.UUID(org_id),
+        "owner_id": uuid.UUID(owner_id),
+        "type": "internal_meeting",
+        "status": "confirmed",
+        "title": "Планёрка",
+        "start_at": at(26, 10),
+        "end_at": at(26, 11),
+        "timezone": MSK,
+        "all_day": False,
+        "is_busy": True,
+        "version": 1,
     }
-
-
-class TestPureHelpers:
-    def test_merge_intervals_joins_clips_and_drops(self):
-        merged = merge_intervals(
-            [(at(0), at(1)), (at(1), at(2)), (at(1.5), at(3)), (at(5), at(6)), (at(-3), at(-2))],
-            at(0.5), at(5.5),
+    values.update(fields)
+    if values["type"] == "external_google":
+        values.setdefault("external_calendar_id", "primary")
+        values.setdefault("external_event_id", uuid.uuid4().hex)
+    if values.get("start_date") is not None:
+        values["all_day"] = True
+        values["start_at"], values["end_at"] = timeutil.all_day_bounds(
+            values["start_date"], values["end_date"], ZoneInfo(values["timezone"])
         )
-        assert merged == [(at(0.5), at(3)), (at(5), at(5.5))]
-
-    def test_deadline_cell_uses_the_viewers_local_date(self):
-        due = datetime(2026, 10, 25, 22, 30, tzinfo=UTC)
-        day, start, end = service.deadline_bounds(due, "Europe/Moscow")
-        assert day.isoformat() == "2026-10-26"
-        assert start == datetime(2026, 10, 25, 21, 0, tzinfo=UTC)
-        assert end - start == timedelta(days=1)
-        # The same instant is still the 25th in UTC and in New York.
-        assert service.deadline_bounds(due, "UTC")[0].isoformat() == "2026-10-25"
-        assert service.deadline_bounds(due, "America/New_York")[0].isoformat() == "2026-10-25"
-
-    def test_deadline_cell_across_a_dst_change_is_23_or_25_hours(self):
-        due = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)  # CET ends 2026-10-25
-        _, start, end = service.deadline_bounds(due, "Europe/Berlin")
-        assert end - start == timedelta(hours=25)
-
-    def test_timezone_validation(self):
-        assert service.parse_zone(None) == "UTC"
-        assert service.parse_zone("Europe/Moscow") == "Europe/Moscow"
-        for bad in ("Mars/Olympus", "", "../etc/passwd"):
-            with pytest.raises(ValidationError):
-                service.parse_zone(bad)
-
-    def test_slot_length_rounds_up_and_has_a_default(self):
-        assert service.slot_minutes(61) == 2
-        assert service.slot_minutes(900) == 15
-        assert service.slot_minutes(None) == 15
+    async with get_sessionmaker()() as session:
+        await session.execute(insert(CalendarEvent).values(**values))
+        await session.commit()
+    return values["id"]
 
 
-class TestCreateMeeting:
-    async def test_invites_colleagues_and_queues_mail_for_invitees_only(self, session, team):
-        ann, bob, eve = team["ann"], team["bob"], team["eve"]
-        event = await _meeting(session, ann, [bob, eve], title="Разбор урока")
-
-        assert event["type"] == "internal_meeting" and event["version"] == 1
-        assert event["organizer_id"] == str(ann.id)
-        rsvp = {a["user_id"]: a["rsvp_status"] for a in event["attendees"]}
-        assert rsvp == {str(ann.id): "accepted", str(bob.id): "needs_action", str(eve.id): "needs_action"}
-        assert event["my_rsvp"] == "accepted"
-
-        mails = await _emails(session, "calendar_invitation")
-        assert {m.recipient_email for m in mails} == {bob.email, eve.email}
-        assert all(m.payload["title"] == "Разбор урока" for m in mails)
-
-    async def test_outbox_and_audit_carry_no_title_or_description(self, session, team):
-        ann = team["ann"]
-        event = await _meeting(session, ann, title="Увольнение Иванова", description="секрет")
-        outbox = (
-            await session.execute(
-                select(OutboxEvent).where(
-                    OutboxEvent.event_type == "calendar.event_created",
-                    OutboxEvent.aggregate_id == uuid.UUID(event["id"]),
-                )
+async def invite(org_id: str, event_id: uuid.UUID, user_id: str, rsvp: str = "needs_action") -> None:
+    async with get_sessionmaker()() as session:
+        await session.execute(
+            insert(CalendarEventAttendee).values(
+                id=uuid.uuid4(),
+                organization_id=uuid.UUID(org_id),
+                event_id=event_id,
+                user_id=uuid.UUID(user_id),
+                rsvp_status=rsvp,
             )
-        ).scalar_one()
-        assert outbox.organization_id == ann.organization_id and outbox.actor_id == ann.id
-        blob = str(outbox.payload)
-        assert "Увольнение" not in blob and "секрет" not in blob
+        )
+        await session.commit()
 
-        from app.audit.models import AuditRecord
 
-        audits = (
-            await session.execute(
-                select(AuditRecord).where(AuditRecord.target_id == uuid.UUID(event["id"]))
-            )
-        ).scalars()
-        assert "Увольнение" not in str([(a.changes, a.metadata_json) for a in audits])
+async def assign(org: Org, employee_id: str, due_at: str | None = None) -> tuple[str, str]:
+    """A published lesson assigned to the employee: (lesson_id, assignment_id)."""
+    lesson = await org.published_lesson(title="Охрана труда", duration_seconds=1800)
+    body: dict[str, Any] = {"lesson_id": lesson["id"], "employee_ids": [employee_id]}
+    if due_at:
+        body["due_at"] = due_at
+    resp = await org.client.post("/api/v1/assignments", json=body, headers=org.h)
+    assert resp.status_code == 201, resp.text
+    return lesson["id"], resp.json()[0]["id"]
 
-    async def test_department_expands_to_active_subtree_members(self, session, team):
-        org = team["org"]
-        root = Department(organization_id=org.id, name="HQ", path="/x/", depth=0)
-        session.add(root)
-        await session.flush()
-        root.path = f"/{root.id}/"
-        child = Department(organization_id=org.id, name="Dev", path="/tmp/", depth=1, parent_id=root.id)
-        session.add(child)
-        await session.flush()
-        child.path = f"{root.path}{child.id}/"
-        dev = await _user(session, org, "Dev", department=child)
-        blocked = await _user(session, org, "Blocked", department=child)
-        blocked.status = "blocked"
-        outsider = team["bob"]
-        await session.flush()
 
-        event = await _meeting(session, team["ann"], department_id=root.id)
-        ids = {a["user_id"] for a in event["attendees"]}
-        assert ids == {str(team["ann"].id), str(dev.id)}
-        assert str(outsider.id) not in ids and str(blocked.id) not in ids
-        assert event["department_id"] == str(root.id)
+async def listing(
+    client: AsyncTestClient[Any],
+    headers: dict[str, str],
+    start: datetime | str,
+    end: datetime | str,
+    **params: Any,
+) -> Any:
+    query = {
+        "start": start if isinstance(start, str) else start.isoformat(),
+        "end": end if isinstance(end, str) else end.isoformat(),
+        **params,
+    }
+    return await client.get(EVENTS, params=query, headers=headers)
 
-    async def test_foreign_tenant_attendee_or_department_is_not_found(
-        self, session, team, other_organization
-    ):
-        stranger = await _user(session, other_organization, "Stranger")
-        with pytest.raises(NotFoundError):
-            await _meeting(session, team["ann"], [stranger])
-        foreign_dept = Department(organization_id=other_organization.id, name="X", path="/f/", depth=0)
-        session.add(foreign_dept)
-        await session.flush()
-        with pytest.raises(NotFoundError):
-            await _meeting(session, team["ann"], department_id=foreign_dept.id)
 
-    async def test_google_meet_and_custom_link_exclude_each_other(self, session, team):
-        ann = team["ann"]
-        with pytest.raises(ValidationError) as exc:
-            await _meeting(
-                session, ann, auto_create_google_meet=True,
-                custom_meeting_url="https://telemost.yandex.ru/j/1",
-            )
-        assert exc.value.errors[0]["code"] == "MEETING_LINK_CONFLICT"
+async def items(
+    client: AsyncTestClient[Any],
+    headers: dict[str, str],
+    start: datetime | str,
+    end: datetime | str,
+    **params: Any,
+) -> list[dict[str, Any]]:
+    resp = await listing(client, headers, start, end, **params)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["items"]
 
-        custom = await _meeting(session, ann, custom_meeting_url="https://telemost.yandex.ru/j/1")
-        assert custom["meeting_url_source"] == "custom" and custom["conference_status"] is None
 
-        meet = await _meeting(session, ann, auto_create_google_meet=True)
-        assert meet["meeting_url"] is None and meet["conference_status"] == "pending"
+# --------------------------------------------------------------------------- 03: storage
 
-    @pytest.mark.parametrize(
-        "url", ["http://zoom.us/j/1", "javascript:alert(1)", "https://", "https://a b.com", "https://u:p@x.com/"]
+
+def test_migration_applies_and_rolls_back(migrated_db: None) -> None:
+    """Kept first in the file: the tables are recreated before any calendar query is prepared."""
+
+    def alembic(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=os.environ.copy())
+
+    alembic("downgrade", "0008")
+    alembic("upgrade", "head")
+
+
+async def test_four_event_types_and_database_constraints(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    emp, _ = await org.employee("anna@example.com")
+    lesson_id, assignment_id = await assign(org, emp["id"])
+    oid, uid = org.id, emp["id"]
+
+    meeting = await add_event(oid, uid, lesson_id=uuid.UUID(lesson_id), meeting_url="https://zoom.example/1")
+    slot = await add_event(
+        oid, uid, type="study_slot", lesson_id=uuid.UUID(lesson_id), assignment_id=uuid.UUID(assignment_id)
     )
-    async def test_meeting_link_must_be_a_plain_https_url(self, session, team, url):
-        with pytest.raises(ValidationError):
-            await _meeting(session, team["ann"], custom_meeting_url=url)
+    deadline = await add_event(
+        oid,
+        uid,
+        type="lesson_deadline",
+        assignment_id=uuid.UUID(assignment_id),
+        start_date=date(2026, 10, 25),
+        end_date=date(2026, 10, 26),
+        is_busy=False,
+    )
+    google = await add_event(oid, uid, type="external_google", external_event_id="g-1", external_etag='"1"')
+    await invite(oid, meeting, await me(client, org.h))
 
-    async def test_validation(self, session, team):
-        ann = team["ann"]
-        with pytest.raises(ValidationError):
-            await _meeting(session, ann, title="   ")
-        with pytest.raises(ValidationError):
-            await _meeting(session, ann, start_at=at(2), end_at=at(1))
-        with pytest.raises(ValidationError):
-            await _meeting(session, ann, end_at=at(0) + timedelta(days=8))
-        with pytest.raises(ValidationError):
-            await _meeting(session, ann, timezone="Nowhere/Land")
-        with pytest.raises(ValidationError):
-            await service.create_event(session, user=ann, type="internal_meeting", title="x", start_at=at(0), end_at=None)
-        with pytest.raises(ValidationError):
-            await service.create_event(session, user=ann, type="lesson_deadline", title="x", start_at=at(0), end_at=at(1))
+    async with get_sessionmaker()() as session:
+        stored = {e.id: e for e in await session.scalars(select(CalendarEvent))}
+    assert {e.type.value for e in stored.values()} == {
+        "internal_meeting",
+        "study_slot",
+        "lesson_deadline",
+        "external_google",
+    }
+    assert stored[meeting].start_at == at(26, 10) and stored[meeting].timezone == MSK
+    assert stored[deadline].all_day and stored[deadline].start_date == date(2026, 10, 25)
+    # local midnight in Moscow, kept as an instant in UTC
+    assert stored[deadline].start_at == datetime(2026, 10, 24, 21, 0, tzinfo=UTC)
+    assert stored[google].external_event_id == "g-1" and stored[slot].assignment_id is not None
 
-    async def test_repeated_request_with_same_client_request_id_creates_one_event(
-        self, session, team
+    aid = uuid.UUID(assignment_id)
+    broken: list[tuple[str, dict[str, Any]]] = [
+        ("end_after_start", {"start_at": at(26, 11), "end_at": at(26, 11)}),
+        ("end_after_start", {"start_at": at(26, 12), "end_at": at(26, 11)}),
+        ("all_day_dates", {"all_day": True}),  # all-day without local dates
+        (
+            "external_mapping",
+            {"type": "external_google", "external_event_id": None, "external_calendar_id": None},
+        ),
+        ("external_mapping", {"external_event_id": "g-2", "external_calendar_id": "primary"}),
+        ("external_calendar", {"type": "external_google", "external_calendar_id": None}),
+        ("lesson_types_have_assignment", {"type": "study_slot"}),
+        ("deadline_is_all_day", {"type": "lesson_deadline", "assignment_id": aid}),
+        ("uq_calendar_events_external", {"type": "external_google", "external_event_id": "g-1"}),
+        (
+            "uq_calendar_events_deadline_assignment",
+            {
+                "type": "lesson_deadline",
+                "assignment_id": aid,
+                "start_date": date(2026, 10, 27),
+                "end_date": date(2026, 10, 28),
+            },
+        ),
+    ]
+    for constraint, fields in broken:
+        with pytest.raises(IntegrityError, match=constraint):
+            await add_event(oid, uid, **fields)
+    for constraint, change in (
+        ("all_day_dates", "start_date = '2026-10-26', end_date = '2026-10-26'"),  # dates in the wrong order
+        ("calendar_event_type", "type = 'birthday'"),
+        ("calendar_event_status", "status = 'postponed'"),
     ):
-        ann, bob = team["ann"], team["bob"]
-        first = await _meeting(session, ann, [bob], client_request_id="drop-1")
-        again = await _meeting(session, ann, [bob], client_request_id="drop-1")
-        assert again["id"] == first["id"]
-        count = (await session.execute(select(func.count()).select_from(CalendarEvent))).scalar_one()
-        assert count == 1
-        assert len(await _emails(session, "calendar_invitation")) == 1
-        # The key is per author.
-        other = await _meeting(session, bob, client_request_id="drop-1")
-        assert other["id"] != first["id"]
-
-
-class TestStudySlot:
-    async def test_defaults_to_the_lesson_duration_and_links_the_assignment(self, session, team):
-        org, admin, ann = team["org"], team["admin"], team["ann"]
-        lesson, version = await _lesson(session, org, admin)
-        assert version.duration_seconds and version.duration_seconds > 60
-        assignment = await _assign(session, org, admin, ann, lesson, version)
-
-        soon = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
-        slot = await service.create_event(
-            session, user=ann, type="study_slot", lesson_id=lesson.id, start_at=soon, end_at=None
-        )
-        minutes = service.slot_minutes(version.duration_seconds)
-        assert slot["end_at"] == service.iso_utc(soon + timedelta(minutes=minutes))
-        assert slot["title"] == "Cloud basics"
-        assert slot["lesson_id"] == str(lesson.id) and slot["assignment_id"] == str(assignment.id)
-        assert slot["attendees"] == [] and slot["organizer_id"] is None
-
-        panel = await service.list_study_lessons(session, user=ann)
-        assert [p["next_slot_start_at"] for p in panel] == [service.iso_utc(soon)]
-
-    async def test_explicit_end_wins(self, session, team):
-        org, admin, ann = team["org"], team["admin"], team["ann"]
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version)
-        slot = await service.create_event(
-            session, user=ann, type="study_slot", lesson_id=lesson.id, start_at=at(0), end_at=at(2)
-        )
-        assert slot["end_at"] == service.iso_utc(at(2))
-
-    async def test_only_own_open_assignments_can_be_scheduled(self, session, team):
-        org, admin, ann, bob = team["org"], team["admin"], team["ann"], team["bob"]
-        lesson, version = await _lesson(session, org, admin)
-        done = await _assign(session, org, admin, bob, lesson, version, status="completed")
-        revoked_lesson, revoked_version = await _lesson(session, org, admin, title="Other")
-        await _assign(session, org, admin, bob, revoked_lesson, revoked_version, status="revoked")
-        await _assign(session, org, admin, ann, revoked_lesson, revoked_version)
-
-        for kwargs in (
-            {"lesson_id": lesson.id},                          # not assigned to ann
-            {"assignment_id": done.id},                         # someone else's
-            {"lesson_id": uuid.uuid4()},                        # unknown
-        ):
-            with pytest.raises(NotFoundError):
-                await service.create_event(
-                    session, user=ann, type="study_slot", start_at=at(0), end_at=None, **kwargs
+        with pytest.raises(IntegrityError, match=constraint):
+            async with get_sessionmaker()() as session:
+                await session.execute(
+                    text(f"UPDATE calendar_events SET {change} WHERE id = :id"), {"id": deadline}
                 )
-        with pytest.raises(NotFoundError):  # finished
-            await service.create_event(
-                session, user=bob, type="study_slot", lesson_id=lesson.id, start_at=at(0), end_at=None
-            )
-        with pytest.raises(ValidationError):  # which lesson?
-            await service.create_event(session, user=ann, type="study_slot", start_at=at(0), end_at=None)
+    with pytest.raises(IntegrityError, match="uq_calendar_event_attendees_event_id_user_id"):
+        await invite(oid, meeting, await me(client, org.h))
 
-    async def test_a_slot_is_personal(self, session, team):
-        org, admin, ann, bob = team["org"], team["admin"], team["ann"], team["bob"]
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version)
-        with pytest.raises(ValidationError):
-            await service.create_event(
-                session, user=ann, type="study_slot", lesson_id=lesson.id, start_at=at(0),
-                end_at=None, attendee_ids=[bob.id],
-            )
-
-    async def test_panel_lists_open_lessons_by_deadline_and_hides_others(self, session, team):
-        org, admin, ann = team["org"], team["admin"], team["ann"]
-        later, later_v = await _lesson(session, org, admin, title="Later")
-        soon, soon_v = await _lesson(session, org, admin, title="Soon")
-        nodue, nodue_v = await _lesson(session, org, admin, title="No due")
-        done, done_v = await _lesson(session, org, admin, title="Done")
-        now = datetime.now(UTC)
-        await _assign(session, org, admin, ann, later, later_v, due_at=now + timedelta(days=9))
-        await _assign(session, org, admin, ann, soon, soon_v, due_at=now - timedelta(days=1))
-        await _assign(session, org, admin, ann, nodue, nodue_v)
-        await _assign(session, org, admin, ann, done, done_v, status="completed")
-
-        panel = await service.list_study_lessons(session, user=ann)
-        assert [p["title"] for p in panel] == ["Soon", "Later", "No due"]
-        assert panel[0]["overdue"] is True and panel[1]["overdue"] is False
-        assert all(p["default_slot_minutes"] >= 1 for p in panel)
+    # the lesson disappears: the meeting stays without its link, the slot and the deadline go with the assignment
+    async with get_sessionmaker()() as session:
+        await session.execute(delete(Lesson).where(Lesson.id == uuid.UUID(lesson_id)))
+        await session.commit()
+        left = {e.id: e for e in await session.scalars(select(CalendarEvent))}
+        assert await session.scalar(select(Assignment.id).where(Assignment.id == aid)) is None
+    assert set(left) == {meeting, google} and left[meeting].lesson_id is None
 
 
-class TestReadingTheCalendar:
-    async def test_each_person_sees_only_their_own_and_invited_events(self, session, team):
-        ann, bob, eve = team["ann"], team["bob"], team["eve"]
-        shared = await _meeting(session, ann, [bob], title="Shared")
-        alone = await _meeting(session, eve, title="Eve alone", start_at=at(0), end_at=at(1))
-
-        def ids(res):
-            return {i["id"] for i in res["items"]}
-
-        window = dict(start=at(-1), end=at(3))
-        assert ids(await service.list_events(session, user=ann, **window)) == {shared["id"]}
-        assert ids(await service.list_events(session, user=bob, **window)) == {shared["id"]}
-        assert ids(await service.list_events(session, user=eve, **window)) == {alone["id"]}
-        # An administrator has no special view of other people's meetings.
-        assert ids(await service.list_events(session, user=team["admin"], **window)) == set()
-
-    async def test_window_is_half_open_and_cancelled_events_disappear(self, session, team):
-        ann = team["ann"]
-        before = await _meeting(session, ann, start_at=at(-2), end_at=at(0), title="ends at start")
-        inside = await _meeting(session, ann, start_at=at(0), end_at=at(1), title="inside")
-        after = await _meeting(session, ann, start_at=at(2), end_at=at(3), title="starts at end")
-        res = await service.list_events(session, user=ann, start=at(0), end=at(2))
-        assert [i["id"] for i in res["items"]] == [inside["id"]]
-        assert before and after
-
-        await service.cancel_event(session, user=ann, event_id=uuid.UUID(inside["id"]))
-        assert (await service.list_events(session, user=ann, start=at(0), end=at(2)))["items"] == []
-
-    async def test_window_limits(self, session, team):
-        ann = team["ann"]
-        with pytest.raises(ValidationError):
-            await service.list_events(session, user=ann, start=at(1), end=at(0))
-        with pytest.raises(ValidationError):
-            await service.list_events(session, user=ann, start=at(0), end=at(0) + timedelta(days=400))
-
-    async def test_google_cache_is_visible_to_its_owner_only(self, session, team):
-        ann, bob = team["ann"], team["bob"]
-        session.add(
-            CalendarEvent(
-                organization_id=ann.organization_id, owner_id=ann.id, type="external_google",
-                title="Врач", description="private", start_at=at(0), end_at=at(1), timezone="UTC",
-                external_id="g1", external_calendar_id="primary",
-            )
+async def test_all_day_event_keeps_its_local_date_in_every_zone(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    emp, eh = await org.employee("anna@example.com")
+    _, assignment_id = await assign(org, emp["id"])
+    for zone_name in ("Asia/Vladivostok", "America/Los_Angeles"):
+        async with get_sessionmaker()() as session:
+            await session.execute(delete(CalendarEvent))
+            await session.commit()
+        await add_event(
+            org.id,
+            emp["id"],
+            type="lesson_deadline",
+            assignment_id=uuid.UUID(assignment_id),
+            timezone=zone_name,
+            start_date=date(2026, 10, 25),
+            end_date=date(2026, 10, 26),
+            is_busy=False,
+            title="Дедлайн: Охрана труда",
         )
-        await session.flush()
-        window = dict(start=at(-1), end=at(2))
-        mine = await service.list_events(session, user=ann, **window)
-        assert [(i["title"], i["readonly"]) for i in mine["items"]] == [("Врач", True)]
-        assert (await service.list_events(session, user=bob, **window))["items"] == []
-        assert (await service.list_events(session, user=team["admin"], **window))["items"] == []
+        # whatever zone the viewer is in, the deadline is on the 25th and only on the 25th
+        for viewer_zone in ("Europe/Moscow", "Asia/Vladivostok", "America/Los_Angeles", "UTC"):
+            tz = ZoneInfo(viewer_zone)
 
-    async def test_deadlines_are_all_day_items_on_the_local_date(self, session, team):
-        org, admin, ann = team["org"], team["admin"], team["ann"]
-        lesson, version = await _lesson(session, org, admin, title="Охрана труда")
-        due = datetime(2026, 10, 25, 22, 30, tzinfo=UTC)
-        assignment = await _assign(session, org, admin, ann, lesson, version, due_at=due, required=False)
-        done_lesson, done_version = await _lesson(session, org, admin, title="Finished")
-        await _assign(session, org, admin, ann, done_lesson, done_version, due_at=due, status="completed")
+            def day(d: int, tz: ZoneInfo = tz) -> str:
+                return datetime(2026, 10, d, tzinfo=tz).isoformat()
 
-        window = dict(start=datetime(2026, 10, 20, tzinfo=UTC), end=datetime(2026, 11, 5, tzinfo=UTC))
-        moscow = await service.list_events(session, user=ann, timezone="Europe/Moscow", **window)
-        (item,) = moscow["items"]
-        assert item["id"] == f"deadline:{assignment.id}"
-        assert item["type"] == "lesson_deadline" and item["all_day"] and item["readonly"]
-        assert item["local_date"] == "2026-10-26" and item["title"] == "Охрана труда"
-        assert item["is_required"] is False  # optional ones are shown too, flagged
-        assert item["start_at"] == "2026-10-25T21:00:00Z"
-        assert item["assignment_id"] == str(assignment.id)
-
-        utc = await service.list_events(session, user=ann, **window)
-        assert utc["items"][0]["local_date"] == "2026-10-25"
-
-        # Not visible to colleagues.
-        assert (await service.list_events(session, user=team["bob"], **window))["items"] == []
-
-    async def test_a_missed_deadline_stays_on_its_day(self, session, team):
-        org, admin, ann = team["org"], team["admin"], team["ann"]
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version, due_at=at(0), status="expired")
-        res = await service.list_events(session, user=ann, start=at(-24), end=at(24))
-        assert [i["assignment_status"] for i in res["items"]] == ["expired"]
-
-    async def test_administrator_sees_an_employees_deadlines_only(self, session, team, other_organization):
-        org, admin, ann = team["org"], team["admin"], team["ann"]
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version, due_at=at(0))
-        await _meeting(session, ann, title="Private 1:1")
-        window = dict(start=at(-24), end=at(24))
-
-        res = await service.list_employee_deadlines(session, admin=admin, employee_id=ann.id, **window)
-        assert [i["type"] for i in res["items"]] == ["lesson_deadline"]
-
-        with pytest.raises(AuthorizationError):
-            await service.list_employee_deadlines(session, admin=team["bob"], employee_id=ann.id, **window)
-        manager = await _user(session, org, "Manager", role="department_manager")
-        with pytest.raises(AuthorizationError):  # department scope not agreed yet
-            await service.list_employee_deadlines(session, admin=manager, employee_id=ann.id, **window)
-        foreign = await _user(session, other_organization, "Foreign")
-        with pytest.raises(NotFoundError):
-            await service.list_employee_deadlines(session, admin=admin, employee_id=foreign.id, **window)
-
-    async def test_people_search_is_tenant_scoped(self, session, team, other_organization):
-        ann = team["ann"]
-        await _user(session, other_organization, "Bobby")
-        found = await service.search_people(session, user=ann, query="bob")
-        assert [p["name"] for p in found] == ["Bob Worker"]
-        assert ann.email not in [p["email"] for p in await service.search_people(session, user=ann)]
-        # LIKE wildcards are literal.
-        assert await service.search_people(session, user=ann, query="%") == []
+            on_25 = await items(client, eh, day(25), day(26), timezone=viewer_zone)
+            assert [e["start_date"] for e in on_25] == ["2026-10-25"], (zone_name, viewer_zone)
+            assert on_25[0]["end_date"] == "2026-10-26" and on_25[0]["all_day"] is True
+            assert await items(client, eh, day(24), day(25), timezone=viewer_zone) == []
+            assert await items(client, eh, day(26), day(27), timezone=viewer_zone) == []
+    # without ?timezone the offsets of start/end themselves say which local dates are meant
+    assert len(await items(client, eh, "2026-10-25T00:00:00+03:00", "2026-10-26T00:00:00+03:00")) == 1
+    assert await items(client, eh, "2026-10-26T00:00:00+03:00", "2026-10-27T00:00:00+03:00") == []
+    # the same instants written in UTC start on the 25th by the UTC calendar
+    assert len(await items(client, eh, "2026-10-25T21:00:00Z", "2026-10-26T21:00:00Z")) == 1
+    assert await items(client, eh, "2026-10-25T21:00:00Z", "2026-10-26T21:00:00Z", timezone=MSK) == []
 
 
-class TestChangingAndCancelling:
-    async def test_only_the_organizer_edits_and_outsiders_cannot_even_see_it(self, session, team):
-        ann, bob, eve = team["ann"], team["bob"], team["eve"]
-        event = await _meeting(session, ann, [bob])
-        eid = uuid.UUID(event["id"])
-        with pytest.raises(AuthorizationError):
-            await service.update_event(session, user=bob, event_id=eid, fields={"title": "Mine now"})
-        with pytest.raises(AuthorizationError):
-            await service.cancel_event(session, user=bob, event_id=eid)
-        with pytest.raises(NotFoundError):
-            await service.update_event(session, user=eve, event_id=eid, fields={"title": "x"})
+# --------------------------------------------------------------------------- 04: access
 
-    async def test_moving_resets_answers_bumps_version_and_notifies(self, session, team):
-        ann, bob, eve = team["ann"], team["bob"], team["eve"]
-        event = await _meeting(session, ann, [bob, eve])
-        eid = uuid.UUID(event["id"])
-        await service.set_rsvp(session, user=bob, event_id=eid, status="accepted")
-        await service.set_rsvp(session, user=eve, event_id=eid, status="declined")
 
-        moved = await service.update_event(
-            session, user=ann, event_id=eid, fields={"start_at": at(3), "expected_version": 1}
+class Company:
+    """Alice owns one event of every type; Bob is invited to her meeting."""
+
+    def __init__(self) -> None:
+        self.ids: dict[str, str] = {}
+        self.h: dict[str, dict[str, str]] = {}
+        self.events: dict[str, uuid.UUID] = {}
+
+
+async def company(client: AsyncTestClient[Any]) -> tuple[Org, Company]:
+    org = await register(client, "Acme Corp")
+    c = Company()
+    sales = await org.department("Sales")
+    hr = await org.department("HR")
+    for name, dept in (("alice", sales), ("bob", None), ("carol", sales), ("dan", hr)):
+        extra = {"department_id": dept["id"]} if dept else {}
+        user, headers = await org.employee(f"{name}@example.com", **extra)
+        c.ids[name], c.h[name] = user["id"], headers
+    c.ids["admin"], c.h["admin"] = await me(client, org.h), org.h
+    for manager, dept in (("carol", sales), ("dan", hr)):
+        r = await client.post(
+            f"/api/v1/employees/{c.ids[manager]}/roles",
+            json={"role_code": "department_manager", "department_id": dept["id"], "permissions": []},
+            headers=org.h,
         )
-        assert moved["version"] == 2
-        # Only start_at: the event is moved and keeps its length.
-        assert (moved["start_at"], moved["end_at"]) == (service.iso_utc(at(3)), service.iso_utc(at(4)))
-        rsvp = {a["user_id"]: a["rsvp_status"] for a in moved["attendees"]}
-        assert rsvp[str(ann.id)] == "accepted"
-        assert rsvp[str(bob.id)] == rsvp[str(eve.id)] == "needs_action"
-        updated = await _emails(session, "calendar_updated")
-        assert {m.recipient_email for m in updated} == {bob.email, eve.email}
-
-    async def test_only_end_at_resizes(self, session, team):
-        event = await _meeting(session, team["ann"])
-        resized = await service.update_event(
-            session, user=team["ann"], event_id=uuid.UUID(event["id"]), fields={"end_at": at(2)}
-        )
-        assert (resized["start_at"], resized["end_at"]) == (service.iso_utc(at(0)), service.iso_utc(at(2)))
-
-    async def test_stale_version_is_a_conflict_and_changes_nothing(self, session, team):
-        ann = team["ann"]
-        event = await _meeting(session, ann)
-        eid = uuid.UUID(event["id"])
-        await service.update_event(session, user=ann, event_id=eid, fields={"title": "v2"})
-        with pytest.raises(ConflictError) as exc:
-            await service.update_event(
-                session, user=ann, event_id=eid, fields={"title": "stale", "expected_version": 1}
-            )
-        assert exc.value.errors[0]["code"] == "VERSION_CONFLICT"
-        (stored,) = (await service.list_events(session, user=ann, start=at(-1), end=at(2)))["items"]
-        assert stored["title"] == "v2" and stored["version"] == 2
-
-    async def test_attendees_are_replaced_and_each_side_is_told(self, session, team):
-        ann, bob, eve = team["ann"], team["bob"], team["eve"]
-        event = await _meeting(session, ann, [bob])
-        eid = uuid.UUID(event["id"])
-        await service.set_rsvp(session, user=bob, event_id=eid, status="accepted")
-        out = await service.update_event(
-            session, user=ann, event_id=eid, fields={"attendee_ids": [eve.id]}
-        )
-        assert {a["user_id"] for a in out["attendees"]} == {str(ann.id), str(eve.id)}
-        invitations = {m.recipient_email for m in await _emails(session, "calendar_invitation")}
-        assert invitations == {bob.email, eve.email}  # bob: first time, eve: added
-        assert {m.recipient_email for m in await _emails(session, "calendar_cancelled")} == {bob.email}
-        # bob no longer sees it
-        assert (await service.list_events(session, user=bob, start=at(-1), end=at(2)))["items"] == []
-
-    async def test_switching_the_link_keeps_the_two_modes_exclusive(self, session, team):
-        ann = team["ann"]
-        event = await _meeting(session, ann, custom_meeting_url="https://zoom.us/j/1")
-        eid = uuid.UUID(event["id"])
-        meet = await service.update_event(
-            session, user=ann, event_id=eid, fields={"auto_create_google_meet": True}
-        )
-        assert meet["meeting_url"] is None and meet["conference_status"] == "pending"
-        back = await service.update_event(
-            session, user=ann, event_id=eid, fields={"custom_meeting_url": "https://zoom.us/j/2"}
-        )
-        assert back["meeting_url"] == "https://zoom.us/j/2" and back["conference_status"] is None
-
-    async def test_study_slot_moves_but_has_no_attendees(self, session, team):
-        org, admin, ann, bob = team["org"], team["admin"], team["ann"], team["bob"]
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version)
-        slot = await service.create_event(
-            session, user=ann, type="study_slot", lesson_id=lesson.id, start_at=at(0), end_at=None
-        )
-        sid = uuid.UUID(slot["id"])
-        moved = await service.update_event(session, user=ann, event_id=sid, fields={"start_at": at(5)})
-        assert moved["start_at"] == service.iso_utc(at(5))
-        with pytest.raises(ValidationError):
-            await service.update_event(session, user=ann, event_id=sid, fields={"attendee_ids": [bob.id]})
-        with pytest.raises(NotFoundError):
-            await service.update_event(session, user=bob, event_id=sid, fields={"title": "x"})
-
-    async def test_cancel_is_soft_idempotent_and_tells_the_others(self, session, team):
-        ann, bob = team["ann"], team["bob"]
-        event = await _meeting(session, ann, [bob])
-        eid = uuid.UUID(event["id"])
-        await service.cancel_event(session, user=ann, event_id=eid)
-        await service.cancel_event(session, user=ann, event_id=eid)
-
-        row = await session.get(CalendarEvent, eid)
-        assert row.status == "cancelled" and row.cancelled_at and row.version == 2
-        assert [m.recipient_email for m in await _emails(session, "calendar_cancelled")] == [bob.email]
-        with pytest.raises(ConflictError):
-            await service.set_rsvp(session, user=bob, event_id=eid, status="accepted")
-        with pytest.raises(ConflictError):
-            await service.update_event(session, user=ann, event_id=eid, fields={"title": "x"})
-
-    async def test_google_events_are_read_only(self, session, team):
-        ann = team["ann"]
-        ext = CalendarEvent(
-            organization_id=ann.organization_id, owner_id=ann.id, type="external_google",
-            title="g", start_at=at(0), end_at=at(1), timezone="UTC", external_id="g1",
-            external_calendar_id="primary",
-        )
-        session.add(ext)
-        await session.flush()
-        with pytest.raises(AuthorizationError):
-            await service.update_event(session, user=ann, event_id=ext.id, fields={"title": "x"})
-        with pytest.raises(AuthorizationError):
-            await service.cancel_event(session, user=ann, event_id=ext.id)
+        assert r.status_code == 201, r.text
+    lesson_id, assignment_id = await assign(org, c.ids["alice"])
+    alice = c.ids["alice"]
+    c.events["google"] = await add_event(
+        org.id,
+        alice,
+        type="external_google",
+        title=SECRET_TITLE,
+        description=SECRET_DESCRIPTION,
+        meeting_url=SECRET_URL,
+        start_at=at(26, 8),
+        end_at=at(26, 9),
+    )
+    c.events["meeting"] = await add_event(
+        org.id,
+        alice,
+        title="Разбор урока",
+        description="Обсудим ошибки в тесте",
+        meeting_url="https://telemost.example/room",
+        lesson_id=uuid.UUID(lesson_id),
+        start_at=at(26, 10),
+        end_at=at(26, 11),
+    )
+    await invite(org.id, c.events["meeting"], c.ids["bob"])
+    c.events["slot"] = await add_event(
+        org.id,
+        alice,
+        type="study_slot",
+        title="Охрана труда",
+        lesson_id=uuid.UUID(lesson_id),
+        assignment_id=uuid.UUID(assignment_id),
+        start_at=at(26, 13),
+        end_at=at(26, 13, 30),
+    )
+    c.events["deadline"] = await add_event(
+        org.id,
+        alice,
+        type="lesson_deadline",
+        title="Дедлайн: Охрана труда",
+        lesson_id=uuid.UUID(lesson_id),
+        assignment_id=uuid.UUID(assignment_id),
+        start_date=date(2026, 10, 26),
+        end_date=date(2026, 10, 27),
+        is_busy=False,
+    )
+    return org, c
 
 
-class TestRsvp:
-    async def test_invitee_answers_and_can_change_their_mind(self, session, team):
-        ann, bob = team["ann"], team["bob"]
-        event = await _meeting(session, ann, [bob])
-        eid = uuid.UUID(event["id"])
-        for status in ("tentative", "declined", "accepted"):
-            out = await service.set_rsvp(session, user=bob, event_id=eid, status=status)
-            assert out["my_rsvp"] == status
-        row = (
-            await session.execute(
-                select(CalendarEventAttendee).where(
-                    CalendarEventAttendee.event_id == eid, CalendarEventAttendee.user_id == bob.id
-                )
-            )
-        ).scalar_one()
-        assert row.rsvp_status == "accepted" and row.responded_at is not None
-        # Same answer again: nothing new is recorded.
-        before = (
-            await session.execute(
-                select(func.count()).select_from(OutboxEvent).where(
-                    OutboxEvent.event_type == "calendar.rsvp_responded"
-                )
-            )
-        ).scalar_one()
-        await service.set_rsvp(session, user=bob, event_id=eid, status="accepted")
-        after = (
-            await session.execute(
-                select(func.count()).select_from(OutboxEvent).where(
-                    OutboxEvent.event_type == "calendar.rsvp_responded"
-                )
-            )
-        ).scalar_one()
-        assert before == after == 3
-
-    async def test_only_invitees_can_answer(self, session, team, other_organization):
-        org, admin, ann, bob, eve = team["org"], team["admin"], team["ann"], team["bob"], team["eve"]
-        event = await _meeting(session, ann, [bob])
-        eid = uuid.UUID(event["id"])
-        for outsider in (eve, admin, await _user(session, other_organization, "Foreign")):
-            with pytest.raises(NotFoundError):
-                await service.set_rsvp(session, user=outsider, event_id=eid, status="accepted")
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version)
-        slot = await service.create_event(
-            session, user=ann, type="study_slot", lesson_id=lesson.id, start_at=at(0), end_at=None
-        )
-        with pytest.raises(NotFoundError):
-            await service.set_rsvp(session, user=ann, event_id=uuid.UUID(slot["id"]), status="accepted")
+DAY = (at(26), at(27))
+PRIVATE_FIELDS = (
+    "id",
+    "title",
+    "description",
+    "meeting_url",
+    "organizer",
+    "attendees",
+    "my_rsvp",
+    "lesson",
+    "source",
+    "conference",
+    "timezone",
+    "version",
+    "updated_at",
+)
 
 
-class TestFreeBusy:
-    async def test_collects_own_meetings_slots_invitations_and_google_as_bare_intervals(
-        self, session, team
+def assert_busy(event: dict[str, Any]) -> None:
+    assert event["type"] == "busy" and event["visibility"] == "busy"
+    assert all(event[name] is None for name in PRIVATE_FIELDS), event
+    assert event["permissions"] == {"can_edit": False, "can_cancel": False, "can_rsvp": False}
+
+
+async def test_owner_sees_everything_and_colleagues_only_busy(client: AsyncTestClient[Any]) -> None:
+    org, c = await company(client)
+    alice = c.ids["alice"]
+
+    own = await items(client, c.h["alice"], *DAY)
+    assert [e["type"] for e in own] == [
+        "lesson_deadline",
+        "external_google",
+        "internal_meeting",
+        "study_slot",
+    ]
+    by_type = {e["type"]: e for e in own}
+    google = by_type["external_google"]
+    assert (google["title"], google["description"], google["meeting_url"]) == (
+        SECRET_TITLE,
+        SECRET_DESCRIPTION,
+        SECRET_URL,
+    )
+    assert google["source"] == "google" and google["permissions"]["can_edit"] is False
+    meeting = by_type["internal_meeting"]
+    assert meeting["organizer"]["user_id"] == alice and meeting["source"] == "platform"
+    assert [(a["user_id"], a["rsvp_status"]) for a in meeting["attendees"]] == [
+        (c.ids["bob"], "needs_action")
+    ]
+    assert meeting["permissions"] == {"can_edit": True, "can_cancel": True, "can_rsvp": False}
+    assert meeting["lesson"]["title"] == "Охрана труда" and meeting["lesson"]["duration_seconds"] == 1800
+    assert by_type["study_slot"]["lesson"]["assignment_id"] is not None
+    assert by_type["lesson_deadline"]["permissions"]["can_edit"] is False  # system event
+
+    # Bob is invited to the meeting: it is in his own calendar with full details and his own answer
+    bobs = await items(client, c.h["bob"], *DAY)
+    assert [e["type"] for e in bobs] == ["internal_meeting"]
+    assert bobs[0]["my_rsvp"] == "needs_action" and bobs[0]["lesson"]["assignment_id"] is None
+    assert bobs[0]["permissions"] == {"can_edit": False, "can_cancel": False, "can_rsvp": True}
+
+    # ... and Alice's calendar shows him the rest as nameless intervals; her deadline is not his business
+    resp = await listing(client, c.h["bob"], *DAY, user_id=alice)
+    seen = resp.json()["items"]
+    assert resp.json()["owner_id"] == alice
+    assert [e["type"] for e in seen] == ["busy", "internal_meeting", "busy"]
+    assert_busy(seen[0])
+    assert_busy(seen[2])
+    assert (seen[0]["start_at"], seen[0]["end_at"]) == ("2026-10-26T08:00:00Z", "2026-10-26T09:00:00Z")
+    for secret in (
+        SECRET_TITLE,
+        SECRET_DESCRIPTION,
+        SECRET_URL,
+        str(c.events["google"]),
+        str(c.events["slot"]),
     ):
-        org, admin, ann, bob = team["org"], team["admin"], team["ann"], team["bob"]
-        await _meeting(session, bob, [ann], title="Bob's meeting", start_at=at(0), end_at=at(1))
-        lesson, version = await _lesson(session, org, admin)
-        await _assign(session, org, admin, ann, lesson, version)
-        await service.create_event(
-            session, user=ann, type="study_slot", lesson_id=lesson.id, start_at=at(2), end_at=at(3)
+        assert secret not in resp.text
+
+    # the admin is no exception for Google events, and by default not for other people's meetings either
+    resp = await listing(client, c.h["admin"], *DAY, user_id=alice)
+    seen = resp.json()["items"]
+    assert [e["type"] for e in seen] == ["lesson_deadline", "busy", "busy", "busy"]
+    assert seen[0]["title"] == "Дедлайн: Охрана труда" and seen[0]["lesson"]["assignment_id"] is None
+    for secret in (SECRET_TITLE, SECRET_DESCRIPTION, SECRET_URL, "Разбор урока", "telemost"):
+        assert secret not in resp.text
+    assert await items(client, c.h["admin"], *DAY) == []  # nothing of this is in the admin's own calendar
+
+    # deadlines of an employee: the manager of her department sees them, another department's manager does not
+    assert [e["type"] for e in await items(client, c.h["carol"], *DAY, user_id=alice)] == [
+        "lesson_deadline",
+        "busy",
+        "busy",
+        "busy",
+    ]
+    assert [e["type"] for e in await items(client, c.h["dan"], *DAY, user_id=alice)] == [
+        "busy",
+        "busy",
+        "busy",
+    ]
+
+    # cancelled events and events that do not occupy time are not "busy"
+    await add_event(org.id, alice, status="cancelled", start_at=at(26, 15), end_at=at(26, 16))
+    await add_event(
+        org.id, alice, type="external_google", is_busy=False, start_at=at(26, 17), end_at=at(26, 18)
+    )
+    assert len(await items(client, c.h["bob"], *DAY, user_id=alice)) == 3
+    assert len(await items(client, c.h["alice"], *DAY)) == 5  # her own "free" Google event is hers to see
+
+
+async def test_foreign_ids_do_not_widen_access(client: AsyncTestClient[Any]) -> None:
+    org, c = await company(client)
+    other = await register(client, "Globex Inc")
+    eve, eve_h = await other.employee("eve@example.com")
+
+    # another company: neither the calendar of a user nor a single event exists
+    for headers in (other.h, eve_h):
+        resp = await listing(client, headers, *DAY, user_id=c.ids["alice"])
+        assert resp.status_code == 404 and SECRET_TITLE not in resp.text
+        for event_id in c.events.values():
+            assert (await client.get(f"{EVENTS}/{event_id}", headers=headers)).status_code == 404
+    assert (await listing(client, c.h["bob"], *DAY, user_id=eve["id"])).status_code == 404
+    assert (await listing(client, c.h["bob"], *DAY, user_id=str(uuid.uuid4()))).status_code == 404
+
+    def status(name: str, event: str) -> Any:
+        return client.get(f"{EVENTS}/{c.events[event]}", headers=c.h[name])
+
+    # a single event is readable only in full: by its owner, the invited, and for deadlines by who may see them
+    for event in ("google", "meeting", "slot", "deadline"):
+        assert (await status("alice", event)).status_code == 200
+    assert (await status("bob", "meeting")).json()["my_rsvp"] == "needs_action"
+    for name, event in (
+        ("bob", "google"),
+        ("bob", "slot"),
+        ("bob", "deadline"),
+        ("admin", "google"),
+        ("admin", "slot"),
+        ("admin", "meeting"),
+        ("carol", "meeting"),
+        ("dan", "deadline"),
+    ):
+        resp = await status(name, event)
+        assert resp.status_code == 404, (name, event)
+        assert SECRET_TITLE not in resp.text
+    assert (await status("admin", "deadline")).status_code == 200
+    assert (await status("carol", "deadline")).status_code == 200
+
+    # a row whose company does not match the attendee's company gives nothing either
+    await invite(other.id, c.events["meeting"], eve["id"])
+    assert (await client.get(f"{EVENTS}/{c.events['meeting']}", headers=eve_h)).status_code == 404
+    assert await items(client, eve_h, *DAY) == []
+
+    # a blocked colleague has no calendar to look at
+    r = await client.patch(f"/api/v1/employees/{c.ids['alice']}", json={"status": "blocked"}, headers=org.h)
+    assert r.status_code == 200, r.text
+    assert (await listing(client, c.h["bob"], *DAY, user_id=c.ids["alice"])).status_code == 404
+    assert (await listing(client, c.h["alice"], *DAY)).status_code == 401
+    assert (
+        await client.get(EVENTS, params={"start": at(26).isoformat(), "end": at(27).isoformat()})
+    ).status_code == 401
+
+
+def test_policy_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Who may edit, cancel and answer: pure rules, used by the write endpoints of later tasks."""
+    settings = get_settings()
+    org_id, other_org = uuid.uuid4(), uuid.uuid4()
+
+    def person(role: str = "employee", org: uuid.UUID = org_id) -> CurrentUser:
+        return CurrentUser(
+            id=uuid.uuid4(),
+            organization_id=org,
+            email="x@example.com",
+            first_name="X",
+            last_name="Y",
+            role_code=role,
+            department_id=None,
         )
-        session.add(
-            CalendarEvent(
-                organization_id=org.id, owner_id=ann.id, type="external_google",
-                title="Приём у врача", description="private", start_at=at(2.5), end_at=at(4),
-                timezone="UTC", external_id="g1", external_calendar_id="primary",
-            )
+
+    owner, guest, admin, stranger, outsider = (
+        person(),
+        person(),
+        person("admin"),
+        person(),
+        person(org=other_org),
+    )
+
+    def event(kind: str, status: str = "confirmed") -> CalendarEvent:
+        return CalendarEvent(
+            id=uuid.uuid4(), organization_id=org_id, owner_id=owner.id, type=kind, status=status, is_busy=True
         )
-        await session.flush()
 
-        busy = await get_free_busy(
-            session, caller=bob, user_ids=[ann.id, bob.id], start_at=at(-1), end_at=at(10)
+    def rights(user: CurrentUser, e: CalendarEvent, attendee: bool = False) -> tuple[bool, bool, bool]:
+        return (
+            access.can_edit(user, e, settings),
+            access.can_cancel(user, e, settings),
+            access.can_rsvp(user, e, is_attendee=attendee),
         )
-        assert busy[ann.id] == [(at(0), at(1)), (at(2), at(4))]  # slot + google merged
-        assert busy[bob.id] == [(at(0), at(1))]
 
-    async def test_declined_and_cancelled_and_all_day_do_not_block(self, session, team):
-        ann, bob = team["ann"], team["bob"]
-        declined = await _meeting(session, bob, [ann], start_at=at(0), end_at=at(1))
-        await service.set_rsvp(session, user=ann, event_id=uuid.UUID(declined["id"]), status="declined")
-        cancelled = await _meeting(session, ann, start_at=at(2), end_at=at(3))
-        await service.cancel_event(session, user=ann, event_id=uuid.UUID(cancelled["id"]))
-        holiday = CalendarEvent(
-            organization_id=ann.organization_id, owner_id=ann.id, type="external_google",
-            title="Holiday", timezone="UTC", external_id="g2", external_calendar_id="primary",
-        )
-        service.set_all_day(holiday, at(4).date())  # the whole day, overlapping at(4)..at(5)
-        session.add(holiday)
-        tentative = await _meeting(session, bob, [ann], start_at=at(6), end_at=at(7))
-        await service.set_rsvp(session, user=ann, event_id=uuid.UUID(tentative["id"]), status="tentative")
-        await session.flush()
+    meeting = event("internal_meeting")
+    assert rights(owner, meeting) == (True, True, False)
+    assert rights(guest, meeting, attendee=True) == (False, False, True)
+    assert rights(stranger, meeting) == (False, False, False)
+    assert rights(admin, meeting) == (False, False, False)
+    assert rights(outsider, meeting, attendee=True) == (False, False, False)
+    assert rights(owner, event("internal_meeting", "cancelled")) == (False, False, False)
+    assert rights(guest, event("internal_meeting", "cancelled"), attendee=True) == (False, False, False)
+    assert rights(owner, event("study_slot")) == (True, True, False)
+    assert rights(admin, event("study_slot")) == (False, False, False)
+    for kind in ("lesson_deadline", "external_google"):  # system and Google events are read-only here
+        assert rights(owner, event(kind)) == (False, False, False)
+        assert rights(admin, event(kind)) == (False, False, False)
 
-        busy = await get_free_busy(session, caller=bob, user_ids=[ann.id], start_at=at(-1), end_at=at(10))
-        assert busy[ann.id] == [(at(6), at(7))]
+    def seen(user: CurrentUser, e: CalendarEvent, *, attendee: bool = False, reads: bool = False) -> str:
+        viewer = access.Viewer(user=user, reads_owner_assignments=reads)
+        return access.visibility(viewer, e, is_attendee=attendee, settings=settings).value
 
-    async def test_other_tenants_users_are_not_found(self, session, team, other_organization):
-        foreign = await _user(session, other_organization, "Foreign")
-        with pytest.raises(NotFoundError):
-            await get_free_busy(
-                session, caller=team["ann"], user_ids=[team["bob"].id, foreign.id],
-                start_at=at(0), end_at=at(1),
-            )
-        with pytest.raises(NotFoundError):
-            await get_free_busy(
-                session, caller=team["ann"], user_ids=[uuid.uuid4()], start_at=at(0), end_at=at(1),
-            )
+    assert seen(admin, meeting) == "busy" and seen(admin, event("external_google")) == "busy"
+    assert seen(outsider, meeting, attendee=True) == "hidden"
+    assert seen(stranger, event("lesson_deadline")) == "hidden"
+    assert seen(stranger, event("lesson_deadline"), reads=True) == "full"
 
-    async def test_limits(self, session, team):
-        ann = team["ann"]
-        with pytest.raises(ValidationError):
-            await get_free_busy(session, caller=ann, user_ids=[ann.id], start_at=at(1), end_at=at(0))
-        with pytest.raises(ValidationError):
-            await get_free_busy(
-                session, caller=ann, user_ids=[ann.id], start_at=at(0), end_at=at(0) + timedelta(days=90)
-            )
-        with pytest.raises(ValidationError):
-            await get_free_busy(
-                session, caller=ann, user_ids=[uuid.uuid4() for _ in range(51)], start_at=at(0), end_at=at(1)
-            )
+    # the switch for the open product question: the admin manages meetings, and still nothing else
+    monkeypatch.setattr(settings, "calendar_admin_manages_meetings", True)
+    assert rights(admin, meeting) == (True, True, False) and seen(admin, meeting) == "full"
+    assert rights(admin, event("study_slot")) == (False, False, False)
+    assert seen(admin, event("external_google")) == "busy" and seen(admin, event("study_slot")) == "busy"
+    assert rights(person("admin", other_org), meeting) == (False, False, False)
 
 
-# ------------------------------------------------------------------- over HTTP
+# --------------------------------------------------------------------------- 05: range read
 
-
-@pytest.fixture
-async def world(migrated_db):
-    factory = get_session_factory()
-    async with factory() as s:
-        orgs = []
-        for label in ("a", "b"):
-            org = Organization(name=f"Cal {label}", slug=f"cal-{label}-{uuid.uuid4().hex[:8]}", status="active")
-            s.add(org)
-            await s.flush()
-            orgs.append(org)
-        users = {}
-        for key, org, role in (
-            ("admin", orgs[0], "admin"), ("ann", orgs[0], "employee"),
-            ("bob", orgs[0], "employee"), ("zed", orgs[1], "employee"),
-        ):
-            users[key] = User(
-                organization_id=org.id, email=f"{key}-{uuid.uuid4().hex[:6]}@cal.local",
-                first_name=key.title(), last_name="Test", status="active", role_code=role,
-            )
-        s.add_all(users.values())
-        await s.commit()
-        org_ids = [o.id for o in orgs]
-    # Pooled connections belong to the loop that opened them; the HTTP client
-    # runs its own, so start it from a clean pool (same as the offline tests).
-    await dispose_engine()
-    yield users
-    await dispose_engine()
-    async with get_session_factory()() as s:
-        await s.execute(delete(Organization).where(Organization.id.in_(org_ids)))
-        await s.commit()
-
-
-@pytest.fixture
-async def client(world):
-    from main import create_app
-
-    async with AsyncTestClient(app=create_app()) as c:
-        yield c
-
-
-def _auth(user):
-    return {"Authorization": "Bearer " + create_access_token(
-        user_id=user.id, organization_id=user.organization_id,
-        role_code=user.role_code, email=user.email,
-    )}
-
-
-MEETING = {
-    "type": "internal_meeting", "title": "Разбор урока по облачной архитектуре",
-    "start_at": "2026-10-25T11:00:00Z", "end_at": "2026-10-25T11:30:00Z",
-    "description": "Обсудим ошибки в тесте", "timezone": "Europe/Moscow",
+EVENT_FIELDS = {
+    "id",
+    "type",
+    "visibility",
+    "owner_id",
+    "status",
+    "start_at",
+    "end_at",
+    "timezone",
+    "all_day",
+    "start_date",
+    "end_date",
+    "title",
+    "description",
+    "meeting_url",
+    "organizer",
+    "attendees",
+    "my_rsvp",
+    "lesson",
+    "source",
+    "conference",
+    "permissions",
+    "version",
+    "updated_at",
 }
-WINDOW = {"start": "2026-10-25T00:00:00Z", "end": "2026-10-26T00:00:00Z"}
 
 
-class TestHttp:
-    async def test_every_endpoint_requires_a_token(self, client):
-        eid = uuid.uuid4()
-        calls = [
-            client.get("/api/v1/calendar/events", params=WINDOW),
-            client.post("/api/v1/calendar/events", json=MEETING),
-            client.patch(f"/api/v1/calendar/events/{eid}", json={}),
-            client.delete(f"/api/v1/calendar/events/{eid}"),
-            client.post(f"/api/v1/calendar/events/{eid}/rsvp", json={"status": "accepted"}),
-            client.post("/api/v1/calendar/free-busy", json={}),
-            client.get("/api/v1/calendar/lessons"),
-            client.get("/api/v1/calendar/people"),
-        ]
-        for call in calls:
-            assert (await call).status_code == 401
+async def test_range_borders_validation_and_contract(
+    client: AsyncTestClient[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = await register(client)
+    emp, eh = await org.employee("anna@example.com")
+    uid = emp["id"]
 
-    async def test_meeting_lifecycle_over_the_wire(self, client, world):
-        ann, bob = _auth(world["ann"]), _auth(world["bob"])
-        body = {**MEETING, "attendee_ids": [str(world["bob"].id)], "auto_create_google_meet": True}
-        created = await client.post("/api/v1/calendar/events", json=body, headers=ann)
-        assert created.status_code == 201, created.text
-        event = created.json()
-        assert event["organizer_id"] == str(world["ann"].id) and event["version"] == 1
-        assert event["conference_status"] == "pending" and event["timezone"] == "Europe/Moscow"
+    # nothing stored: an empty list, not an error
+    resp = await listing(client, eh, at(26), at(27))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["items"] == [] and body["truncated"] is False and body["owner_id"] == uid
+    assert body["sync"] == {
+        "google": {
+            "connected": False,
+            "status": "not_connected",
+            "last_synced_at": None,
+            "window_start": None,
+            "window_end": None,
+        }
+    }
+    assert set(body) == {"owner_id", "start", "end", "items", "truncated", "sync"}
 
-        listed = await client.get("/api/v1/calendar/events", params=WINDOW, headers=bob)
-        assert listed.status_code == 200
-        (seen,) = [i for i in listed.json()["items"] if i["id"] == event["id"]]
-        assert seen["my_rsvp"] == "needs_action"
+    event_id = await add_event(org.id, uid, start_at=at(26, 10), end_at=at(26, 11))
+    await add_event(org.id, uid, title="Ночная", start_at=at(25, 22), end_at=at(26, 2))
+    await add_event(org.id, uid, title="Отменена", status="cancelled", start_at=at(26, 10), end_at=at(26, 11))
 
-        rsvp = await client.post(
-            f"/api/v1/calendar/events/{event['id']}/rsvp", json={"status": "tentative"}, headers=bob
+    async def titles(start: datetime, end: datetime) -> list[str]:
+        return [e["title"] for e in await items(client, eh, start, end)]
+
+    assert await titles(at(26, 9), at(26, 10)) == []  # ends where the event begins
+    assert await titles(at(26, 11), at(26, 12)) == []  # begins where the event ends
+    assert await titles(at(26, 9), at(26, 10, 1)) == ["Планёрка"]
+    assert await titles(at(26, 10, 59), at(26, 12)) == ["Планёрка"]
+    assert await titles(at(26, 10, 15), at(26, 10, 45)) == ["Планёрка"]  # range inside the event
+    assert await titles(at(26), at(27)) == ["Ночная", "Планёрка"]  # crosses midnight; sorted by start
+    assert await titles(at(25), at(26)) == ["Ночная"]
+    assert await titles(at(27), at(28)) == []
+
+    item = (await items(client, eh, at(26, 9), at(26, 12)))[0]
+    assert set(item) == EVENT_FIELDS
+    assert item["id"] == str(event_id) and item["version"] == 1
+    assert (item["start_at"], item["end_at"], item["timezone"]) == (
+        "2026-10-26T10:00:00Z",
+        "2026-10-26T11:00:00Z",
+        MSK,
+    )
+    assert item["all_day"] is False and item["start_date"] is None and item["attendees"] == []
+    assert (await client.get(f"{EVENTS}/{event_id}", headers=eh)).json() == item
+
+    async def error(start: str, end: str, **params: Any) -> tuple[int, str]:
+        r = await listing(client, eh, start, end, **params)
+        errors = r.json().get("errors") or [{}]
+        return r.status_code, errors[0].get("code", "")
+
+    assert await error("2026-10-26T00:00:00", "2026-10-27T00:00:00Z") == (422, "TIMEZONE_REQUIRED")
+    assert await error("2026-10-26T00:00:00Z", "2026-10-27T00:00:00") == (422, "TIMEZONE_REQUIRED")
+    assert await error("2026-10-27T00:00:00Z", "2026-10-27T00:00:00Z") == (422, "INVALID_RANGE")
+    assert await error("2026-10-27T00:00:00Z", "2026-10-26T00:00:00Z") == (422, "INVALID_RANGE")
+    assert await error("2026-10-01T00:00:00Z", "2026-12-02T00:00:01Z") == (422, "RANGE_TOO_LARGE")
+    assert (await listing(client, eh, "2026-10-01T00:00:00Z", "2026-12-02T00:00:00Z")).status_code == 200
+    for bad_zone in ("Moscow/Europe", "+03:00", "../../etc/passwd"):
+        assert await error("2026-10-26T00:00:00Z", "2026-10-27T00:00:00Z", timezone=bad_zone) == (
+            422,
+            "INVALID_TIMEZONE",
         )
-        assert rsvp.status_code == 200 and rsvp.json()["my_rsvp"] == "tentative"
-        bad = await client.post(
-            f"/api/v1/calendar/events/{event['id']}/rsvp", json={"status": "maybe"}, headers=bob
-        )
-        assert bad.status_code == 400  # schema-level errors are 400 platform-wide
+    assert (await client.get(EVENTS, params={"start": "2026-10-26T00:00:00Z"}, headers=eh)).status_code in (
+        400,
+        422,
+    )
+    assert (await listing(client, eh, "вчера", "2026-10-27T00:00:00Z")).status_code in (400, 422)
 
-        patched = await client.patch(
-            f"/api/v1/calendar/events/{event['id']}",
-            json={"start_at": "2026-10-25T12:00:00Z", "expected_version": 1}, headers=ann,
-        )
-        assert patched.status_code == 200 and patched.json()["version"] == 2
-        stale = await client.patch(
-            f"/api/v1/calendar/events/{event['id']}",
-            json={"title": "late", "expected_version": 1}, headers=ann,
-        )
-        assert stale.status_code == 409
-        assert (
-            await client.patch(f"/api/v1/calendar/events/{event['id']}", json={"title": "x"}, headers=bob)
-        ).status_code == 403
+    # more events than one response may carry: the first ones and an explicit flag
+    monkeypatch.setattr(get_settings(), "calendar_max_events_per_request", 1)
+    capped = (await listing(client, eh, at(26), at(27))).json()
+    assert [e["title"] for e in capped["items"]] == ["Ночная"] and capped["truncated"] is True
 
-        # null clears, absence keeps
-        cleared = await client.patch(
-            f"/api/v1/calendar/events/{event['id']}", json={"description": None}, headers=ann
-        )
-        assert cleared.json()["description"] is None and cleared.json()["title"] == MEETING["title"]
+    schema = (await client.get("/api/v1/schema/openapi.json")).json()
+    operation = schema["paths"]["/api/v1/calendar/events"]["get"]
+    assert {p["name"] for p in operation["parameters"]} == {"start", "end", "timezone", "user_id"}
+    assert {p["name"] for p in operation["parameters"] if p["required"]} == {"start", "end"}
+    assert set(schema["components"]["schemas"]["CalendarEventOut"]["properties"]) == EVENT_FIELDS
+    assert "/api/v1/calendar/events/{event_id}" in schema["paths"]
 
-        assert (await client.delete(f"/api/v1/calendar/events/{event['id']}", headers=ann)).status_code == 204
-        assert (await client.delete(f"/api/v1/calendar/events/{event['id']}", headers=ann)).status_code == 204
-        after = await client.get("/api/v1/calendar/events", params=WINDOW, headers=bob)
-        assert event["id"] not in [i["id"] for i in after.json()["items"]]
 
-    async def test_other_companies_see_nothing_and_cannot_touch_anything(self, client, world):
-        ann, zed = _auth(world["ann"]), _auth(world["zed"])
-        event = (await client.post("/api/v1/calendar/events", json=MEETING, headers=ann)).json()
-        base = f"/api/v1/calendar/events/{event['id']}"
+async def test_month_of_a_busy_calendar_is_read_within_a_second(client: AsyncTestClient[Any]) -> None:
+    """Agreed load is not defined yet; this set is ours: 3 000 own events over a year, 300 of them
+    meetings with 5 attendees each, among 30 000 events of 60 colleagues."""
+    org = await register(client)
+    emp, eh = await org.employee("anna@example.com")
+    org_id, uid = uuid.UUID(org.id), uuid.UUID(emp["id"])
+    # colleagues are stored directly: the free plan of a fresh company stops at 25 employees
+    people = [{"id": str(uuid.uuid4())} for _ in range(60)]
+    async with get_sessionmaker()() as session:
+        await session.execute(
+            insert(User),
+            [
+                {
+                    "id": uuid.UUID(p["id"]),
+                    "organization_id": org_id,
+                    "email": f"user{i}@example.com",
+                    "first_name": "Коллега",
+                    "last_name": f"№{i}",
+                    "status": "active",
+                    "role_code": "employee",
+                }
+                for i, p in enumerate(people)
+            ],
+        )
+        await session.commit()
+    year_start = datetime(2026, 1, 1, tzinfo=UTC)
 
-        assert (await client.patch(base, json={"title": "x"}, headers=zed)).status_code == 404
-        assert (await client.delete(base, headers=zed)).status_code == 404
-        assert (await client.post(f"{base}/rsvp", json={"status": "accepted"}, headers=zed)).status_code == 404
-        listed = await client.get("/api/v1/calendar/events", params=WINDOW, headers=zed)
-        assert listed.json()["items"] == []
-        # Inviting or probing a foreign user looks the same as an unknown id.
-        invite = await client.post(
-            "/api/v1/calendar/events",
-            json={**MEETING, "attendee_ids": [str(world["zed"].id)]}, headers=ann,
-        )
-        assert invite.status_code == 404
-        fb = await client.post(
-            "/api/v1/calendar/free-busy",
-            json={"user_ids": [str(world["zed"].id)], **{"start_at": WINDOW["start"], "end_at": WINDOW["end"]}},
-            headers=ann,
-        )
-        assert fb.status_code == 404
-        assert (await client.get("/api/v1/calendar/people", params={"q": "zed"}, headers=ann)).json()["items"] == []
+    def row(owner: uuid.UUID, n: int, kind: str = "internal_meeting") -> dict[str, Any]:
+        start = year_start + timedelta(minutes=175 * n)
+        return {
+            "id": uuid.uuid4(),
+            "organization_id": org_id,
+            "owner_id": owner,
+            "type": kind,
+            "status": "confirmed",
+            "title": f"Событие {n}",
+            "start_at": start,
+            "end_at": start + timedelta(minutes=45),
+            "timezone": MSK,
+            "all_day": False,
+            "is_busy": True,
+            "version": 1,
+            "external_calendar_id": "primary" if kind == "external_google" else None,
+            "external_event_id": uuid.uuid4().hex if kind == "external_google" else None,
+        }
 
-    async def test_free_busy_exposes_intervals_and_nothing_else(self, client, world):
-        ann, bob = _auth(world["ann"]), _auth(world["bob"])
-        secret = "СЕКРЕТНОЕ-НАЗВАНИЕ"
-        r = await client.post(
-            "/api/v1/calendar/events",
-            json={**MEETING, "title": secret, "description": secret,
-                  "custom_meeting_url": "https://zoom.us/j/777"}, headers=ann,
-        )
-        assert r.status_code == 201
+    own = [row(uid, n, "external_google" if n % 3 == 0 else "internal_meeting") for n in range(3000)]
+    others = [row(uuid.UUID(p["id"]), n * 6) for p in people for n in range(500)]
+    meetings = [e for e in own if e["type"] == "internal_meeting"][:300]
+    attendees = [
+        {
+            "id": uuid.uuid4(),
+            "organization_id": org_id,
+            "event_id": e["id"],
+            "user_id": uuid.UUID(people[(i + k) % 60]["id"]),
+            "rsvp_status": "accepted",
+        }
+        for i, e in enumerate(meetings)
+        for k in range(5)
+    ]
+    # the user is also invited to 600 meetings of colleagues, about 60 a month
+    invited = [
+        {
+            "id": uuid.uuid4(),
+            "organization_id": org_id,
+            "event_id": e["id"],
+            "user_id": uid,
+            "rsvp_status": "needs_action",
+        }
+        for e in others[::50]
+    ]
+    async with get_sessionmaker()() as session:
+        for chunk_start in range(0, len(own + others), 2000):
+            await session.execute(insert(CalendarEvent), (own + others)[chunk_start : chunk_start + 2000])
+        await session.execute(insert(CalendarEventAttendee), attendees + invited)
+        await session.execute(text("ANALYZE calendar_events"))
+        await session.execute(text("ANALYZE calendar_event_attendees"))
+        await session.commit()
 
-        fb = await client.post(
-            "/api/v1/calendar/free-busy",
-            json={"user_ids": [str(world["ann"].id)], "start_at": WINDOW["start"], "end_at": WINDOW["end"]},
-            headers=bob,
-        )
-        assert fb.status_code == 200
-        data = fb.json()
-        assert data["users"] == [
-            {"user_id": str(world["ann"].id),
-             "busy": [{"start_at": "2026-10-25T11:00:00Z", "end_at": "2026-10-25T11:30:00Z"}]}
-        ]
-        assert secret not in fb.text and "zoom.us" not in fb.text
-
-    async def test_validation_errors_use_the_unified_format(self, client, world):
-        r = await client.post(
-            "/api/v1/calendar/events", json={**MEETING, "end_at": MEETING["start_at"]},
-            headers=_auth(world["ann"]),
-        )
-        assert r.status_code == 422 and r.json()["code"] == "VALIDATION_ERROR"
-        naive = await client.post(
-            "/api/v1/calendar/events", json={**MEETING, "start_at": "2026-10-25T11:00:00"},
-            headers=_auth(world["ann"]),
-        )
-        assert naive.status_code == 400 and naive.json()["code"] == "VALIDATION_ERROR"  # no zone: ambiguous
-
-    async def test_only_administrators_read_other_peoples_deadlines(self, client, world):
-        q = {**WINDOW, "employee_id": str(world["ann"].id)}
-        assert (await client.get("/api/v1/calendar/events", params=q, headers=_auth(world["admin"]))).status_code == 200
-        assert (await client.get("/api/v1/calendar/events", params=q, headers=_auth(world["bob"]))).status_code == 403
+    await listing(client, eh, at(1, month=3), at(2, month=3))  # warm-up: connection and statement cache
+    timings = []
+    for month in (2, 6, 11):
+        started = time.perf_counter()
+        resp = await listing(client, eh, at(1, month=month), at(1, month=month + 1), timezone=MSK)
+        timings.append(time.perf_counter() - started)
+        assert resp.status_code == 200
+        body = resp.json()
+        # about 240 own events a month, plus 60 invitations in the months that have them
+        assert 230 <= len(body["items"]) <= 340 and body["truncated"] is False
+        assert all(e["visibility"] == "full" for e in body["items"])
+    print(f"\ncalendar month read: {', '.join(f'{t * 1000:.0f} ms' for t in timings)}")
+    assert max(timings) < 1.0, timings

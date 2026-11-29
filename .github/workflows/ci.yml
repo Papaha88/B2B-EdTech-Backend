@@ -1,0 +1,18 @@
+name: CI
+
+on:
+  push:
+    branches: [main, prod, dev]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        run: docker build --target dev -t edtech-dev . && docker run --rm edtech-dev sh -c "ruff check app tests migrations && ruff format --check app tests migrations"
+      - name: Tests
+        run: docker compose -f docker-compose.test.yml run --rm --build tests
+      - name: Build runtime image
+        run: docker build --target runtime -t edtech-backend:ci .

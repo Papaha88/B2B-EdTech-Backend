@@ -1,170 +1,172 @@
-"""Shared fixtures: PostgreSQL-backed integration tests.
-
-Integration tests run against a dedicated ``edtech_test`` database (created
-and migrated automatically) and are skipped when PostgreSQL is not
-reachable. Set ``TEST_DATABASE_URL`` to override the target.
-"""
-
-from __future__ import annotations
-
+import json
 import os
+import subprocess
+import sys
 import uuid
+from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
+from litestar.testing import AsyncTestClient
+from sqlalchemy import select, text
 
-# Must happen before any app import caches settings: env vars win over .env.
-TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://edtech:edtech@localhost:5432/edtech_test",
-)
-os.environ["DATABASE_URL"] = TEST_DB_URL
+os.environ.setdefault("ENVIRONMENT", "test")
+os.environ.setdefault("REDIS_URL", "")
+os.environ.setdefault("RATE_LIMIT_ATTEMPTS", "1000")
+os.environ.setdefault("AI_API_KEY", "test-key")
+os.environ.setdefault("AI_ATTACHMENT_STORAGE_PATH", "/tmp/ai-attachments")
+os.environ.setdefault("AI_EMBEDDING_MODEL", "")  # tests never call a real embeddings API
+os.environ.setdefault("LESSON_DOCUMENT_STORAGE_PATH", "/tmp/lesson-documents")
+os.environ.setdefault("KB_FILE_STORAGE_PATH", "/tmp/kb-files")
+# tests talk to a fake Google (httpx.MockTransport), never to the real one
+os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client.apps.googleusercontent.com")
+os.environ.setdefault("GOOGLE_CLIENT_SECRET", "test-client-secret-value")
+os.environ.setdefault("GOOGLE_REDIRECT_URI", "http://localhost:8000/calendar/google/callback")
 
-TEST_DB_URL_SYNC = TEST_DB_URL.replace("+asyncpg", "+psycopg2")
-# Plain psycopg2 URLs (no SQLAlchemy dialect suffix) for direct connections.
-TEST_DB_URL_PLAIN = TEST_DB_URL.replace("+asyncpg", "")
-ADMIN_DB_URL_SYNC = TEST_DB_URL_PLAIN.rsplit("/", 1)[0] + "/postgres"
+from app.core.security import decrypt_secret  # noqa: E402
+from app.db.models import EmailTask, OutboxEvent  # noqa: E402
+from app.db.session import get_sessionmaker  # noqa: E402
+from app.main import create_app  # noqa: E402
 
-
-def _postgres_available() -> bool:
-    try:
-        import psycopg2
-
-        conn = psycopg2.connect(ADMIN_DB_URL_SYNC, connect_timeout=2)
-        conn.close()
-        return True
-    except Exception:
-        return False
-
-
-PG_AVAILABLE = _postgres_available()
+KEEP_TABLES = {"roles", "plans", "alembic_version"}
 
 
-def _drop_database(cursor, name: str) -> None:
-    cursor.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-
-
-def _create_database(name: str) -> None:
-    import psycopg2
-
-    conn = psycopg2.connect(ADMIN_DB_URL_SYNC)
-    conn.autocommit = True
-    try:
-        with conn.cursor() as cursor:
-            _drop_database(cursor, name)
-            cursor.execute(f"CREATE DATABASE {name}")
-    finally:
-        conn.close()
-
-
-def _run_migrations(revision: str = "head") -> None:
-    from alembic import command
-    from alembic.config import Config
-
-    cfg = Config("alembic.ini")
-    command.upgrade(cfg, revision)
-
-
-@pytest.fixture(scope="session")
-def migrated_db():
-    """Create the test database, migrate and seed reference data."""
-    if not PG_AVAILABLE:
-        pytest.skip("PostgreSQL is not available; integration tests skipped")
-    _create_database("edtech_test")
-    _run_migrations("head")
-    _seed_roles()
-    yield
-    import psycopg2
-
-    conn = psycopg2.connect(ADMIN_DB_URL_SYNC)
-    conn.autocommit = True
-    try:
-        with conn.cursor() as cursor:
-            _drop_database(cursor, "edtech_test")
-    finally:
-        conn.close()
-
-
-def _seed_roles() -> None:
-    """Roles are normally seeded by organization registration (spec flow)."""
-    import psycopg2
-
-    conn = psycopg2.connect(TEST_DB_URL_PLAIN)
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO roles (id, code, description, created_at, updated_at) "
-                "VALUES (%s, 'admin', 'Organization administrator', now(), now()), "
-                "(%s, 'employee', 'Employee learner', now(), now()) "
-                "ON CONFLICT (code) DO NOTHING",
-                (str(uuid.uuid4()), str(uuid.uuid4())),
-            )
-        conn.commit()
-    finally:
-        conn.close()
+@pytest.fixture(scope="session", autouse=True)
+def migrated_db() -> None:
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
 
 
 @pytest.fixture(autouse=True)
-async def _dispose_engine_per_test():
-    """Dispose the shared async engine after each test.
-
-    Pooled asyncpg connections are bound to the test's event loop; without
-    this, the next test's fresh loop fails with 'Event loop is closed'.
-    """
+async def clean_db(migrated_db: None) -> AsyncIterator[None]:
     yield
-    from app.infrastructure.db.engine import dispose_engine
+    async with get_sessionmaker()() as session:
+        tables = (
+            await session.scalars(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'"))
+        ).all()
+        targets = ", ".join(f'"{t}"' for t in tables if t not in KEEP_TABLES)
+        await session.execute(text(f"TRUNCATE {targets} RESTART IDENTITY CASCADE"))
+        await session.commit()
 
-    await dispose_engine()
 
-
-@pytest.fixture
-async def session(migrated_db):
-    """Per-test session; writes are rolled back for isolation."""
-    from app.infrastructure.db.engine import get_session_factory
-
-    factory = get_session_factory()
-    async with factory() as db_session:
-        yield db_session
-        await db_session.rollback()
+@pytest.fixture(scope="session")
+def app() -> Any:
+    return create_app()
 
 
 @pytest.fixture
-async def organization(session):
-    from app.organizations.models import Organization
-
-    org = Organization(name="Test Org", slug=f"test-{uuid4_hex()}", status="active")
-    session.add(org)
-    await session.flush()
-    return org
+async def client(app: Any) -> AsyncIterator[AsyncTestClient[Any]]:
+    async with AsyncTestClient(app=app) as c:
+        yield c
 
 
-@pytest.fixture
-async def other_organization(session):
-    from app.organizations.models import Organization
-
-    org = Organization(name="Other Org", slug=f"other-{uuid4_hex()}", status="active")
-    session.add(org)
-    await session.flush()
-    return org
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.fixture
-async def admin(session, organization):
-    from app.users.models import User
+class Org:
+    def __init__(self, client: AsyncTestClient[Any], data: dict[str, Any]) -> None:
+        self.client = client
+        self.id = data["organization"]["id"]
+        self.slug = data["organization"]["slug"]
+        self.token = data["access_token"]
+        self.refresh = data["refresh_token"]
+        self.h = bearer(self.token)
 
-    user = User(
-        organization_id=organization.id,
-        email=f"admin-{uuid4_hex()}@test.local",
-        first_name="Admin",
-        last_name="User",
-        status="active",
-        role_code="admin",
+    async def invite(self, email: str, **extra: Any) -> dict[str, Any]:
+        body = {"email": email, "first_name": "Emp", "last_name": email.split("@")[0], **extra}
+        resp = await self.client.post("/api/v1/employees", json=body, headers=self.h)
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    async def employee(self, email: str, **extra: Any) -> tuple[dict[str, Any], dict[str, str]]:
+        """Invite + activate an employee; returns (user, auth headers)."""
+        user = await self.invite(email, **extra)
+        token = await onboarding_token(email)
+        resp = await self.client.post("/api/v1/auth/activate", json={"token": token, "password": "Passw0rd!"})
+        assert resp.status_code == 200, resp.text
+        return user, bearer(resp.json()["access_token"])
+
+    async def department(self, name: str, parent_id: str | None = None) -> dict[str, Any]:
+        resp = await self.client.post(
+            "/api/v1/departments", json={"name": name, "parent_id": parent_id}, headers=self.h
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    async def published_lesson(
+        self, blocks: list[dict[str, Any]] | None = None, **extra: Any
+    ) -> dict[str, Any]:
+        resp = await self.client.post(
+            "/api/v1/lessons", json={"title": "Lesson", "tags": ["Safety"], **extra}, headers=self.h
+        )
+        assert resp.status_code == 201, resp.text
+        lesson = resp.json()
+        for block in blocks or SAMPLE_BLOCKS:
+            r = await self.client.post(f"/api/v1/lessons/{lesson['id']}/blocks", json=block, headers=self.h)
+            assert r.status_code == 201, r.text
+        r = await self.client.post(f"/api/v1/lessons/{lesson['id']}/publish", headers=self.h)
+        assert r.status_code == 200, r.text
+        return (await self.client.get(f"/api/v1/lessons/{lesson['id']}", headers=self.h)).json()
+
+
+SAMPLE_BLOCKS: list[dict[str, Any]] = [
+    {"type": "text", "payload": {"content": "<p>Hello <script>alert(1)</script><strong>world</strong></p>"}},
+    {
+        "type": "question_single",
+        "payload": {"prompt": "2+2?", "options": {"a": "3", "b": "4"}, "correct_option_key": "b"},
+    },
+    {
+        "type": "question_multiple",
+        "payload": {
+            "prompt": "Even numbers",
+            "options": {"a": "1", "b": "2", "c": "4"},
+            "correct_option_keys": ["c", "b"],
+        },
+    },
+    {
+        "type": "question_matching",
+        "payload": {
+            "prompt": "Match",
+            "left_items": [{"key": "l1", "label": "Cat"}, {"key": "l2", "label": "Dog"}],
+            "right_items": [{"key": "r1", "label": "Meow"}, {"key": "r2", "label": "Woof"}],
+            "correct_pairs": {"l1": "r1", "l2": "r2"},
+        },
+    },
+    {"type": "definition_card", "payload": {"term": "LMS", "definition": "Learning management system"}},
+    {"type": "video_link", "payload": {"url": "https://www.youtube.com/watch?v=abc"}},
+]
+
+
+async def register(client: AsyncTestClient[Any], name: str = "Acme Corp", email: str | None = None) -> Org:
+    resp = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": name,
+            "admin_email": email or f"admin-{uuid.uuid4().hex[:8]}@example.com",
+            "admin_password": "Secret123",
+            "admin_first_name": "Ada",
+            "admin_last_name": "Admin",
+        },
     )
-    session.add(user)
-    await session.flush()
-    return user
+    assert resp.status_code == 201, resp.text
+    return Org(client, resp.json())
 
 
-def uuid4_hex() -> str:
-    import uuid
+async def onboarding_token(email: str) -> str:
+    async with get_sessionmaker()() as session:
+        task = await session.scalar(
+            select(EmailTask)
+            .where(EmailTask.recipient_email == email, EmailTask.template == "onboarding_invite")
+            .order_by(EmailTask.created_at.desc())
+        )
+        assert task is not None
+        secrets = json.loads(decrypt_secret(task.payload["secret_values"]) or "{}")
+        return secrets["token"]
 
-    return uuid.uuid4().hex[:12]
+
+async def events(event_type: str | None = None) -> list[OutboxEvent]:
+    async with get_sessionmaker()() as session:
+        stmt = select(OutboxEvent).order_by(OutboxEvent.created_at)
+        if event_type:
+            stmt = stmt.where(OutboxEvent.event_type == event_type)
+        return list(await session.scalars(stmt))

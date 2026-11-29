@@ -1,0 +1,41 @@
+# Models available to the admin AI agent.
+# Requests go to AI_BASE_URL (OpenAI-compatible Chat Completions API with tool calling).
+# The file is re-read automatically when it changes: edit it and the API/workers pick it up.
+#
+# Per-model fields:
+#   id                  model name sent to the provider (required)
+#   name                display name for the UI
+#   supports_images     true -> PNG/JPEG/GIF/WEBP attachments are sent to the model as images
+#   supports_documents  true -> PDF/Office/text attachments are accepted
+#   document_mode       "text"   -> the server extracts text from documents and sends it as text (works everywhere)
+#                       "native" -> PDF files are sent as `file` content parts (only if the provider supports it);
+#                                   other formats still go as extracted text
+#   temperature         optional sampling temperature
+#   max_output_tokens   optional limit, sent as `max_completion_tokens`
+#   extra_body          optional table merged into the request body (provider-specific options)
+#   stream              true (default) -> tokens are streamed to the administrator as they are generated
+#   stream_usage        true (default) -> ask for token usage in the stream (stream_options.include_usage);
+#                       set false if the provider rejects stream_options
+
+default_model = "gpt-6-luna"
+
+[[models]]
+id = "gpt-6-luna"
+name = "GPT-6 Luna"
+supports_images = true
+supports_documents = true
+document_mode = "text"
+
+[[models]]
+id = "glm-5.3"
+name = "GLM-5.3"
+supports_images = false
+supports_documents = true
+document_mode = "text"
+
+[[models]]
+id = "deepseek-v4.1-flash-1017"
+name = "DeepSeek V4.1 Flash"
+supports_images = false
+supports_documents = true
+document_mode = "text"
