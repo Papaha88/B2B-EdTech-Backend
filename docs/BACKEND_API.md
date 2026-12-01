@@ -444,10 +444,10 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 Ответ: `TokenPair {access_token, refresh_token, token_type}`.
 
 **`POST /auth/activate`**
-Тело: `token` (сырой онбординг-токен из письма), `password` (правила как при регистрации). Ищет `onboarding_tokens` по SHA-256; нет / использован / истёк / пользователь `blocked` → `404 Activation token is invalid or expired`. Помечает токен `used_at`, ставит пользователю `active` и новый пароль. Аудит + событие `user.activated`. Ответ: `TokenPair` (сразу логинит).
+Тело: `token` (сырой онбординг-токен из письма), `password` (правила как при регистрации). Ищет `onboarding_tokens` по SHA-256. Возвращает `404 Activation token is invalid or expired`, если токен отсутствует, использован или истёк, пользователь заблокирован или уже задал пароль. Помечает токен `used_at`, задаёт пароль и переводит ранее приглашённых пользователей из `pending` в `active`. Аудит + событие `user.activated`. Ответ: `TokenPair` (сразу логинит).
 
 **`POST /auth/organization`**
-Тело: `{token}`. Для валидного неиспользованного неистёкшего токена пользователя в статусе `pending` возвращает `{"organization_slug": "acme"}` (фронт показывает/подставляет slug для логина). Иначе `404`.
+Тело: `{token}`. Проверяет токен и пользователя так же, как `/auth/activate`, и возвращает `{"organization_slug": "acme"}` для экрана установки пароля.
 
 **`POST /auth/refresh`**
 Тело: `{refresh_token}`. Декодирует (только `token_type=refresh`), пользователь должен существовать, быть `active` и принадлежать орг из `sub`. Ответ: новая `TokenPair`. (Ротации/отзыва refresh-токенов нет.)
@@ -475,7 +475,7 @@ admin — все сотрудники организации (опциональ
 
 **`POST /employees`** (admin)
 Тело: `email`, `first_name`, `last_name`, `position?`, `department_id?` (канонично) или `department?` (legacy-путь строкой `"HQ/Engineering"`, ≤2559 символов).
-Логика: email → lowercase; дубль в орг → `409`. `department_id` должен быть своим и `active` (`409 DEPARTMENT_ARCHIVED`). Строковый путь резолвится по дереву с авто-созданием недостающих узлов (если `CSV_AUTO_CREATE_DEPARTMENTS`). Создаёт пользователя `status=pending`, `role_code=employee`, без пароля; онбординг-токен (`secrets.token_urlsafe(32)`, хранится SHA-256, TTL `ONBOARDING_TOKEN_TTL_HOURS`=72); ставит письмо `onboarding_invite`. Аудит + событие `user.invited` `{email}`. Ответ `201 UserResponse`.
+Логика: email → lowercase; дубль в орг → `409`. `department_id` должен быть своим и `active` (`409 DEPARTMENT_ARCHIVED`). Строковый путь резолвится по дереву с авто-созданием недостающих узлов (если `CSV_AUTO_CREATE_DEPARTMENTS`). Создаёт пользователя `status=active`, `role_code=employee`, без пароля. Выпускает онбординг-токен (`secrets.token_urlsafe(32)`, хранится SHA-256, TTL `ONBOARDING_TOKEN_TTL_HOURS`=72) и ставит в очередь письмо `onboarding_invite` со ссылкой для установки пароля. Аудит + событие `user.invited` `{email}`. Ответ `201 UserResponse`.
 
 **`GET /employees/{id}`** — admin; иначе право `employees:read:department` на департамент сотрудника. Ответ `UserResponse`.
 
@@ -788,7 +788,7 @@ admin — все сотрудники организации (опциональ
 ## 9. Прочие бизнес-правила
 
 ### 9.1. Онбординг
-Приглашение → `pending` пользователь без пароля → письмо со ссылкой (токен одноразовый, TTL 72 ч, в БД только SHA-256) → фронт может узнать slug через `/auth/organization` → `/auth/activate` ставит пароль, `active`, сразу выдаёт токены.
+Приглашение сразу создаёт пользователя со статусом `active`. Пользователь получает письмо с одноразовой ссылкой (TTL 72 ч, в БД только SHA-256 токена). Фронт получает slug через `/auth/organization`, а `/auth/activate` задаёт пароль и выдаёт токены для входа.
 
 ### 9.2. Статусы назначения
 `assigned` → (старт попытки) `in_progress` → (завершение) `completed`; `assigned|in_progress` → (admin revoke) `revoked`. `expired` есть в enum, но сейчас никем не выставляется (§12).
@@ -870,7 +870,7 @@ admin — все сотрудники организации (опциональ
 
 ## 12. Баги и расхождения текущей реализации (не повторять)
 
-1. **Приглашение сотрудника** сейчас создаёт пользователя сразу `active` с захардкоженным паролем `12345678z` — дыра безопасности. Правильно: `pending`, `password_hash = NULL` (как описано в §7.4/§9.1). Из-за этого же `/auth/organization` (требует `pending`) сейчас всегда отвечает `404`.
+1. **Приглашение сотрудника:** при создании `password_hash = NULL`. Пароль задаёт сам сотрудник по одноразовому токену. `/auth/organization` проверяет токен и готовность аккаунта к первичной установке пароля.
 2. `/auth/organization` не добавлен в исключения JWT — фактически требует токен. Должен быть публичным (он есть в rate limit).
 3. Ссылка активации в письме ведёт на `POST /api/v1/auth/activate?token=…` (API, GET туда не работает). Нужно вести на страницу фронта (например, `{PUBLIC_BASE_URL}/activate?token=…`), которая вызывает `POST /auth/activate`.
 4. **Workspace-приглашения:** нет эндпоинта принятия (ссылка на несуществующий `/workspaces/{id}/accept-invite`); не проверяется, что вызывающий владеет workspace; сырой `token` возвращается в ответе; в письме вместо названия — id. Реализовать принятие (`POST /workspaces/invitations/accept {token}` → членство) и проверку владельца.

@@ -128,7 +128,12 @@ async def _valid_onboarding(session: AsyncSession, raw: str, *, lock: bool) -> t
     if row is None:
         raise NotFoundError(INVALID_ACTIVATION)
     token, user = row
-    if token.used_at is not None or token.expires_at <= utcnow() or user.status == UserStatus.blocked:
+    if (
+        token.used_at is not None
+        or token.expires_at <= utcnow()
+        or user.status == UserStatus.blocked
+        or user.password_hash is not None
+    ):
         raise NotFoundError(INVALID_ACTIVATION)
     return token, user
 
@@ -203,8 +208,6 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             self, db_session: AsyncSession, data: TokenRequest
         ) -> OrganizationSlugResponse:
             _, user = await _valid_onboarding(db_session, data.token, lock=False)
-            if user.status != UserStatus.pending:
-                raise NotFoundError(INVALID_ACTIVATION)
             slug = await db_session.scalar(
                 select(Organization.slug).where(Organization.id == user.organization_id)
             )

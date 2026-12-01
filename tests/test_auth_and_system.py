@@ -110,9 +110,9 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
 async def test_onboarding_flow(client: AsyncTestClient[Any]) -> None:
     org = await register(client)
     user = await org.invite("New.Hire@Example.com", position="QA")
-    assert user["status"] == "pending" and user["email"] == "new.hire@example.com"
+    assert user["status"] == "active" and user["email"] == "new.hire@example.com"
 
-    # pending user cannot log in, there is no password
+    # An invited user cannot log in until they set a password.
     r = await client.post(
         "/api/v1/auth/login",
         json={"email": "new.hire@example.com", "password": "12345678z", "organization_slug": org.slug},
@@ -130,6 +130,10 @@ async def test_onboarding_flow(client: AsyncTestClient[Any]) -> None:
     assert r.status_code == 200
     me = (await client.get("/api/v1/me", headers=bearer(r.json()["access_token"]))).json()
     assert me["status"] == "active" and me["role_code"] == "employee"
+    login = await client.post(
+        "/api/v1/auth/login", json={"email": "new.hire@example.com", "password": "Passw0rd!"}
+    )
+    assert login.status_code == 200
 
     # token is single-use
     assert (
@@ -198,7 +202,16 @@ async def test_login_without_organization_and_switching(client: AsyncTestClient[
     alpha = await register(client, "Alpha", email="person@example.com")
     beta = await register(client, "Beta")
     gamma = await register(client, "Gamma")
-    await beta.invite("person@example.com")
+    invited = await beta.invite("person@example.com")
+    # Invitations issued before employees became active on invite still work.
+    pending = await client.patch(
+        f"/api/v1/employees/{invited['id']}", json={"status": "pending"}, headers=beta.h
+    )
+    assert pending.status_code == 200
+    r = await client.post(
+        "/api/v1/auth/organization", json={"token": await onboarding_token("person@example.com")}
+    )
+    assert r.status_code == 200 and r.json() == {"organization_slug": beta.slug}
     pair = await _activate(client, "person@example.com", "Secret123")
     await gamma.invite("person@example.com")
     other = await _activate(client, "person@example.com", "Other1234")

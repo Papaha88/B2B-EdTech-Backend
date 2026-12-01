@@ -116,7 +116,7 @@ async def invite_employee(
         position=(position or "").strip() or None,
         department_id=department.id if department else None,
         password_hash=None,
-        status=UserStatus.pending,
+        status=UserStatus.active,
         role_code="employee",
     )
     session.add(user)
@@ -143,7 +143,7 @@ async def invite_employee(
         action="user.invited",
         target_type="user",
         target_id=user.id,
-        changes={"status": "pending", "role_code": "employee", "department_id": user.department_id},
+        changes={"status": user.status, "role_code": "employee", "department_id": user.department_id},
         department_id=user.department_id,
         actor_type=actor_type,
     )

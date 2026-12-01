@@ -510,7 +510,7 @@ tests/                 pytest (HTTP-уровень через AsyncTestClient н
 | Kafka | `apache/kafka` в режиме KRaft — без Zookeeper. |
 | Миграции | отдельный сервис `migrate` вместо `alembic upgrade` при старте api и ожидания таблиц в воркерах. |
 | Rate limit | Redis store (общий для реплик), лимит по `IP + путь`. Пустой `REDIS_URL` → in-memory. |
-| Приглашение сотрудника | `pending` без пароля; письмо ведёт на `{PUBLIC_BASE_URL}/activate?token=…`; `/auth/organization` публичный. |
+| Приглашение сотрудника | Сразу `active` без пароля; пароль задаётся по одноразовой ссылке `{PUBLIC_BASE_URL}/activate?token=…`. |
 | Workspace-приглашения | токен хранится только хешем и не возвращается в ответе; приглашать может только владелец; добавлен `POST /workspaces/invitations/accept {token}` (admin принимающей орг.; если в приглашении указан slug — должен совпасть). Письмо содержит название workspace. |
 | `/catalog` | только workspace'ы, видимые организации (владелец или `can_read`). |
 | Просрочка | воркер переводит `assigned/in_progress` с `due_at < now` в `expired` (активная попытка → `abandoned`, событие `assignment.expired`). Отключается `ASSIGNMENTS_EXPIRE_OVERDUE=false`. |
