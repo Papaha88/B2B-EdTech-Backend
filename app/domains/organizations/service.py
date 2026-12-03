@@ -148,6 +148,7 @@ async def register_organization(
     admin_password: str,
     admin_first_name: str,
     admin_last_name: str,
+    admin_status: UserStatus = UserStatus.active,
 ) -> tuple[Organization, User]:
     await ensure_reference_data(session)
     email = admin_email.strip().lower()
@@ -185,7 +186,7 @@ async def register_organization(
         first_name=admin_first_name.strip(),
         last_name=admin_last_name.strip(),
         password_hash=await hash_password(admin_password),
-        status=UserStatus.active,
+        status=admin_status,
         role_code="admin",
     )
     session.add(admin)

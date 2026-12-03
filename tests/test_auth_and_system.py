@@ -1,8 +1,12 @@
 from typing import Any
 
 from litestar.testing import AsyncTestClient
+from sqlalchemy import select
 
 from app.config import get_settings
+from app.db.base import EmailStatus
+from app.db.models import EmailTask, EmailVerificationChallenge, User
+from app.db.session import get_sessionmaker
 from app.main import create_app
 from tests.conftest import bearer, events, onboarding_token, register
 
@@ -57,7 +61,78 @@ async def test_validation_error_is_422(client: AsyncTestClient[Any]) -> None:
 
 
 async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
-    org = await register(client, "Ромашка & Co", email="boss@example.com")
+    pending = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": "Ромашка & Co",
+            "admin_email": "boss@example.com",
+            "admin_password": "Secret123",
+            "admin_first_name": "Ada",
+            "admin_last_name": "Admin",
+        },
+    )
+    assert pending.status_code == 201
+    assert pending.json()["verification_required"] is True
+    assert "access_token" not in pending.json()
+    assert (
+        await client.post("/api/v1/auth/login", json={"email": "boss@example.com", "password": "Secret123"})
+    ).status_code == 401
+    async with get_sessionmaker()() as session:
+        challenge = await session.scalar(
+            select(EmailVerificationChallenge)
+            .join(User, User.id == EmailVerificationChallenge.user_id)
+            .where(User.email == "boss@example.com")
+        )
+        assert challenge is not None
+        challenge.expires_at = challenge.created_at
+        await session.commit()
+    expired = await client.post(
+        "/api/v1/auth/verify-email", json={"email": "boss@example.com", "code": "000000"}
+    )
+    assert expired.status_code == 404
+
+    wrong_email = "wrong-code@example.com"
+    wrong_registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": "Wrong code company",
+            "admin_email": wrong_email,
+            "admin_password": "Secret123",
+            "admin_first_name": "Ada",
+            "admin_last_name": "Admin",
+        },
+    )
+    assert wrong_registration.status_code == 201
+    for attempt in range(5):
+        wrong = await client.post(
+            "/api/v1/auth/verify-email", json={"email": wrong_email, "code": f"{attempt:06d}"}
+        )
+        assert wrong.status_code == 422
+    locked = await client.post("/api/v1/auth/verify-email", json={"email": wrong_email, "code": "123456"})
+    assert locked.status_code == 404
+    async with get_sessionmaker()() as session:
+        wrong_challenge = await session.scalar(
+            select(EmailVerificationChallenge)
+            .join(User, User.id == EmailVerificationChallenge.user_id)
+            .where(User.email == wrong_email)
+        )
+        wrong_user = await session.scalar(select(User).where(User.email == wrong_email))
+        assert wrong_challenge is not None and wrong_challenge.attempts == 5
+        assert wrong_challenge.used_at is not None and wrong_user is not None
+        assert wrong_user.status.value == "pending"
+    assert await events("user.email_verified") == []
+    async with get_sessionmaker()() as session:
+        verification_tasks = list(
+            await session.scalars(
+                select(EmailTask).where(
+                    EmailTask.recipient_email == "wrong-code@example.com",
+                    EmailTask.template == "email_verification",
+                )
+            )
+        )
+        assert verification_tasks and all(task.status == EmailStatus.pending for task in verification_tasks)
+
+    org = await register(client, "Ромашка & Co", email="boss-verified@example.com")
     assert org.slug == "romashka-co"
     me = (await client.get("/api/v1/me", headers=org.h)).json()
     assert me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss@example.com"
@@ -105,6 +180,11 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     assert patched.json()["first_name"] == "Grace" and patched.json()["position"] == "CTO"
     assert [e.event_type for e in await events("user.updated")] == ["user.updated"]
     assert len(await events("organization.created")) == 2
+    assert len(await events("user.email_verified")) == 1
+    already_verified = await client.post(
+        "/api/v1/auth/verify-email", json={"email": "boss-verified@example.com", "code": "000000"}
+    )
+    assert already_verified.status_code == 404
 
 
 async def test_onboarding_flow(client: AsyncTestClient[Any]) -> None:

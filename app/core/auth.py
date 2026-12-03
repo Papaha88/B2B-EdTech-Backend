@@ -25,6 +25,7 @@ PUBLIC_PATHS = [
     rf"^{API_PREFIX}/version$",
     rf"^{API_PREFIX}/plans$",
     rf"^{API_PREFIX}/auth/(register|login|activate|organization|refresh)$",
+    rf"^{API_PREFIX}/auth/verify-email$",
     rf"^{API_PREFIX}/schema",
     # called by the collab service with a shared secret (guarded by the controller)
     rf"^{API_PREFIX}/internal/kb/",

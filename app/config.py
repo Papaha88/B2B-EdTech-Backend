@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:8000"
     onboarding_token_ttl_hours: int = 72
     workspace_invite_ttl_hours: int = 72
+    email_verification_code_ttl_minutes: int = 15
 
     csv_max_file_size_bytes: int = 5 * 1024 * 1024
     csv_max_rows: int = 10_000

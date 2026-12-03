@@ -251,6 +251,17 @@ class OnboardingToken(UUIDPk, CreatedAt, Base):
     used_at: Mapped[datetime | None]
 
 
+class EmailVerificationChallenge(UUIDPk, CreatedAt, Base):
+    __tablename__ = "email_verification_challenges"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime]
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    used_at: Mapped[datetime | None]
+
+    user: Mapped[User] = relationship()
+
+
 class CsvImportJob(UUIDPk, Timestamps, Base):
     __tablename__ = "csv_import_jobs"
 
