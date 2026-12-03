@@ -1,6 +1,10 @@
 """Public authentication endpoints (rate limited)."""
 
+import hashlib
+import hmac
+import secrets
 import uuid
+from datetime import timedelta
 from typing import Annotated
 
 import msgspec
@@ -11,8 +15,9 @@ from litestar.security.jwt import Token
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.core.audit import record_action
-from app.core.errors import AuthenticationError, NotFoundError
+from app.core.errors import AuthenticationError, NotFoundError, ValidationError
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser
 from app.core.schemas import Email, Name128, Password, Schema
@@ -23,8 +28,8 @@ from app.core.security import (
     hash_token,
     linked_user_ids,
 )
-from app.db.base import UserStatus, utcnow
-from app.db.models import OnboardingToken, Organization, User
+from app.db.base import EmailStatus, OrganizationStatus, UserStatus, utcnow
+from app.db.models import EmailTask, EmailVerificationChallenge, OnboardingToken, Organization, User
 from app.domains.auth.service import (
     SignIn,
     linked_accounts,
@@ -33,6 +38,7 @@ from app.domains.auth.service import (
     sign_in,
     switch_organization,
 )
+from app.domains.notifications.email import enqueue_email
 from app.domains.organizations.service import register_organization
 
 
@@ -51,6 +57,17 @@ class OrganizationBrief(Schema, kw_only=True):
 
 
 class RegisterResponse(Schema, kw_only=True):
+    organization: OrganizationBrief
+    email: Email
+    verification_required: bool = True
+
+
+class VerifyEmailRequest(Schema, kw_only=True):
+    email: Email
+    code: Annotated[str, msgspec.Meta(pattern=r"^\d{6}$")]
+
+
+class VerifyEmailResponse(Schema, kw_only=True):
     organization: OrganizationBrief
     access_token: str
     refresh_token: str
@@ -153,10 +170,124 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
                 admin_password=data.admin_password,
                 admin_first_name=data.admin_first_name,
                 admin_last_name=data.admin_last_name,
+                admin_status=UserStatus.pending,
             )
-            pair = _signed_in(await linked_after_password_set(db_session, admin, data.admin_password))
+            raw_code = f"{secrets.randbelow(1_000_000):06d}"
+            challenge = EmailVerificationChallenge(
+                user_id=admin.id,
+                code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
+                expires_at=utcnow() + timedelta(minutes=get_settings().email_verification_code_ttl_minutes),
+            )
+            stale_challenges = list(
+                await db_session.scalars(
+                    select(EmailVerificationChallenge).where(
+                        EmailVerificationChallenge.user_id == admin.id,
+                        EmailVerificationChallenge.used_at.is_(None),
+                    )
+                )
+            )
+            for stale in stale_challenges:
+                stale.used_at = utcnow()
+            db_session.add(challenge)
+            await enqueue_email(
+                db_session,
+                recipient=admin.email,
+                template="email_verification",
+                values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
+                secret_values={"code": raw_code},
+                organization_id=org.id,
+            )
             return RegisterResponse(
                 organization=OrganizationBrief(id=org.id, name=org.name, slug=org.slug),
+                email=admin.email,
+            )
+
+        @post("/verify-email", status_code=200)
+        async def verify_email(
+            self, db_session: AsyncSession, data: VerifyEmailRequest
+        ) -> VerifyEmailResponse:
+            challenge = await db_session.scalar(
+                select(EmailVerificationChallenge)
+                .join(User, User.id == EmailVerificationChallenge.user_id)
+                .join(Organization, Organization.id == User.organization_id)
+                .where(
+                    User.email == data.email.strip().lower(),
+                    User.role_code == "admin",
+                    User.status == UserStatus.pending,
+                    Organization.status == OrganizationStatus.active,
+                    EmailVerificationChallenge.used_at.is_(None),
+                )
+                .order_by(EmailVerificationChallenge.created_at.desc())
+                .limit(1)
+                .with_for_update(of=(EmailVerificationChallenge, User))
+            )
+            if challenge is None:
+                raise NotFoundError("Verification code is invalid or expired")
+            user = await db_session.get(User, challenge.user_id)
+            if user is None:
+                raise NotFoundError("Verification code is invalid or expired")
+            org = await db_session.get(Organization, user.organization_id)
+            if org is None:
+                raise NotFoundError("Verification code is invalid or expired")
+            if challenge.expires_at <= utcnow() or challenge.attempts >= 5:
+                if challenge.attempts >= 5 and challenge.used_at is None:
+                    challenge.used_at = utcnow()
+                    await db_session.flush()
+                raise NotFoundError("Verification code is invalid or expired")
+            challenge.attempts += 1
+            digest = hashlib.sha256(data.code.encode()).hexdigest()
+            if not hmac.compare_digest(challenge.code_hash, digest):
+                if challenge.attempts >= 5:
+                    challenge.used_at = utcnow()
+                await db_session.flush()
+                await db_session.commit()
+                raise ValidationError("Verification code is invalid")
+            challenge.used_at = utcnow()
+            user.status = UserStatus.active
+            user.last_login_at = utcnow()
+            org = await db_session.get(Organization, user.organization_id)
+            if org is None:
+                raise NotFoundError("Organization not found")
+            await db_session.flush()
+            record_action(
+                db_session,
+                organization_id=org.id,
+                actor_id=user.id,
+                action="user.email_verified",
+                target_type="user",
+                target_id=user.id,
+                changes={"status": "active"},
+            )
+            emit_event(
+                db_session,
+                "user.email_verified",
+                aggregate_type="user",
+                aggregate_id=user.id,
+                actor_id=user.id,
+                organization_id=org.id,
+                payload={"email": user.email},
+            )
+            pair = _pair(user)
+            pending_tasks = list(
+                await db_session.scalars(
+                    select(EmailTask)
+                    .where(
+                        EmailTask.template == "email_verification",
+                        EmailTask.recipient_email == user.email,
+                        EmailTask.status == EmailStatus.pending,
+                    )
+                    .with_for_update()
+                )
+            )
+            for task in pending_tasks:
+                task.status = EmailStatus.suppressed
+                task.last_error = "verification completed"
+            return VerifyEmailResponse(
+                organization=OrganizationBrief(
+                    id=user.organization_id,
+                    name=org.name,
+                    slug=org.slug,
+                ),
                 access_token=pair.access_token,
                 refresh_token=pair.refresh_token,
             )

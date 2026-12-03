@@ -24,7 +24,7 @@ os.environ.setdefault("GOOGLE_CLIENT_SECRET", "test-client-secret-value")
 os.environ.setdefault("GOOGLE_REDIRECT_URI", "http://localhost:8000/calendar/google/callback")
 
 from app.core.security import decrypt_secret  # noqa: E402
-from app.db.models import EmailTask, OutboxEvent  # noqa: E402
+from app.db.models import EmailTask, EmailVerificationChallenge, OutboxEvent, User  # noqa: E402
 from app.db.session import get_sessionmaker  # noqa: E402
 from app.main import create_app  # noqa: E402
 
@@ -149,7 +149,31 @@ async def register(client: AsyncTestClient[Any], name: str = "Acme Corp", email:
         },
     )
     assert resp.status_code == 201, resp.text
-    return Org(client, resp.json())
+    registration = resp.json()
+    assert registration["verification_required"] is True
+    async with get_sessionmaker()() as session:
+        challenge = await session.scalar(
+            select(EmailVerificationChallenge)
+            .join(User, User.id == EmailVerificationChallenge.user_id)
+            .where(User.email == registration["email"], EmailVerificationChallenge.used_at.is_(None))
+            .order_by(EmailVerificationChallenge.created_at.desc())
+        )
+        assert challenge is not None
+        task = await session.scalar(
+            select(EmailTask)
+            .where(
+                EmailTask.recipient_email == registration["email"], EmailTask.template == "email_verification"
+            )
+            .order_by(EmailTask.created_at.desc())
+        )
+        assert task is not None
+        payload = json.loads(decrypt_secret(task.payload["secret_values"]) or "{}")
+        code = payload["code"]
+    verified = await client.post(
+        "/api/v1/auth/verify-email", json={"email": registration["email"], "code": code}
+    )
+    assert verified.status_code == 200, verified.text
+    return Org(client, verified.json())
 
 
 async def onboarding_token(email: str) -> str:
