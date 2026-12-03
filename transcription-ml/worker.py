@@ -133,6 +133,9 @@ class Pipeline:
             if offline or not nltk.download("punkt_tab", download_dir=os.environ["NLTK_DATA"], quiet=True):
                 raise JobError("MODEL_LOAD_FAILED") from None
 
+        threads = int(os.environ["TRANSCRIPTION_CPU_THREADS"])
+        torch.set_num_threads(threads)
+        torch.set_num_interop_threads(1)
         requested = os.getenv("TRANSCRIPTION_DEVICE", "cpu")
         cuda_available = (
             requested != "cpu" and torch.cuda.is_available() and ctranslate2.get_cuda_device_count() > 0
@@ -150,6 +153,9 @@ class Pipeline:
                 raise JobError("ML_CONFIG")
         except ValueError:
             raise JobError("ML_CONFIG") from None
+        LOGGER.info(
+            "stage=load_whisper model=%s device=%s cpu_threads=%d", self.model_name, self.device, threads
+        )
         self.model = whisperx.load_model(
             self.model_name,
             self.device,
@@ -157,13 +163,16 @@ class Pipeline:
             language=self.language,
             download_root=str(cache / "whisper"),
             local_files_only=offline,
+            threads=threads,
         )
+        LOGGER.info("stage=load_alignment language=%s", self.language)
         self.alignment = whisperx.load_align_model(
             language_code=self.language,
             device=self.device,
             model_dir=str(cache / "alignment"),
             model_cache_only=offline,
         )
+        LOGGER.info("stage=load_diarization")
         self.diarizer = DiarizationPipeline(
             model_name=diarization_model,
             token=token,
@@ -174,6 +183,7 @@ class Pipeline:
     def run(self, path):
         started = monotonic()
         self.error_code = "MODEL_LOAD_FAILED"
+        LOGGER.info("stage=decode")
         audio = decode_mp3(path, int(os.environ["TRANSCRIPTION_MAX_DURATION_MINUTES"]))
         if not audio.any():
             raise JobError("NO_SPEECH")
@@ -183,16 +193,28 @@ class Pipeline:
 
         self.error_code = "TRANSCRIPTION_FAILED"
         recognition_start = monotonic()
+        LOGGER.info("stage=recognize duration=%.2fs", len(audio) / SAMPLE_RATE)
         result = self.model.transcribe(audio, batch_size=self.batch, print_progress=False)
         if not any(segment["text"].strip() for segment in result["segments"]):
             raise JobError("NO_SPEECH")
         model, metadata = self.alignment
+        LOGGER.info("stage=align segments=%d", len(result["segments"]))
         aligned = whisperx.align(
             result["segments"], model, metadata, audio, self.device, print_progress=False
         )
         diarization_start = monotonic()
         self.error_code = "DIARIZATION_FAILED"
-        diarized = self.diarizer(audio)
+        LOGGER.info("stage=diarize")
+        reported = 0
+
+        def progress(percent):
+            nonlocal reported
+            bucket = int(percent) // 10 * 10
+            if bucket > reported:
+                reported = bucket
+                LOGGER.info("stage=diarize progress_pct=%d", reported)
+
+        diarized = self.diarizer(audio, progress_callback=progress)
         assigned = whisperx.assign_word_speakers(diarized, aligned)
         turns = speaker_turns(assigned["segments"])
         LOGGER.info(

@@ -38,6 +38,14 @@ WSL2)
 docker compose up -d --build
 ```
 
+Если в соседнем checkout отсутствует `Dockerfile.collab`, запустите
+backend и его инфраструктуру явным списком сервисов. Совместное
+редактирование базы знаний требует отдельного сервиса `collab`.
+
+```bash
+docker compose up -d --build api workers mailpit
+```
+
 Сервер на Linux x86-64 с NVIDIA GPU или WSL2 с доступом Docker к NVIDIA GPU
 
 ```bash
@@ -76,6 +84,7 @@ ML-окружения доступными динамическому загру
 | `TRANSCRIPTION_DEVICE` | `cpu` в основном Compose-файле, `cuda` в GPU override. `auto` выбирает CUDA, когда она доступна PyTorch и CTranslate2 |
 | `TRANSCRIPTION_MODEL` | `small` на CPU, `large-v3-turbo` на CUDA |
 | `TRANSCRIPTION_COMPUTE_TYPE` | `int8` на CPU, `float16` на CUDA |
+| `TRANSCRIPTION_CPU_THREADS` | 4 вычислительных потока на ML-процесс |
 | `TRANSCRIPTION_BATCH_SIZE` | 2 на CPU, 8 на CUDA |
 | `TRANSCRIPTION_LANGUAGE` | `ru` |
 | `TRANSCRIPTION_DIARIZATION_MODEL` | `pyannote/speaker-diarization-community-1` |
@@ -137,4 +146,5 @@ docker compose -f docker-compose.test.yml run --rm --build tests
 Для проверки качества Community-1 используйте разрешённые к обработке
 записи с одним и несколькими спикерами, паузами и без речи. Сверяйте текст,
 границы реплик и номера спикеров с записью. Время распознавания и
-диаризации выводится в `docker compose logs api`.
+диаризации выводится в `docker compose logs api`. Во время обработки
+`docker compose logs -f api` показывает текущий этап и прогресс диаризации.

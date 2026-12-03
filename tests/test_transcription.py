@@ -71,9 +71,10 @@ def test_settings_and_device(worker_source, monkeypatch):
     monkeypatch.setenv("AI_API_KEY", "backend-only")
     with pytest.raises(ValidationError):
         TranscriptionSettings(max_concurrent_jobs=0)
-    settings = TranscriptionSettings(batch_size=4)
+    settings = TranscriptionSettings(batch_size=4, cpu_threads=3)
     env = settings.worker_environment()
     assert env["TRANSCRIPTION_BATCH_SIZE"] == "4"
+    assert env["TRANSCRIPTION_CPU_THREADS"] == env["OMP_NUM_THREADS"] == "3"
     assert "AI_API_KEY" not in env
     assert worker_source.device_for("auto", False) == "cpu"
     assert worker_source.device_for("auto", True) == "cuda"

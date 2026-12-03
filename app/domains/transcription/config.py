@@ -24,6 +24,7 @@ class TranscriptionSettings(BaseSettings):
     device: Literal["auto", "cpu", "cuda"] = "cpu"
     model: str | None = None
     compute_type: str | None = None
+    cpu_threads: int = Field(default=4, ge=1, le=64)
     batch_size: int | None = Field(default=None, ge=1, le=64)
     language: str = "ru"
     diarization_model: str = "pyannote/speaker-diarization-community-1"
@@ -54,11 +55,14 @@ class TranscriptionSettings(BaseSettings):
         env["PYANNOTE_METRICS_ENABLED"] = "0"
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
         env["PYTHONUTF8"] = "1"
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            env[name] = str(self.cpu_threads)
         for name in (
             "device",
             "model",
             "compute_type",
             "batch_size",
+            "cpu_threads",
             "language",
             "diarization_model",
             "model_cache_dir",
