@@ -132,13 +132,15 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         )
         assert verification_tasks and all(task.status == EmailStatus.pending for task in verification_tasks)
 
-    org = await register(client, "Ромашка & Co", email="boss@example.com")
-    assert org.slug == "romashka-co"
+    org = await register(client, "Ромашка & Co", email="boss-verified@example.com")
+    assert org.slug == "romashka-co-2"
     me = (await client.get("/api/v1/me", headers=org.h)).json()
-    assert me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss@example.com"
+    assert (
+        me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss-verified@example.com"
+    )
 
     second = await register(client, "Ромашка & Co", email="second-boss@example.com")
-    assert second.slug == "romashka-co-2"
+    assert second.slug == "romashka-co-3"
 
     dup = await client.post(
         "/api/v1/auth/register",
