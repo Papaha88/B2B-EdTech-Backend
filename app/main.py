@@ -19,6 +19,7 @@ from litestar.stores.base import Store
 from litestar.stores.memory import MemoryStore
 from litestar.stores.redis import RedisStore
 from litestar.stores.registry import StoreRegistry
+from pydantic import ValidationError as SettingsValidationError
 
 from app.config import Settings, get_settings
 from app.core import log_redaction
@@ -53,6 +54,9 @@ from app.domains.lessons.controller import LessonController
 from app.domains.notifications.controller import NotificationController, NotificationTemplateController
 from app.domains.offline.controller import OfflineController
 from app.domains.system.controller import SystemController
+from app.domains.transcription.config import TranscriptionSettings
+from app.domains.transcription.controller import build_transcription_controller
+from app.domains.transcription.service import TranscriptionService
 from app.domains.users.controller import EmployeeController, MeController
 from app.domains.web.static import build_static_handlers
 from app.domains.workspaces.controller import WorkspaceController
@@ -79,6 +83,11 @@ def _stores(settings: Settings) -> StoreRegistry:
 def create_app(settings: Settings | None = None) -> Litestar:
     settings = settings or get_settings()
     jwt_auth = build_jwt_auth(settings)
+    try:
+        transcription = TranscriptionService(TranscriptionSettings())
+    except SettingsValidationError:
+        logging.getLogger(__name__).warning("Invalid transcription settings; transcription is unavailable")
+        transcription = None
 
     rate_limit = RateLimitConfig(
         rate_limit=("minute", settings.rate_limit_attempts),
@@ -127,6 +136,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
             KBCollabInternalController,
             CalendarController,
             CalendarGoogleController,
+            build_transcription_controller(transcription),
         ],
     )
 
@@ -139,6 +149,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
     )
 
     return Litestar(
+        on_shutdown=[transcription.close] if transcription else [],
         route_handlers=[api, *build_static_handlers(settings)],
         plugins=[SQLAlchemyPlugin(config=db_config)],
         dependencies={"current_user": Provide(provide_current_user, sync_to_thread=False)},

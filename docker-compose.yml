@@ -119,16 +119,33 @@ services:
     restart: "no"
 
   api:
-    image: edtech-backend:latest
-    environment: *app-env
+    build: { context: ., target: transcription-api }
+    image: edtech-backend-api:local
+    init: true
+    environment:
+      <<: *app-env
+      HF_TOKEN: ${HF_TOKEN:-}
+      TRANSCRIPTION_DEVICE: ${TRANSCRIPTION_DEVICE:-cpu}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-}
+      TRANSCRIPTION_COMPUTE_TYPE: ${TRANSCRIPTION_COMPUTE_TYPE:-}
+      TRANSCRIPTION_BATCH_SIZE: ${TRANSCRIPTION_BATCH_SIZE:-}
+      TRANSCRIPTION_LANGUAGE: ${TRANSCRIPTION_LANGUAGE:-ru}
+      TRANSCRIPTION_MODEL_CACHE_DIR: ${TRANSCRIPTION_MODEL_CACHE_DIR:-/data/transcription-models}
+      TRANSCRIPTION_DIARIZATION_MODEL: ${TRANSCRIPTION_DIARIZATION_MODEL:-pyannote/speaker-diarization-community-1}
+      TRANSCRIPTION_MAX_FILE_SIZE_MB: ${TRANSCRIPTION_MAX_FILE_SIZE_MB:-200}
+      TRANSCRIPTION_MAX_DURATION_MINUTES: ${TRANSCRIPTION_MAX_DURATION_MINUTES:-180}
+      TRANSCRIPTION_MAX_CONCURRENT_JOBS: ${TRANSCRIPTION_MAX_CONCURRENT_JOBS:-1}
+      TRANSCRIPTION_TIMEOUT_SECONDS: ${TRANSCRIPTION_TIMEOUT_SECONDS:-7200}
+      TRANSCRIPTION_OFFLINE: ${TRANSCRIPTION_OFFLINE:-false}
     ports:
       - "8000:8000"
-    volumes: &app-volumes
+    volumes:
       - uploads:/data/lesson-images
       - ai_attachments:/data/ai-attachments
       - lesson_documents:/data/lesson-documents
       - kb_files:/data/kb-files
       - ./config:/app/config:ro
+      - transcription_models:/data/transcription-models
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
@@ -153,7 +170,12 @@ services:
     environment: *app-env
     command: ["python", "-m", "app.workers"]
     # the AI agent runs API calls in-process here, so it needs the same file storage and model config
-    volumes: *app-volumes
+    volumes:
+      - uploads:/data/lesson-images
+      - ai_attachments:/data/ai-attachments
+      - lesson_documents:/data/lesson-documents
+      - kb_files:/data/kb-files
+      - ./config:/app/config:ro
     healthcheck:
       disable: true
     depends_on:
@@ -170,3 +192,4 @@ volumes:
   ai_attachments:
   lesson_documents:
   kb_files:
+  transcription_models:

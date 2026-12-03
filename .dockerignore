@@ -8,3 +8,6 @@
 uploads
 .env
 docs
+
+transcription-ml/.venv
+.cache

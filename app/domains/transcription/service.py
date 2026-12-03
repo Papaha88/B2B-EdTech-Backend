@@ -1,0 +1,135 @@
+"""Bounded pool of lazy, persistent Python 3.13 subprocesses."""
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import tempfile
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+from litestar.datastructures import UploadFile
+
+from app.core.errors import AppError, PayloadTooLargeError, RateLimitedError, ValidationError
+from app.domains.transcription.config import MIB, ML_ROOT, TranscriptionSettings
+from app.domains.transcription.formatter import Transcript
+
+_ERRORS = {
+    "INVALID_AUDIO": (422, "A valid MP3 audio recording is required"),
+    "DURATION_LIMIT": (422, "Audio exceeds the configured duration limit"),
+    "NO_SPEECH": (422, "No speech detected"),
+    "ML_CONFIG": (503, "Invalid transcription model configuration"),
+    "HF_TOKEN_REQUIRED": (503, "Set HF_TOKEN with access to the diarization model"),
+    "CUDA_UNAVAILABLE": (503, "CUDA is unavailable in the transcription environment"),
+    "MODEL_LOAD_FAILED": (503, "Could not load transcription models; check access and model cache"),
+    "ML_MEMORY": (503, "Insufficient memory for transcription"),
+    "TRANSCRIPTION_FAILED": (503, "Speech recognition or alignment failed"),
+    "DIARIZATION_FAILED": (503, "Speaker diarization failed"),
+}
+
+
+class Worker:
+    def __init__(self, settings: TranscriptionSettings) -> None:
+        self.settings = settings
+        self.process: asyncio.subprocess.Process | None = None
+
+    async def stop(self, *, force: bool = False) -> None:
+        process, self.process = self.process, None
+        if process is None:
+            return
+        assert process.stdin and process.stdout
+        process.stdin.close()
+        try:
+            if not force:
+                # Drain any result in flight while the worker exits on EOF.
+                await asyncio.wait_for(process.communicate(), timeout=3)
+                return
+        except TimeoutError, OSError:
+            pass
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.communicate()
+
+    async def _exchange(self, path: Path) -> dict:
+        if self.process is None or self.process.returncode is not None:
+            await self.stop(force=True)
+            self.process = await asyncio.create_subprocess_exec(
+                str(self.settings.python),
+                "-u",
+                str(ML_ROOT / "worker.py"),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                limit=16 * MIB,
+                env=self.settings.worker_environment(),
+                start_new_session=True,
+            )
+        assert self.process.stdin and self.process.stdout
+        self.process.stdin.write(json.dumps(str(path)).encode() + b"\n")
+        await self.process.stdin.drain()
+        return json.loads(await self.process.stdout.readline())
+
+    async def run(self, path: Path) -> Transcript:
+        try:
+            reply = await asyncio.wait_for(self._exchange(path), timeout=self.settings.timeout_seconds)
+        except TimeoutError:
+            await self.stop(force=True)
+            raise AppError("Transcription timed out", code="TRANSCRIPTION_TIMEOUT", status_code=504) from None
+        except asyncio.CancelledError:
+            await self.stop(force=True)
+            raise
+        except OSError, ValueError:
+            await self.stop(force=True)
+            raise AppError(
+                "Transcription worker is unavailable; check the ML environment and available memory",
+                code="ML_UNAVAILABLE",
+                status_code=503,
+            ) from None
+        if error := reply.get("error"):
+            status, detail = _ERRORS[error]
+            if status >= 500:
+                await self.stop(force=True)
+            raise AppError(detail, code=error, status_code=status)
+        return reply["result"]
+
+
+class TranscriptionService:
+    def __init__(self, settings: TranscriptionSettings) -> None:
+        self.settings = settings
+        self.available = asyncio.LifoQueue[Worker]()
+        self.workers = [Worker(settings) for _ in range(settings.max_concurrent_jobs)]
+        for worker in self.workers:
+            self.available.put_nowait(worker)
+
+    async def close(self) -> None:
+        await asyncio.gather(*(worker.stop() for worker in self.workers))
+
+    @contextlib.asynccontextmanager
+    async def slot(self) -> AsyncIterator[Worker]:
+        try:
+            worker = self.available.get_nowait()
+        except asyncio.QueueEmpty:
+            raise RateLimitedError("All transcription slots are occupied") from None
+        try:
+            yield worker
+        finally:
+            self.available.put_nowait(worker)
+
+    async def transcribe(self, upload: UploadFile, worker: Worker) -> Transcript:
+        with tempfile.TemporaryDirectory(prefix="edtech-transcription-") as directory:
+            path = Path(directory) / "recording.mp3"
+            size = 0
+            with path.open("wb") as target:
+                while chunk := await upload.read(MIB):
+                    size += len(chunk)
+                    if size > self.settings.max_file_bytes:
+                        raise PayloadTooLargeError("MP3 exceeds the configured file size limit")
+                    write = asyncio.create_task(asyncio.to_thread(target.write, chunk))
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        await write
+                        raise
+            if not size:
+                raise ValidationError.single("file", "EMPTY_FILE", "The file is empty")
+            return await worker.run(path)

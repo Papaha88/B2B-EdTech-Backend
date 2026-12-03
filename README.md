@@ -12,6 +12,7 @@ docker compose up -d --build
 
 - API: http://localhost:8000/api/v1 · Swagger: http://localhost:8000/api/v1/schema/swagger
 - Mailpit (локальный SMTP, все письма): http://localhost:8025
+- Транскрибация MP3 на CPU или NVIDIA GPU: [настройка и вызов API](docs/TRANSCRIPTION.md)
 - Миграции применяет одноразовый сервис `migrate`, `api` и `workers` стартуют после него.
 
 Тесты (Postgres в tmpfs, без Kafka/ClickHouse/Redis):

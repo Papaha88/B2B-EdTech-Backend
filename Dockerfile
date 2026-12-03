@@ -55,3 +55,30 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).status == 200 else 1)"
 # Migrations run before the API starts (as the previous dev image did); workers: python -m app.workers
 CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*'"]
+
+# The API image contains both runtimes. Migrations and existing workers use runtime above.
+FROM ${PYTHON_IMAGE} AS transcription-deps
+COPY --from=ghcr.io/astral-sh/uv:0.10.10 /uv /bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/ml-python \
+    UV_PROJECT_ENVIRONMENT=/opt/transcription-venv \
+    UV_LINK_MODE=copy
+ARG TRANSCRIPTION_ACCELERATOR=cpu
+WORKDIR /transcription-ml
+COPY transcription-ml/pyproject.toml transcription-ml/uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv python install 3.13.12 && \
+    uv sync --locked --python 3.13.12 --extra "$TRANSCRIPTION_ACCELERATOR"
+
+FROM runtime AS transcription-api
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data/transcription-models && chown app:app /data/transcription-models
+COPY --from=transcription-deps /opt/ml-python /opt/ml-python
+COPY --from=transcription-deps /opt/transcription-venv /opt/transcription-venv
+COPY transcription-ml/worker.py /app/transcription-ml/worker.py
+ENV TRANSCRIPTION_PYTHON=/opt/transcription-venv/bin/python \
+    TRANSCRIPTION_MODEL_CACHE_DIR=/data/transcription-models
+USER app
+
+FROM runtime AS default
