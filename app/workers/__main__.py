@@ -10,6 +10,7 @@ from app.workers import loops
 from app.workers.ai import ai_agent_worker_loop
 from app.workers.calendar import calendar_deadline_loop, calendar_google_sync_loop
 from app.workers.kb import ai_log_cleanup_loop, kb_index_worker_loop
+from app.workers.transcription import transcription_worker_loop
 
 
 async def main() -> None:
@@ -27,6 +28,7 @@ async def main() -> None:
 
     sm = get_sessionmaker()
     tasks = [
+        transcription_worker_loop(settings, stop),
         loops.outbox_publisher_loop(sm, settings, stop),
         loops.analytics_consumer_loop(settings, stop),
         loops.notifications_consumer_loop(sm, settings, stop),

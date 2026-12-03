@@ -1,0 +1,33 @@
+services:
+  api:
+    environment:
+      TRANSCRIPTION_QUEUE_DIR: /data/transcription-queue
+      TRANSCRIPTION_KAFKA_TOPIC: ${TRANSCRIPTION_KAFKA_TOPIC:-edtech.transcription.v1}
+      TRANSCRIPTION_MAX_CONCURRENT_JOBS: ${TRANSCRIPTION_MAX_CONCURRENT_JOBS:-4}
+    volumes:
+      - transcription_queue:/data/transcription-queue
+  workers:
+    image: edtech-backend-api:local
+    pull_policy: never
+    init: true
+    environment:
+      TRANSCRIPTION_QUEUE_DIR: /data/transcription-queue
+      TRANSCRIPTION_KAFKA_TOPIC: ${TRANSCRIPTION_KAFKA_TOPIC:-edtech.transcription.v1}
+      HF_TOKEN: ${HF_TOKEN:-}
+      TRANSCRIPTION_DEVICE: ${TRANSCRIPTION_DEVICE:-cpu}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-}
+      TRANSCRIPTION_MODEL_CACHE_DIR: ${TRANSCRIPTION_MODEL_CACHE_DIR:-/data/transcription-models}
+      TRANSCRIPTION_COMPUTE_TYPE: ${TRANSCRIPTION_COMPUTE_TYPE:-}
+      TRANSCRIPTION_BATCH_SIZE: ${TRANSCRIPTION_BATCH_SIZE:-}
+      TRANSCRIPTION_CPU_THREADS: ${TRANSCRIPTION_CPU_THREADS:-4}
+      TRANSCRIPTION_LANGUAGE: ${TRANSCRIPTION_LANGUAGE:-ru}
+      TRANSCRIPTION_DIARIZATION_MODEL: ${TRANSCRIPTION_DIARIZATION_MODEL:-pyannote/speaker-diarization-community-1}
+      TRANSCRIPTION_MAX_DURATION_MINUTES: ${TRANSCRIPTION_MAX_DURATION_MINUTES:-180}
+      TRANSCRIPTION_TIMEOUT_SECONDS: ${TRANSCRIPTION_TIMEOUT_SECONDS:-7200}
+      TRANSCRIPTION_OFFLINE: ${TRANSCRIPTION_OFFLINE:-false}
+    volumes:
+      - transcription_queue:/data/transcription-queue
+      - transcription_models:/data/transcription-models
+
+volumes:
+  transcription_queue:

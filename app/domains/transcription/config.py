@@ -16,6 +16,9 @@ class TranscriptionSettings(BaseSettings):
         env_prefix="TRANSCRIPTION_", env_file=".env", env_ignore_empty=True, extra="ignore"
     )
 
+    queue_dir: Path | None = None
+    kafka_topic: str = "edtech.transcription.v1"
+
     python: Path = ML_ROOT / ".venv/bin/python"
     max_file_size_mb: int = Field(default=200, ge=1, le=1024)
     max_duration_minutes: int = Field(default=180, ge=1, le=180)

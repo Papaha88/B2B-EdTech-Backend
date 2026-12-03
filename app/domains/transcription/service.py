@@ -14,6 +14,7 @@ from litestar.datastructures import UploadFile
 from app.core.errors import AppError, PayloadTooLargeError, RateLimitedError, ValidationError
 from app.domains.transcription.config import MIB, ML_ROOT, TranscriptionSettings
 from app.domains.transcription.formatter import Transcript
+from app.domains.transcription.queue import KafkaTranscriptionQueue
 
 _ERRORS = {
     "INVALID_AUDIO": (422, "A valid MP3 audio recording is required"),
@@ -94,8 +95,9 @@ class Worker:
 
 
 class TranscriptionService:
-    def __init__(self, settings: TranscriptionSettings) -> None:
+    def __init__(self, settings: TranscriptionSettings, kafka_bootstrap: str = "") -> None:
         self.settings = settings
+        self.queue = KafkaTranscriptionQueue(settings, kafka_bootstrap) if settings.queue_dir else None
         self.available = asyncio.LifoQueue[Worker]()
         self.workers = [Worker(settings) for _ in range(settings.max_concurrent_jobs)]
         for worker in self.workers:
@@ -116,7 +118,9 @@ class TranscriptionService:
             self.available.put_nowait(worker)
 
     async def transcribe(self, upload: UploadFile, worker: Worker) -> Transcript:
-        with tempfile.TemporaryDirectory(prefix="edtech-transcription-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="job-" if self.queue else "edtech-transcription-", dir=self.settings.queue_dir
+        ) as directory:
             path = Path(directory) / "recording.mp3"
             size = 0
             with path.open("wb") as target:
@@ -132,4 +136,6 @@ class TranscriptionService:
                         raise
             if not size:
                 raise ValidationError.single("file", "EMPTY_FILE", "The file is empty")
+            if self.queue:
+                return await self.queue.submit(path)
             return await worker.run(path)

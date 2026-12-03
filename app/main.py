@@ -84,7 +84,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
     settings = settings or get_settings()
     jwt_auth = build_jwt_auth(settings)
     try:
-        transcription = TranscriptionService(TranscriptionSettings())
+        transcription = TranscriptionService(TranscriptionSettings(), settings.kafka_bootstrap_servers)
     except SettingsValidationError:
         logging.getLogger(__name__).warning("Invalid transcription settings; transcription is unavailable")
         transcription = None

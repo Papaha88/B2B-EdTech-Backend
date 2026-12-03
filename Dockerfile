@@ -73,7 +73,8 @@ FROM runtime AS transcription-api
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data/transcription-models && chown app:app /data/transcription-models
+    && mkdir -p /data/transcription-models /data/transcription-queue \
+    && chown app:app /data/transcription-models /data/transcription-queue
 COPY --from=transcription-deps /opt/ml-python /opt/ml-python
 COPY --from=transcription-deps /opt/transcription-venv /opt/transcription-venv
 COPY transcription-ml/worker.py /app/transcription-ml/worker.py

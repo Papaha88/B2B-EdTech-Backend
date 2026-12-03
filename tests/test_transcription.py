@@ -194,3 +194,29 @@ async def test_api_remains_available_without_ml_environment(api_headers, monkeyp
         assert response.status_code == 503
         assert response.json()["code"] == "ML_UNAVAILABLE"
         assert (await client.get("/api/v1/version")).status_code == 200
+
+
+async def test_kafka_dispatch_uses_worker_and_cleans_spool(api_headers, monkeypatch, tmp_path):
+    from app.domains.transcription.queue import KafkaTranscriptionQueue
+    from app.workers.transcription import process_job
+
+    monkeypatch.setenv("TRANSCRIPTION_QUEUE_DIR", str(tmp_path))
+    events = []
+
+    async def fake_ml(_worker, path):
+        assert path.read_bytes() == b"mp3"
+        events.append("worker")
+        return {"language": "ru", "segments": [{"start": 1, "end": 2, "speaker": "A", "text": "Очередь"}]}
+
+    async def publish(queue, job_id):
+        events.append("publish")
+        await process_job(service.Worker(queue.settings), tmp_path / job_id, asyncio.Event())
+
+    monkeypatch.setattr(service.Worker, "run", fake_ml)
+    monkeypatch.setattr(KafkaTranscriptionQueue, "publish", publish)
+    async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://testserver") as client:
+        response = await client.post(ENDPOINT, files={"file": b"mp3"}, headers=api_headers)
+    assert response.status_code == 200
+    assert "Очередь" in response.text
+    assert events == ["publish", "worker"]
+    assert not list(tmp_path.iterdir())
