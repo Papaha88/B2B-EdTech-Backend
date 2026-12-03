@@ -38,6 +38,7 @@ from app.domains.ai.tools import (
     normalize_path,
     truncate_json,
 )
+from app.domains.ai.web import WebToolInputError, execute_web_tool
 
 logger = logging.getLogger("app.ai.runtime")
 
@@ -595,10 +596,17 @@ class RunExecutor:
                     return await self._read_attachment(state, call, args)
                 case "upload_attachment":
                     return await self._upload_attachment(state, call, args, limit)
+                case "web_search" | "read_url":
+                    label = "Ищет в интернете" if call["name"] == "web_search" else "Открывает страницу"
+                    await self._started(call, label)
+                    result = await execute_web_tool(call["name"], args, self.settings)
+                    return ToolOutcome(truncate_json(result, limit), "error" in json.loads(result))
                 case other:
                     await self._started(call, f"Неизвестный инструмент {other}")
                     return ToolOutcome(json.dumps({"error": f"unknown tool {other}"}), True)
         except ToolInputError as exc:
+            return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
+        except WebToolInputError as exc:
             return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
 
     async def _started(self, call: dict[str, Any], description: str, **extra: Any) -> None:

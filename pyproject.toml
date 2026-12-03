@@ -20,6 +20,7 @@ dependencies = [
     "clickhouse-connect[async]>=0.8",
     "aiosmtplib>=3.0",
     "openai>=1.60",
+    "aiohttp>=3.11,<4",
     "pypdf>=5.1",
     "defusedxml>=0.7",
     "pgvector>=0.3",

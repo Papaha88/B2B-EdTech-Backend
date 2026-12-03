@@ -12,6 +12,7 @@ import httpx
 from litestar import Litestar
 
 from app.core.security import create_token_pair
+from app.domains.ai.web import READ_URL_TOOL, SEARCH_TOOL
 
 API_PREFIX = "/api/v1"
 BLOCKED_PREFIXES = (
@@ -339,3 +340,5 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
 ]
+
+TOOL_SPECS.extend([SEARCH_TOOL, READ_URL_TOOL])

@@ -215,6 +215,8 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
         "describe_api_operation",
         "read_attachment",
         "upload_attachment",
+        "web_search",
+        "read_url",
     ]
     assert llm.requests[1]["messages"][-1]["role"] == "tool"
 
@@ -331,6 +333,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
             api("POST", "/auth/register", body={}),
             api("GET", "/ai/conversations"),
             api("GET", "https://evil.example/x"),
+            call("read_url", url="http://127.0.0.1/"),
             call("read_attachment", attachment_id=str(uuid.uuid4())),
             call("nope"),
         ),
@@ -340,6 +343,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     results = [m for m in llm.requests[1]["messages"] if m["role"] == "tool"]
     assert json.loads(results[0]["content"])["status"] == 404  # tenant isolation applies to the agent too
     assert all("error" in json.loads(r["content"]) for r in results[1:])
+    assert "publicly reachable" in json.loads(results[4]["content"])["error"]
 
     # the requester is blocked -> the run stops before calling the model again
     await send(client, org.h, conv["id"], "Ещё раз")
