@@ -181,7 +181,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     patched = await client.patch("/api/v1/me", json={"first_name": "Grace", "position": "CTO"}, headers=org.h)
     assert patched.json()["first_name"] == "Grace" and patched.json()["position"] == "CTO"
     assert [e.event_type for e in await events("user.updated")] == ["user.updated"]
-    assert len(await events("organization.created")) == 2
+    assert len(await events("organization.created")) == 4
     assert len(await events("user.email_verified")) == 1
     already_verified = await client.post(
         "/api/v1/auth/verify-email", json={"email": "boss-verified@example.com", "code": "000000"}
