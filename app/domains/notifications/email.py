@@ -294,7 +294,10 @@ def build_message(task: EmailTask) -> EmailMessage:
         if decrypted is None:
             raise RuntimeError("Cannot decrypt email secrets (JWT_SECRET rotated?)")
         secrets = json.loads(decrypted)
-    values = _derived_values(task.template, payload.get("values") or {}, secrets)
+    if task.template == "email_verification":
+        values = {**(payload.get("values") or {}), **secrets}
+    else:
+        values = _derived_values(task.template, payload.get("values") or {}, secrets)
     subject = render(subject_tpl, values)
     if "\r" in subject or "\n" in subject:
         raise ValueError("Email subject must not contain line breaks")
