@@ -17,7 +17,7 @@ from app.db.session import get_sessionmaker
 from app.domains.calendar import google_sync, mail
 from app.domains.notifications.email import build_message
 from app.workers.loops import deliver_pending_emails
-from tests.conftest import events
+from tests.conftest import events, register
 from tests.test_calendar import add_event, assign
 from tests.test_calendar_meetings import EVENTS, TITLE, meeting, team
 
@@ -95,19 +95,8 @@ async def deliver(outbox: Outbox) -> int:
 
 async def test_only_the_invited_answer_and_only_for_themselves(client: AsyncTestClient[Any]) -> None:
     t = await team(client)
-    other_org_admin = (
-        await client.post(
-            "/api/v1/auth/register",
-            json={
-                "organization_name": "Globex Inc",
-                "admin_email": "boss@globex.example",
-                "admin_password": "Secret123",
-                "admin_first_name": "Eve",
-                "admin_last_name": "Boss",
-            },
-        )
-    ).json()
-    eve_h = {"Authorization": f"Bearer {other_org_admin['access_token']}"}
+    other_org_admin = await register(client, "Globex Inc", email="boss@globex.example")
+    eve_h = other_org_admin.h
     created = await client.post(
         EVENTS, json=meeting(attendee_ids=[t.ids["bob"], t.ids["carl"]]), headers=t.h["anna"]
     )

@@ -149,7 +149,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     me = (await client.get("/api/v1/me", headers=org.h)).json()
     assert me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss@example.com"
 
-    second = await register(client, "Ромашка & Co")
+    second = await register(client, "Ромашка & Co", email="second-boss@example.com")
     assert second.slug == "romashka-co-2"
 
     dup = await client.post(

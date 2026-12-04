@@ -416,7 +416,8 @@ async def test_imports_keep_the_original(client: AsyncTestClient[Any]) -> None:
     s = await space(org)
     existing = await page(org, s["id"], "Политика")
 
-    r = await upload(client, org.h, s["id"], "regl.docx", make_docx(), related_ids=existing["id"])
+    original_docx = make_docx()
+    r = await upload(client, org.h, s["id"], "regl.docx", original_docx, related_ids=existing["id"])
     assert r.status_code == 201, r.text
     docx = r.json()["document"]
     assert docx["kind"] == "page" and docx["title"] == "regl"
@@ -427,7 +428,7 @@ async def test_imports_keep_the_original(client: AsyncTestClient[Any]) -> None:
     links = (await client.get(f"{API}/kb/documents/{docx['id']}/links", headers=org.h)).json()
     assert [(x["document_id"], x["direction"]) for x in links] == [(existing["id"], "related")]
     original = await client.get(docx["source_file"]["url"], headers=org.h)
-    assert original.status_code == 200 and original.content == make_docx()
+    assert original.status_code == 200 and original.content == original_docx
 
     md = "# Заметки\n\nСм. [[Политика]] и [[Нет такого]].\n\n- [ ] сделать\n"
     r = await upload(client, org.h, s["id"], "notes.md", md.encode(), title="Мои заметки")

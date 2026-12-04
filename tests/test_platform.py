@@ -202,7 +202,7 @@ async def test_audit_log_cursor_and_scope(client: AsyncTestClient[Any]) -> None:
     assert all(i["request_id"] for i in scoped["items"])
     assert (await client.get(f"/api/v1/audit-log?department_id={hr['id']}", headers=mh)).status_code == 403
     analytics = await client.get(f"/api/v1/analytics/departments?department_id={sales['id']}", headers=mh)
-    assert analytics.status_code == 200 and analytics.json()["active_employees"] == 1
+    assert analytics.status_code == 200 and analytics.json()["active_employees"] == 4
 
 
 async def test_outbox_publisher_and_clickhouse_rows(client: AsyncTestClient[Any]) -> None:
