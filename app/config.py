@@ -56,7 +56,8 @@ class Settings(BaseSettings):
     smtp_sender_email: str = "no-reply@edtech.local"
     smtp_sender_name: str = "EdTech LMS"
 
-    public_base_url: str = "http://localhost:8000"
+    # Browser-facing frontend origin used by invitation and notification links.
+    public_base_url: str = "http://localhost:5173"
     onboarding_token_ttl_hours: int = 72
     workspace_invite_ttl_hours: int = 72
     email_verification_code_ttl_minutes: int = 15
