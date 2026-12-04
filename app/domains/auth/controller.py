@@ -12,12 +12,12 @@ from litestar import Controller, Request, get, post
 from litestar.datastructures import State
 from litestar.middleware.rate_limit import RateLimitConfig
 from litestar.security.jwt import Token
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.audit import record_action
-from app.core.errors import AuthenticationError, NotFoundError, ValidationError
+from app.core.errors import AuthenticationError, ConflictError, NotFoundError, ValidationError
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser
 from app.core.schemas import Email, Name128, Password, Schema
@@ -28,8 +28,15 @@ from app.core.security import (
     hash_token,
     linked_user_ids,
 )
-from app.db.base import EmailStatus, OrganizationStatus, UserStatus, utcnow
-from app.db.models import EmailTask, EmailVerificationChallenge, OnboardingToken, Organization, User
+from app.db.base import EmailStatus, UserStatus, utcnow
+from app.db.models import (
+    EmailTask,
+    EmailVerificationChallenge,
+    OnboardingToken,
+    Organization,
+    PendingRegistration,
+    User,
+)
 from app.domains.auth.service import (
     SignIn,
     linked_accounts,
@@ -57,14 +64,22 @@ class OrganizationBrief(Schema, kw_only=True):
 
 
 class RegisterResponse(Schema, kw_only=True):
-    organization: OrganizationBrief
     email: Email
+    registration_key: str
     verification_required: bool = True
 
 
 class VerifyEmailRequest(Schema, kw_only=True):
     email: Email
     code: Annotated[str, msgspec.Meta(pattern=r"^\d{6}$")]
+
+
+class ResendVerificationRequest(Schema, kw_only=True):
+    email: Email
+
+
+class ResumeRegistrationRequest(Schema, kw_only=True):
+    registration_key: Annotated[str, msgspec.Meta(min_length=32, max_length=128)]
 
 
 class VerifyEmailResponse(Schema, kw_only=True):
@@ -163,25 +178,43 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
 
         @post("/register", status_code=201)
         async def register(self, db_session: AsyncSession, data: RegisterRequest) -> RegisterResponse:
-            org, admin = await register_organization(
-                db_session,
-                organization_name=data.organization_name,
-                admin_email=data.admin_email,
-                admin_password=data.admin_password,
-                admin_first_name=data.admin_first_name,
-                admin_last_name=data.admin_last_name,
-                admin_status=UserStatus.pending,
+            email = data.admin_email.strip().lower()
+            existing = await db_session.scalar(
+                select(User.id).where(User.email == email, User.role_code == "admin").limit(1)
             )
+            pending = await db_session.scalar(
+                select(PendingRegistration.id).where(
+                    PendingRegistration.email == email,
+                    PendingRegistration.expires_at > utcnow(),
+                ).limit(1)
+            )
+            if existing or pending:
+                raise ConflictError(
+                    "An administrator with this email already exists",
+                    errors=[{"field": "admin_email", "code": "EMAIL_TAKEN"}],
+                )
+            registration_key = secrets.token_urlsafe(32)
+            registration = PendingRegistration(
+                organization_name=data.organization_name.strip(),
+                email=email,
+                registration_key=hash_token(registration_key),
+                password_hash=await hash_password(data.admin_password),
+                first_name=data.admin_first_name.strip(),
+                last_name=data.admin_last_name.strip(),
+                expires_at=utcnow() + timedelta(minutes=get_settings().email_verification_code_ttl_minutes),
+            )
+            db_session.add(registration)
+            await db_session.flush()
             raw_code = f"{secrets.randbelow(1_000_000):06d}"
             challenge = EmailVerificationChallenge(
-                user_id=admin.id,
+                registration_id=registration.id,
                 code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
                 expires_at=utcnow() + timedelta(minutes=get_settings().email_verification_code_ttl_minutes),
             )
             stale_challenges = list(
                 await db_session.scalars(
                     select(EmailVerificationChallenge).where(
-                        EmailVerificationChallenge.user_id == admin.id,
+                        EmailVerificationChallenge.registration_id == registration.id,
                         EmailVerificationChallenge.used_at.is_(None),
                     )
                 )
@@ -191,16 +224,68 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             db_session.add(challenge)
             await enqueue_email(
                 db_session,
-                recipient=admin.email,
+                recipient=email,
                 template="email_verification",
                 values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
                 secret_values={"code": raw_code},
-                organization_id=org.id,
+                organization_id=None,
             )
-            return RegisterResponse(
-                organization=OrganizationBrief(id=org.id, name=org.name, slug=org.slug),
-                email=admin.email,
+            return RegisterResponse(email=email, registration_key=registration_key)
+
+        @post("/resume-registration", status_code=200)
+        async def resume_registration(
+            self, db_session: AsyncSession, data: ResumeRegistrationRequest
+        ) -> dict[str, str | bool]:
+            registration = await db_session.scalar(
+                select(PendingRegistration).where(
+                    PendingRegistration.registration_key == hash_token(data.registration_key),
+                    PendingRegistration.expires_at > utcnow(),
+                )
             )
+            if registration is None:
+                raise NotFoundError("Registration is invalid or expired")
+            return {"email": registration.email, "verification_required": True}
+
+        @post("/resend-verification", status_code=202)
+        async def resend_verification(
+            self, db_session: AsyncSession, data: ResendVerificationRequest
+        ) -> dict[str, bool]:
+            email = data.email.strip().lower()
+            registration = await db_session.scalar(
+                select(PendingRegistration)
+                    .where(PendingRegistration.email == email, PendingRegistration.expires_at > utcnow())
+                .order_by(PendingRegistration.created_at.desc())
+                .limit(1)
+                .with_for_update()
+            )
+            if registration is None:
+                return {"accepted": True}
+            latest = await db_session.scalar(
+                select(EmailVerificationChallenge.created_at)
+                .where(EmailVerificationChallenge.registration_id == registration.id)
+                .order_by(EmailVerificationChallenge.created_at.desc())
+                .limit(1)
+            )
+            if latest is not None and latest > utcnow() - timedelta(seconds=60):
+                raise ConflictError("Please wait before requesting another verification email")
+            raw_code = f"{secrets.randbelow(1_000_000):06d}"
+            active = list(await db_session.scalars(select(EmailVerificationChallenge).where(
+                EmailVerificationChallenge.registration_id == registration.id,
+                EmailVerificationChallenge.used_at.is_(None),
+            ).with_for_update()))
+            for challenge in active:
+                challenge.used_at = utcnow()
+            db_session.add(EmailVerificationChallenge(
+                registration_id=registration.id,
+                code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
+                expires_at=registration.expires_at,
+            ))
+            await enqueue_email(
+                db_session, recipient=email, template="email_verification",
+                values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
+                secret_values={"code": raw_code}, organization_id=None,
+            )
+            return {"accepted": True}
 
         @post("/verify-email", status_code=200)
         async def verify_email(
@@ -208,31 +293,26 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
         ) -> VerifyEmailResponse:
             challenge = await db_session.scalar(
                 select(EmailVerificationChallenge)
-                .join(User, User.id == EmailVerificationChallenge.user_id)
-                .join(Organization, Organization.id == User.organization_id)
                 .where(
-                    User.email == data.email.strip().lower(),
-                    User.role_code == "admin",
-                    User.status == UserStatus.pending,
-                    Organization.status == OrganizationStatus.active,
+                    EmailVerificationChallenge.registration_id.is_not(None),
                     EmailVerificationChallenge.used_at.is_(None),
                 )
+                .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
+                .where(PendingRegistration.email == data.email.strip().lower())
                 .order_by(EmailVerificationChallenge.created_at.desc())
                 .limit(1)
-                .with_for_update(of=(EmailVerificationChallenge, User))
+                .with_for_update(of=EmailVerificationChallenge)
             )
             if challenge is None:
                 raise NotFoundError("Verification code is invalid or expired")
-            user = await db_session.get(User, challenge.user_id)
-            if user is None:
-                raise NotFoundError("Verification code is invalid or expired")
-            org = await db_session.get(Organization, user.organization_id)
-            if org is None:
+            registration = await db_session.scalar(
+                select(PendingRegistration)
+                .where(PendingRegistration.id == challenge.registration_id)
+                .with_for_update()
+            )
+            if registration is None or registration.expires_at <= utcnow():
                 raise NotFoundError("Verification code is invalid or expired")
             if challenge.expires_at <= utcnow() or challenge.attempts >= 5:
-                if challenge.attempts >= 5 and challenge.used_at is None:
-                    challenge.used_at = utcnow()
-                    await db_session.flush()
                 raise NotFoundError("Verification code is invalid or expired")
             challenge.attempts += 1
             digest = hashlib.sha256(data.code.encode()).hexdigest()
@@ -243,11 +323,23 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
                 await db_session.commit()
                 raise ValidationError("Verification code is invalid")
             challenge.used_at = utcnow()
-            user.status = UserStatus.active
+            org, user = await register_organization(
+                db_session,
+                organization_name=registration.organization_name,
+                admin_email=registration.email,
+                admin_password=registration.password_hash,
+                admin_first_name=registration.first_name,
+                admin_last_name=registration.last_name,
+                admin_status=UserStatus.active,
+                password_is_hashed=True,
+            )
+            await db_session.execute(
+                delete(EmailVerificationChallenge).where(
+                    EmailVerificationChallenge.registration_id == registration.id
+                )
+            )
+            await db_session.delete(registration)
             user.last_login_at = utcnow()
-            org = await db_session.get(Organization, user.organization_id)
-            if org is None:
-                raise NotFoundError("Organization not found")
             await db_session.flush()
             record_action(
                 db_session,

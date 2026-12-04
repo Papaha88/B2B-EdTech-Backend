@@ -107,6 +107,7 @@ class WorkspaceInvitation(UUIDPk, CreatedAt, Base):
         ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
     )
     email: Mapped[str] = mapped_column(String(320))
+    registration_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     organization_slug: Mapped[str | None] = mapped_column(String(64))
     can_read: Mapped[bool] = mapped_column(Boolean, default=True)
     can_write: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -253,13 +254,32 @@ class OnboardingToken(UUIDPk, CreatedAt, Base):
 
 class EmailVerificationChallenge(UUIDPk, CreatedAt, Base):
     __tablename__ = "email_verification_challenges"
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    registration_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("pending_registrations.id", ondelete="CASCADE"), index=True
+    )
     code_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime]
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     used_at: Mapped[datetime | None]
 
-    user: Mapped[User] = relationship()
+    user: Mapped[User | None] = relationship()
+
+
+class PendingRegistration(UUIDPk, CreatedAt, Base):
+    __tablename__ = "pending_registrations"
+    __table_args__ = (
+        Index("ix_pending_registrations_email_created", "email", "created_at"),
+        UniqueConstraint("registration_key", name="uq_pending_registrations_registration_key"),
+    )
+
+    organization_name: Mapped[str] = mapped_column(String(255))
+    email: Mapped[str] = mapped_column(String(320))
+    registration_key: Mapped[str] = mapped_column(String(64), index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    first_name: Mapped[str] = mapped_column(String(128))
+    last_name: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime]
 
 
 class CsvImportJob(UUIDPk, Timestamps, Base):

@@ -24,7 +24,7 @@ os.environ.setdefault("GOOGLE_CLIENT_SECRET", "test-client-secret-value")
 os.environ.setdefault("GOOGLE_REDIRECT_URI", "http://localhost:8000/calendar/google/callback")
 
 from app.core.security import decrypt_secret  # noqa: E402
-from app.db.models import EmailTask, EmailVerificationChallenge, OutboxEvent, User  # noqa: E402
+from app.db.models import EmailTask, EmailVerificationChallenge, OutboxEvent, PendingRegistration  # noqa: E402
 from app.db.session import get_sessionmaker  # noqa: E402
 from app.main import create_app  # noqa: E402
 
@@ -154,8 +154,8 @@ async def register(client: AsyncTestClient[Any], name: str = "Acme Corp", email:
     async with get_sessionmaker()() as session:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
-            .join(User, User.id == EmailVerificationChallenge.user_id)
-            .where(User.email == registration["email"], EmailVerificationChallenge.used_at.is_(None))
+            .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
+            .where(PendingRegistration.email == registration["email"], EmailVerificationChallenge.used_at.is_(None))
             .order_by(EmailVerificationChallenge.created_at.desc())
         )
         assert challenge is not None

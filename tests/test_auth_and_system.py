@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.db.base import EmailStatus
-from app.db.models import EmailTask, EmailVerificationChallenge, User
+from app.db.models import EmailTask, EmailVerificationChallenge, Organization, PendingRegistration, User
 from app.db.session import get_sessionmaker
 from app.domains.notifications.email import build_message
 from app.main import create_app
@@ -75,6 +75,15 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     assert pending.status_code == 201
     assert pending.json()["verification_required"] is True
     assert "access_token" not in pending.json()
+    registration_key = pending.json()["registration_key"]
+    assert (await client.post("/api/v1/auth/resume-registration", json={"registration_key": registration_key})).json() == {
+        "email": "boss@example.com", "verification_required": True
+    }
+    assert (await client.post("/api/v1/auth/resume-registration", json={"registration_key": "x"})).status_code == 422
+    async with get_sessionmaker()() as session:
+        assert await session.scalar(select(User.id).where(User.email == "boss@example.com")) is None
+        assert await session.scalar(select(Organization.id).where(Organization.name == "Ромашка & Co")) is None
+        assert await session.scalar(select(PendingRegistration.id).where(PendingRegistration.email == "boss@example.com"))
     async with get_sessionmaker()() as session:
         email_task = await session.scalar(
             select(EmailTask).where(
@@ -92,10 +101,14 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     async with get_sessionmaker()() as session:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
-            .join(User, User.id == EmailVerificationChallenge.user_id)
-            .where(User.email == "boss@example.com")
+            .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
+            .where(PendingRegistration.email == "boss@example.com")
         )
         assert challenge is not None
+        registration = await session.scalar(
+            select(PendingRegistration).where(PendingRegistration.email == "boss@example.com")
+        )
+        assert registration is not None and registration.registration_key != registration_key
         challenge.expires_at = challenge.created_at
         await session.commit()
     expired = await client.post(
@@ -125,13 +138,12 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     async with get_sessionmaker()() as session:
         wrong_challenge = await session.scalar(
             select(EmailVerificationChallenge)
-            .join(User, User.id == EmailVerificationChallenge.user_id)
-            .where(User.email == wrong_email)
+            .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
+            .where(PendingRegistration.email == wrong_email)
         )
         wrong_user = await session.scalar(select(User).where(User.email == wrong_email))
         assert wrong_challenge is not None and wrong_challenge.attempts == 5
-        assert wrong_challenge.used_at is not None and wrong_user is not None
-        assert wrong_user.status.value == "pending"
+        assert wrong_challenge.used_at is not None and wrong_user is None
     assert await events("user.email_verified") == []
     async with get_sessionmaker()() as session:
         verification_tasks = list(
@@ -145,9 +157,9 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         assert verification_tasks and all(task.status == EmailStatus.pending for task in verification_tasks)
 
     org = await register(client, "Ромашка & Co", email="boss-verified@example.com")
-    assert org.slug == "romashka-co-2"
+    assert org.slug == "romashka-co"
     me = (await client.get("/api/v1/me", headers=org.h)).json()
-    assert me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss@example.com"
+    assert me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss-verified@example.com"
 
     second = await register(client, "Ромашка & Co", email="second-boss@example.com")
     assert second.slug == "romashka-co-2"
