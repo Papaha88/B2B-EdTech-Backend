@@ -25,6 +25,11 @@ x-app-env: &app-env
   LESSON_IMAGE_STORAGE_PATH: /data/lesson-images
   AI_BASE_URL: ${AI_BASE_URL:-https://api.a6api.vip/v1}
   AI_API_KEY: ${AI_API_KEY:-}
+  AI_WEB_SEARCH_URL: ${AI_WEB_SEARCH_URL-http://searxng:8080/search}
+  AI_WEB_TIMEOUT_SECONDS: ${AI_WEB_TIMEOUT_SECONDS:-20}
+  AI_WEB_MAX_RESPONSE_BYTES: ${AI_WEB_MAX_RESPONSE_BYTES:-5242880}
+  AI_WEB_MAX_RESULTS: ${AI_WEB_MAX_RESULTS:-5}
+  AI_WEB_PAGE_CHARS: ${AI_WEB_PAGE_CHARS:-12000}
   AI_SECRETS_KEY: ${AI_SECRETS_KEY:-}
   GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
   GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
@@ -39,6 +44,15 @@ x-app-env: &app-env
   COLLAB_INTERNAL_SECRET: ${COLLAB_INTERNAL_SECRET:-dev-collab-secret-change-me}
 
 services:
+  searxng:
+    image: searxng/searxng:latest
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-dev-searxng-secret-change-me}
+      FORCE_OWNERSHIP: "false"
+    volumes:
+      - ./config/searxng.yml:/etc/searxng/settings.yml:ro
+    restart: unless-stopped
+
   postgres:
     image: pgvector/pgvector:pg17
     environment:
@@ -160,6 +174,7 @@ services:
       migrate: { condition: service_completed_successfully }
       kafka: { condition: service_healthy }
       clickhouse: { condition: service_healthy }
+      searxng: { condition: service_started }
     restart: unless-stopped
 
 volumes:

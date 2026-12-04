@@ -95,7 +95,7 @@ class Settings(BaseSettings):
     ai_tool_result_max_chars: int = 15_000
     ai_context_max_chars: int = 400_000
     ai_run_stale_after_seconds: int = 900
-    ai_web_search_api_key: str = ""
+    ai_web_search_url: str = "http://localhost:8080/search"
     ai_web_timeout_seconds: float = 20.0
     ai_web_max_response_bytes: int = 5 * 1024 * 1024
     ai_web_max_results: int = 5
