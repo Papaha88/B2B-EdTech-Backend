@@ -1,5 +1,6 @@
 """Conversations, messages with attachments and run lifecycle (API side)."""
 
+import json
 import uuid
 from dataclasses import dataclass
 
@@ -229,7 +230,11 @@ async def decide(
     session: AsyncSession, user: CurrentUser, run_id: uuid.UUID, approve: bool, comment: str | None
 ) -> AIRun:
     run = await get_run(session, user, run_id, lock=True)
-    if run.status != AIRunStatus.awaiting_confirmation or not run.pending_action:
+    if (
+        run.status != AIRunStatus.awaiting_confirmation
+        or not run.pending_action
+        or run.pending_action.get("kind") == "question"
+    ):
         raise ConflictError("The run is not waiting for a confirmation")
     run.pending_action = {
         **run.pending_action,
@@ -238,6 +243,44 @@ async def decide(
     }
     run.status = AIRunStatus.queued
     return run
+
+
+async def answer_question(
+    session: AsyncSession,
+    user: CurrentUser,
+    run_id: uuid.UUID,
+    tool_call_id: str,
+    option: str | None,
+    text: str,
+) -> tuple[AIRun, AIMessage]:
+    run = await get_run(session, user, run_id, lock=True)
+    pending = run.pending_action or {}
+    if (
+        run.status != AIRunStatus.awaiting_confirmation
+        or pending.get("kind") != "question"
+        or pending.get("tool_call_id") != tool_call_id
+    ):
+        raise ConflictError("The run is not waiting for this question")
+    text = text.strip()
+    if option is not None and option not in pending.get("options", []):
+        raise ValidationError.single("option", "INVALID_OPTION", "Choose one of the proposed options")
+    if not option and not text:
+        raise ValidationError.single("text", "ANSWER_REQUIRED", "Select an option or enter your answer")
+    message = await add_message(
+        session,
+        run.conversation_id,
+        run_id=run.id,
+        role=AIMessageRole.tool,
+        tool_call_id=tool_call_id,
+        tool_name="ask_user",
+        content=json.dumps(
+            {"question": pending["question"], "option": option, "text": text}, ensure_ascii=False
+        ),
+    )
+    run.pending_action = None
+    run.status = AIRunStatus.queued
+    run.tool_calls_count += 1
+    return run, message
 
 
 async def cancel(

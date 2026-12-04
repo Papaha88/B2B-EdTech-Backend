@@ -217,6 +217,7 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
         "upload_attachment",
         "web_search",
         "read_url",
+        "ask_user",
     ]
     assert llm.requests[1]["messages"][-1]["role"] == "tool"
 
@@ -304,6 +305,57 @@ async def test_destructive_actions_need_confirmation(client: AsyncTestClient[Any
     await run_agent(app, llm)
     roles = [m["role"] for m in llm.requests[0]["messages"]]
     assert roles[-3:] == ["assistant", "tool", "user"]  # history stays a valid tool-calling transcript
+
+
+async def test_question_form_pauses_and_resumes(client: AsyncTestClient[Any], app: Any) -> None:
+    org = await register(client)
+    other = await register(client, "Other")
+    conv = await start_conversation(client, org.h)
+    run_id = (await send(client, org.h, conv["id"], "Создай документ")).json()["run"]["id"]
+    question = call("ask_user", question="Что создать?", options=["Пустой документ", "Шаблон"])
+    llm = ScriptedLLM(tools(question), say("Ответ получен"))
+    await run_agent(app, llm)
+    url = f"/api/v1/ai/runs/{run_id}"
+    run = (await client.get(url, headers=org.h)).json()
+    assert run["status"] == "awaiting_confirmation"
+    assert run["pending_action"]["kind"] == "question"
+    answer = {"tool_call_id": question.id, "option": "Шаблон", "text": "Для новичков"}
+    assert (await client.post(url + "/answer", json=answer, headers=other.h)).status_code == 404
+    assert (await client.post(url + "/confirm", json={"approve": True}, headers=org.h)).status_code == 409
+    assert (
+        await client.post(url + "/answer", json={"tool_call_id": question.id}, headers=org.h)
+    ).status_code == 422
+    assert (
+        await client.post(url + "/answer", json={**answer, "option": "Invalid"}, headers=org.h)
+    ).status_code == 422
+    assert (await client.post(url + "/answer", json=answer, headers=org.h)).json()["status"] == "queued"
+    assert (await client.post(url + "/answer", json=answer, headers=org.h)).status_code == 409
+    await run_agent(app, llm)
+    result = (await client.get(url, headers=org.h)).json()
+    assert result["status"] == "completed" and result["tool_calls"] == 1
+    tool = next(m for m in llm.requests[-1]["messages"] if m["role"] == "tool")
+    assert json.loads(tool["content"])["text"] == "Для новичков"
+
+    run_id = (await send(client, org.h, conv["id"], "Ещё вопрос")).json()["run"]["id"]
+    question = call("ask_user", question="Что добавить?")
+    await run_agent(app, ScriptedLLM(tools(question)))
+    url = f"/api/v1/ai/runs/{run_id}"
+    assert (await client.get(url, headers=org.h)).json()["pending_action"]["options"] == []
+    assert (
+        await client.post(
+            url + "/answer", json={"tool_call_id": question.id, "text": "Свой ответ"}, headers=org.h
+        )
+    ).status_code == 200
+    await run_agent(app, ScriptedLLM(say("Готово")))
+
+    run_id = (await send(client, org.h, conv["id"], "Отменим вопрос")).json()["run"]["id"]
+    question = call("ask_user", question="Продолжать?")
+    await run_agent(app, ScriptedLLM(tools(question)))
+    url = f"/api/v1/ai/runs/{run_id}"
+    assert (await client.post(url + "/cancel", headers=org.h)).json()["status"] == "cancelled"
+    assert (
+        await client.post(url + "/answer", json={"tool_call_id": question.id, "text": "Да"}, headers=org.h)
+    ).status_code == 409
 
 
 async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any], app: Any) -> None:
