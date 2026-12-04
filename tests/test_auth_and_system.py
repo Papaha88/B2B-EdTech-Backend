@@ -156,12 +156,12 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
 
     bad = await client.post(
         "/api/v1/auth/login",
-        json={"email": "boss@example.com", "password": "wrong-pass1", "organization_slug": org.slug},
+        json={"email": "boss-verified@example.com", "password": "wrong-pass1", "organization_slug": org.slug},
     )
     assert bad.status_code == 401 and bad.json()["detail"] == "Invalid credentials"
     ok = await client.post(
         "/api/v1/auth/login",
-        json={"email": "Boss@Example.com", "password": "Secret123", "organization_slug": org.slug},
+        json={"email": "Boss-Verified@Example.com", "password": "Secret123", "organization_slug": org.slug},
     )
     assert ok.status_code == 200
     pair = ok.json()
