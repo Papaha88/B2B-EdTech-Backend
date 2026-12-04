@@ -79,7 +79,7 @@ def upgrade() -> None:
         }
         if "registration_id" not in foreign_keys:
             op.create_foreign_key(
-                "fk_email_verification_challenges_registration_id_pending_registrations",
+                "fk_email_challenges_registration_pending",
                 "email_verification_challenges",
                 "pending_registrations",
                 ["registration_id"],
