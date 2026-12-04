@@ -7,6 +7,7 @@ from app.config import get_settings
 from app.db.base import EmailStatus
 from app.db.models import EmailTask, EmailVerificationChallenge, User
 from app.db.session import get_sessionmaker
+from app.domains.notifications.email import build_message
 from app.main import create_app
 from tests.conftest import bearer, events, onboarding_token, register
 
@@ -74,6 +75,17 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     assert pending.status_code == 201
     assert pending.json()["verification_required"] is True
     assert "access_token" not in pending.json()
+    async with get_sessionmaker()() as session:
+        email_task = await session.scalar(
+            select(EmailTask).where(
+                EmailTask.recipient_email == "boss@example.com",
+                EmailTask.template == "email_verification",
+            )
+        )
+        assert email_task is not None
+        email_body = build_message(email_task).get_body(preferencelist=("plain",)).get_content()
+        assert "Your email confirmation code is ." not in email_body
+        assert "expires in 15 minutes." in email_body
     assert (
         await client.post("/api/v1/auth/login", json={"email": "boss@example.com", "password": "Secret123"})
     ).status_code == 401
