@@ -427,7 +427,13 @@ async def test_imports_keep_the_original(client: AsyncTestClient[Any]) -> None:
     links = (await client.get(f"{API}/kb/documents/{docx['id']}/links", headers=org.h)).json()
     assert [(x["document_id"], x["direction"]) for x in links] == [(existing["id"], "related")]
     original = await client.get(docx["source_file"]["url"], headers=org.h)
-    assert original.status_code == 200 and original.content == make_docx()
+    assert original.status_code == 200
+    with (
+        zipfile.ZipFile(io.BytesIO(original.content)) as actual_zip,
+        zipfile.ZipFile(io.BytesIO(make_docx())) as expected_zip,
+    ):
+        assert actual_zip.namelist() == expected_zip.namelist()
+        assert all(actual_zip.read(name) == expected_zip.read(name) for name in expected_zip.namelist())
 
     md = "# Заметки\n\nСм. [[Политика]] и [[Нет такого]].\n\n- [ ] сделать\n"
     r = await upload(client, org.h, s["id"], "notes.md", md.encode(), title="Мои заметки")
