@@ -155,7 +155,10 @@ async def register(client: AsyncTestClient[Any], name: str = "Acme Corp", email:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
             .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
-            .where(PendingRegistration.email == registration["email"], EmailVerificationChallenge.used_at.is_(None))
+            .where(
+                PendingRegistration.email == registration["email"],
+                EmailVerificationChallenge.used_at.is_(None),
+            )
             .order_by(EmailVerificationChallenge.created_at.desc())
         )
         assert challenge is not None
