@@ -32,8 +32,12 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("registration_key", name="uq_pending_registrations_registration_key"),
     )
-    op.create_index("ix_pending_registrations_email_created", "pending_registrations", ["email", "created_at"])
-    op.create_index("ix_pending_registrations_registration_key", "pending_registrations", ["registration_key"])
+    op.create_index(
+        "ix_pending_registrations_email_created", "pending_registrations", ["email", "created_at"]
+    )
+    op.create_index(
+        "ix_pending_registrations_registration_key", "pending_registrations", ["registration_key"]
+    )
     op.create_table(
         "email_verification_challenges",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -49,12 +53,18 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index("ix_email_verification_challenges_user_id", "email_verification_challenges", ["user_id"])
-    op.create_index("ix_email_verification_challenges_registration_id", "email_verification_challenges", ["registration_id"])
+    op.create_index(
+        "ix_email_verification_challenges_registration_id",
+        "email_verification_challenges",
+        ["registration_id"],
+    )
 
 
 def downgrade() -> None:
     op.drop_index("ix_email_verification_challenges_user_id", table_name="email_verification_challenges")
-    op.drop_index("ix_email_verification_challenges_registration_id", table_name="email_verification_challenges")
+    op.drop_index(
+        "ix_email_verification_challenges_registration_id", table_name="email_verification_challenges"
+    )
     op.drop_table("email_verification_challenges")
     op.drop_index("ix_pending_registrations_email_created", table_name="pending_registrations")
     op.drop_index("ix_pending_registrations_registration_key", table_name="pending_registrations")
