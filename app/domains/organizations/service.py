@@ -152,7 +152,15 @@ async def register_organization(
 ) -> tuple[Organization, User]:
     await ensure_reference_data(session)
     email = admin_email.strip().lower()
-    if await session.scalar(select(User.id).where(User.email == email, User.role_code == "admin").limit(1)):
+    if await session.scalar(
+        select(User.id)
+        .where(
+            User.email == email,
+            User.role_code == "admin",
+            User.status != UserStatus.pending,
+        )
+        .limit(1)
+    ):
         raise ConflictError(
             "An administrator with this email already exists",
             errors=[field_error("admin_email", "EMAIL_TAKEN")],

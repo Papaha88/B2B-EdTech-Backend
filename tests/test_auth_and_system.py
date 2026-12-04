@@ -74,6 +74,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     )
     assert pending.status_code == 201
     assert pending.json()["verification_required"] is True
+    assert pending.json()["registration_key"]
     assert "access_token" not in pending.json()
     async with get_sessionmaker()() as session:
         email_task = await session.scalar(
@@ -89,6 +90,26 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     assert (
         await client.post("/api/v1/auth/login", json={"email": "boss@example.com", "password": "Secret123"})
     ).status_code == 401
+    resumed = await client.post(
+        "/api/v1/auth/resume-registration",
+        json={"registration_key": pending.json()["registration_key"]},
+    )
+    assert resumed.status_code == 200 and resumed.json()["email"] == "boss@example.com"
+    retried = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": "Different name",
+            "admin_email": "BOSS@example.com",
+            "admin_password": "Secret123",
+            "admin_first_name": "Other",
+            "admin_last_name": "Name",
+        },
+    )
+    assert retried.status_code == 201 and retried.json()["registration_key"]
+    assert retried.json()["organization"]["id"] == pending.json()["organization"]["id"]
+    assert (
+        await client.post("/api/v1/auth/resend-verification", json={"email": "boss@example.com"})
+    ).status_code == 200
     async with get_sessionmaker()() as session:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
