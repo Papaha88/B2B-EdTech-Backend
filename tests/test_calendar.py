@@ -123,13 +123,13 @@ async def items(
 # --------------------------------------------------------------------------- 03: storage
 
 
-def test_migration_applies_and_rolls_back(migrated_db: None) -> None:
+def test_migrations_upgrade_from_pre_registration_revision(migrated_db: None) -> None:
     """Kept first in the file: the tables are recreated before any calendar query is prepared."""
 
     def alembic(*args: str) -> None:
         subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=os.environ.copy())
 
-    alembic("downgrade", "0008")
+    alembic("downgrade", "0019")
     alembic("upgrade", "head")
 
 

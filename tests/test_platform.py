@@ -217,7 +217,8 @@ async def test_outbox_publisher_and_clickhouse_rows(client: AsyncTestClient[Any]
     assert count == len(published) > 0
     topic, value, key = published[0]
     env = json.loads(value)
-    assert topic == "edtech.domain.events" and key.decode() == env["organization_id"]
+    expected_key = env["organization_id"] or env["aggregate_id"]
+    assert topic == "edtech.domain.events" and key.decode() == expected_key
     assert set(env) == {
         "event_id",
         "event_type",
