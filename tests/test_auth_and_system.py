@@ -76,9 +76,11 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     assert pending.json()["verification_required"] is True
     assert "access_token" not in pending.json()
     registration_key = pending.json()["registration_key"]
-    assert (
-        await client.post("/api/v1/auth/resume-registration", json={"registration_key": registration_key})
-    ).json() == {"email": "boss@example.com", "verification_required": True}
+    resumed = await client.post(
+        "/api/v1/auth/resume-registration", json={"registration_key": registration_key}
+    )
+    assert resumed.status_code == 200
+    assert resumed.json() == {"email": "boss@example.com", "verification_required": True}
     assert (
         await client.post("/api/v1/auth/resume-registration", json={"registration_key": "x"})
     ).status_code == 422
