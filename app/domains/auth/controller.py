@@ -183,10 +183,12 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
                 select(User.id).where(User.email == email, User.role_code == "admin").limit(1)
             )
             pending = await db_session.scalar(
-                select(PendingRegistration.id).where(
+                select(PendingRegistration.id)
+                .where(
                     PendingRegistration.email == email,
                     PendingRegistration.expires_at > utcnow(),
-                ).limit(1)
+                )
+                .limit(1)
             )
             if existing or pending:
                 raise ConflictError(
@@ -253,7 +255,7 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             email = data.email.strip().lower()
             registration = await db_session.scalar(
                 select(PendingRegistration)
-                    .where(PendingRegistration.email == email, PendingRegistration.expires_at > utcnow())
+                .where(PendingRegistration.email == email, PendingRegistration.expires_at > utcnow())
                 .order_by(PendingRegistration.created_at.desc())
                 .limit(1)
                 .with_for_update()
@@ -269,21 +271,32 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             if latest is not None and latest > utcnow() - timedelta(seconds=60):
                 raise ConflictError("Please wait before requesting another verification email")
             raw_code = f"{secrets.randbelow(1_000_000):06d}"
-            active = list(await db_session.scalars(select(EmailVerificationChallenge).where(
-                EmailVerificationChallenge.registration_id == registration.id,
-                EmailVerificationChallenge.used_at.is_(None),
-            ).with_for_update()))
+            active = list(
+                await db_session.scalars(
+                    select(EmailVerificationChallenge)
+                    .where(
+                        EmailVerificationChallenge.registration_id == registration.id,
+                        EmailVerificationChallenge.used_at.is_(None),
+                    )
+                    .with_for_update()
+                )
+            )
             for challenge in active:
                 challenge.used_at = utcnow()
-            db_session.add(EmailVerificationChallenge(
-                registration_id=registration.id,
-                code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
-                expires_at=registration.expires_at,
-            ))
+            db_session.add(
+                EmailVerificationChallenge(
+                    registration_id=registration.id,
+                    code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
+                    expires_at=registration.expires_at,
+                )
+            )
             await enqueue_email(
-                db_session, recipient=email, template="email_verification",
+                db_session,
+                recipient=email,
+                template="email_verification",
                 values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
-                secret_values={"code": raw_code}, organization_id=None,
+                secret_values={"code": raw_code},
+                organization_id=None,
             )
             return {"accepted": True}
 
@@ -297,7 +310,9 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
                     EmailVerificationChallenge.registration_id.is_not(None),
                     EmailVerificationChallenge.used_at.is_(None),
                 )
-                .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
+                .join(
+                    PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id
+                )
                 .where(PendingRegistration.email == data.email.strip().lower())
                 .order_by(EmailVerificationChallenge.created_at.desc())
                 .limit(1)
