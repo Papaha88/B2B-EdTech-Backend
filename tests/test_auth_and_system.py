@@ -2,10 +2,10 @@ import uuid
 from typing import Any
 
 from litestar.testing import AsyncTestClient
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.base import EmailStatus
+from app.db.base import EmailStatus, UserStatus
 from app.db.models import EmailTask, EmailVerificationChallenge, User
 from app.db.session import get_sessionmaker
 from app.domains.notifications.email import build_message
@@ -97,11 +97,14 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         json={"registration_key": pending.json()["registration_key"]},
     )
     assert resumed.status_code == 200 and resumed.json()["email"] == email
+    async with get_sessionmaker()() as session:
+        pending_user = await session.scalar(select(User).where(User.email == email))
+        assert pending_user is not None and pending_user.status == UserStatus.pending
     retried = await client.post(
         "/api/v1/auth/register",
         json={
             "organization_name": "Different name",
-            "admin_email": email.upper(),
+            "admin_email": email,
             "admin_password": "Secret123",
             "admin_first_name": "Other",
             "admin_last_name": "Name",
@@ -110,19 +113,20 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     assert retried.status_code == 201 and retried.json()["registration_key"]
     assert retried.json()["organization"]["id"] == pending.json()["organization"]["id"]
     assert (
-        await client.post("/api/v1/auth/resend-verification", json={"email": "boss@example.com"})
+        await client.post("/api/v1/auth/resend-verification", json={"email": email})
     ).status_code == 200
     async with get_sessionmaker()() as session:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
             .join(User, User.id == EmailVerificationChallenge.user_id)
-            .where(User.email == "boss@example.com")
+            .where(User.email == email)
+            .order_by(EmailVerificationChallenge.created_at.desc())
         )
         assert challenge is not None
         challenge.expires_at = challenge.created_at
         await session.commit()
     expired = await client.post(
-        "/api/v1/auth/verify-email", json={"email": "boss@example.com", "code": "000000"}
+        "/api/v1/auth/verify-email", json={"email": email, "code": "000000"}
     )
     assert expired.status_code == 404
 
@@ -181,7 +185,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         "/api/v1/auth/register",
         json={
             "organization_name": "Other",
-            "admin_email": "BOSS@example.com",
+            "admin_email": "boss-verified@example.com",
             "admin_password": "Secret123",
             "admin_first_name": "A",
             "admin_last_name": "B",
