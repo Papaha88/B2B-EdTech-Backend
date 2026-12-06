@@ -65,9 +65,21 @@ from app.db.base import (
 
 class Organization(UUIDPk, Timestamps, Base):
     __tablename__ = "organizations"
+    __table_args__ = (
+        CheckConstraint(
+            "max_departments_per_employee IS NULL OR max_departments_per_employee > 0",
+            name="max_departments_per_employee_positive",
+        ),
+        CheckConstraint(
+            "max_projects_per_employee IS NULL OR max_projects_per_employee > 0",
+            name="max_projects_per_employee_positive",
+        ),
+    )
 
     name: Mapped[str] = mapped_column(String(255))
     slug: Mapped[str] = mapped_column(String(64), unique=True)
+    max_departments_per_employee: Mapped[int | None] = mapped_column(Integer)
+    max_projects_per_employee: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[OrganizationStatus] = mapped_column(
         str_enum(OrganizationStatus, "organization_status"), default=OrganizationStatus.active
     )
@@ -184,6 +196,8 @@ class Department(UUIDPk, Timestamps, Base):
         ForeignKey("departments.id", ondelete="RESTRICT"), index=True
     )
     name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    head_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     path: Mapped[str] = mapped_column(Text)
     depth: Mapped[int] = mapped_column(Integer)
     status: Mapped[DepartmentStatus] = mapped_column(
@@ -221,6 +235,19 @@ class User(UUIDPk, Timestamps, Base):
     @property
     def full_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()
+
+
+class DepartmentMembership(UUIDPk, CreatedAt, Base):
+    __tablename__ = "department_memberships"
+    __table_args__ = (
+        UniqueConstraint("user_id", "department_id"),
+        Index("ix_department_memberships_org_user", "organization_id", "user_id"),
+        Index("ix_department_memberships_org_department", "organization_id", "department_id"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    department_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("departments.id", ondelete="CASCADE"))
 
 
 class UserRoleAssignment(UUIDPk, CreatedAt, Base):
@@ -387,6 +414,57 @@ class Asset(UUIDPk, CreatedAt, Base):
 
 
 # --------------------------------------------------------------------------- learning
+
+
+class Project(UUIDPk, Timestamps, Base):
+    __tablename__ = "projects"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    manager_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    archived_at: Mapped[datetime | None]
+
+
+class ProjectMember(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_members"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id"),
+        CheckConstraint("access_level IN ('reader', 'editor', 'responsible')", name="access_level"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    access_level: Mapped[str] = mapped_column(String(16), default="reader")
+
+
+class ProjectTask(UUIDPk, Timestamps, Base):
+    __tablename__ = "project_tasks"
+    __table_args__ = (
+        CheckConstraint("status IN ('backlog', 'ready', 'in_progress', 'in_review', 'done')", name="status"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="backlog")
+    due_at: Mapped[datetime | None]
+
+
+class ProjectTaskAssignee(UUIDPk, Base):
+    __tablename__ = "project_task_assignees"
+    __table_args__ = (UniqueConstraint("task_id", "user_id"),)
+
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+
+
+class ProjectLearning(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_learning"
+    __table_args__ = (UniqueConstraint("project_id", "assignment_id"),)
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    assignment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assignments.id", ondelete="CASCADE"))
 
 
 class Assignment(UUIDPk, Timestamps, Base):
@@ -1182,6 +1260,14 @@ class KBSpace(UUIDPk, Timestamps, Base):
 
     __tablename__ = "kb_spaces"
 
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="SET NULL"), unique=True
+    )
+
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("departments.id", ondelete="SET NULL"), unique=True
+    )
+
     organization_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("organizations.id", ondelete="CASCADE"), index=True
     )
@@ -1384,3 +1470,6 @@ class KBChangeProposal(UUIDPk, Timestamps, Base):
     applied_version_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("kb_document_versions.id", ondelete="SET NULL")
     )
+
+
+from app.domains.access.models import CustomRole, CustomRoleBinding  # noqa: E402, F401

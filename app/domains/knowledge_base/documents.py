@@ -7,7 +7,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.core.errors import ConflictError, ForbiddenError, ValidationError
+from app.core.errors import ConflictError, ValidationError
 from app.core.permissions import CurrentUser
 from app.db.base import KBDocumentKind, KBFileRole, KBVersionReason, utcnow
 from app.db.models import KBChunk, KBDocument, KBSpace
@@ -26,9 +26,7 @@ async def _parent(
     session: AsyncSession, user: CurrentUser, space: KBSpace, parent_id: uuid.UUID | None
 ) -> KBDocument | None:
     if parent_id is None:
-        _, level = await access.get_space(session, user, space.id)
-        if level < Level.edit:
-            raise ForbiddenError("Editing rights in this knowledge base are required")
+        await access.get_space(session, user, space.id, Level.edit)
         return None
     parent, _ = await access.get_document(session, user, parent_id, Level.edit)
     if parent.space_id != space.id:
@@ -107,6 +105,7 @@ class TreeItem:
     kind: str
     position: int
     level: str | None
+    capabilities: list[str]
 
 
 async def tree(session: AsyncSession, user: CurrentUser, space: KBSpace) -> list[TreeItem]:
@@ -131,6 +130,7 @@ async def tree(session: AsyncSession, user: CurrentUser, space: KBSpace) -> list
             kind=str(d.kind.value),
             position=d.position,
             level=who.document_level(d).code,
+            capabilities=who.capabilities(space.id, d.path),
         )
         for d in documents
     ]
@@ -285,7 +285,7 @@ async def lookup(session: AsyncSession, user: CurrentUser, ids: list[uuid.UUID])
     )
     found: dict[uuid.UUID, Found] = {}
     for document, space_archived in rows.all():
-        if who.document_level(document) < Level.view:
+        if not who.permits(document.space_id, Level.view, document.path):
             continue
         archived = document.archived_at is not None or space_archived is not None
         found[document.id] = Found(

@@ -1,5 +1,24 @@
 # EdTech LMS — backend
 
+### Department metadata (phase 1)
+
+Department responses retain existing fields and add `description`, `head_user_id`,
+`responsible_user_id`, and `knowledge_space_id`. POST accepts nullable `description`
+(up to 5000 characters) and `head_user_id`; PATCH accepts these fields and optional
+`name`. Omitted PATCH fields remain unchanged; explicit null clears description/head.
+Heads must be active same-organization users (`422 INVALID_HEAD` otherwise).
+Responsibility resolves to the active head, otherwise the earliest-created active
+primary-role organization admin (UUID breaks ties), or null if none exists. Blocked
+heads fall back without changing the configured head; deleted heads are cleared.
+
+Every newly created department, including CSV-created path nodes, receives a unique
+KBSpace (`kb_spaces.department_id`); migration `0021` idempotently backfills existing
+departments. These spaces have no implicit ACL or KBResponsible grants: neither
+department membership nor head/responsible metadata grants content access. Existing
+KB admin access and explicit ACLs remain authoritative. Department deletion preserves
+the KB/content and clears its association; rename/archive do not modify KB metadata.
+This does not implement universal RBAC, projects, tasks, or membership changes.
+
 Multi-tenant B2B-платформа корпоративного обучения. Спецификация API — [docs/BACKEND_API.md](docs/BACKEND_API.md).
 
 **Стек:** Python 3.14 · uv · Litestar 2.25 · msgspec · SQLAlchemy 2.1 (async, asyncpg) + advanced-alchemy · Alembic · PostgreSQL 17 · Kafka (KRaft) · ClickHouse · Redis · Argon2 · nh3.

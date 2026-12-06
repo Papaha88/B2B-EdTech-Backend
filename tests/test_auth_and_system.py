@@ -1,7 +1,8 @@
+import uuid
 from typing import Any
 
 from litestar.testing import AsyncTestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.config import get_settings
 from app.db.base import EmailStatus
@@ -62,11 +63,12 @@ async def test_validation_error_is_422(client: AsyncTestClient[Any]) -> None:
 
 
 async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
+    email = f"boss-{uuid.uuid4().hex}@example.com"
     pending = await client.post(
         "/api/v1/auth/register",
         json={
             "organization_name": "Ромашка & Co",
-            "admin_email": "boss@example.com",
+            "admin_email": email,
             "admin_password": "Secret123",
             "admin_first_name": "Ada",
             "admin_last_name": "Admin",
@@ -79,7 +81,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     async with get_sessionmaker()() as session:
         email_task = await session.scalar(
             select(EmailTask).where(
-                EmailTask.recipient_email == "boss@example.com",
+                EmailTask.recipient_email == email,
                 EmailTask.template == "email_verification",
             )
         )
@@ -88,18 +90,18 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         assert "Your email confirmation code is ." not in email_body
         assert "expires in 15 minutes." in email_body
     assert (
-        await client.post("/api/v1/auth/login", json={"email": "boss@example.com", "password": "Secret123"})
+        await client.post("/api/v1/auth/login", json={"email": email, "password": "Secret123"})
     ).status_code == 401
     resumed = await client.post(
         "/api/v1/auth/resume-registration",
         json={"registration_key": pending.json()["registration_key"]},
     )
-    assert resumed.status_code == 200 and resumed.json()["email"] == "boss@example.com"
+    assert resumed.status_code == 200 and resumed.json()["email"] == email
     retried = await client.post(
         "/api/v1/auth/register",
         json={
             "organization_name": "Different name",
-            "admin_email": "BOSS@example.com",
+            "admin_email": email.upper(),
             "admin_password": "Secret123",
             "admin_first_name": "Other",
             "admin_last_name": "Name",

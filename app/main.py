@@ -27,6 +27,7 @@ from app.core.errors import EXCEPTION_HANDLERS
 from app.core.middleware import DeliveryMiddleware, RequestIdMiddleware
 from app.core.permissions import CurrentUser
 from app.db.session import get_engine
+from app.domains.access.controller import AccessController
 from app.domains.ai.controller import AIController, AIStreamController
 from app.domains.analytics.controller import AnalyticsController, DashboardController, GamificationController
 from app.domains.assignments.controller import AssignmentController, AttemptController
@@ -43,6 +44,7 @@ from app.domains.calendar.controller import CalendarController
 from app.domains.calendar.google_controller import CalendarGoogleController
 from app.domains.courses.controller import CatalogController, CourseController
 from app.domains.departments.controller import DepartmentController
+from app.domains.departments.memberships_controller import MembershipLimitsController
 from app.domains.kb.controller import KnowledgeIndexController, LessonDocumentController
 from app.domains.kb.search_controller import KnowledgeSearchController
 from app.domains.knowledge_base.ai_controller import KBAIController
@@ -52,6 +54,7 @@ from app.domains.knowledge_base.spaces_controller import KBSpaceController
 from app.domains.lessons.controller import LessonController
 from app.domains.notifications.controller import NotificationController, NotificationTemplateController
 from app.domains.offline.controller import OfflineController
+from app.domains.projects.controller import EmployeeProjectsController, ProjectController
 from app.domains.system.controller import SystemController
 from app.domains.users.controller import EmployeeController, MeController
 from app.domains.web.static import build_static_handlers
@@ -91,11 +94,15 @@ def create_app(settings: Settings | None = None) -> Litestar:
         path=API_PREFIX,
         route_handlers=[
             SystemController,
+            AccessController,
             build_auth_controller(rate_limit),
             SessionController,
             MeController,
             EmployeeController,
             DepartmentController,
+            MembershipLimitsController,
+            ProjectController,
+            EmployeeProjectsController,
             WorkspaceController,
             CatalogController,
             CourseController,

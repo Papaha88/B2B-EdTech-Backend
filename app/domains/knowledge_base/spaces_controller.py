@@ -49,7 +49,14 @@ class KBSpaceController(Controller):
         space = await spaces.create(
             db_session, current_user, name=data.name, description=data.description, visibility=data.visibility
         )
-        return views.space(spaces.SpaceItem(space=space, level=Level.manage, documents=0))
+        return views.space(
+            spaces.SpaceItem(
+                space=space,
+                level=Level.manage,
+                capabilities=["read", "write", "approve", "manage"],
+                documents=0,
+            )
+        )
 
     @get("/{space_id:uuid}", summary="Get a knowledge base")
     async def get_space(
@@ -57,7 +64,15 @@ class KBSpaceController(Controller):
     ) -> SpaceResponse:
         space, level = await access.get_space(db_session, current_user, space_id)
         items = {i.space.id: i for i in await spaces.list_visible(db_session, current_user)}
-        return views.space(items.get(space_id) or spaces.SpaceItem(space=space, level=level, documents=0))
+        return views.space(
+            items.get(space_id)
+            or spaces.SpaceItem(
+                space=space,
+                level=level,
+                capabilities=(await access.principal(db_session, current_user)).capabilities(space.id),
+                documents=0,
+            )
+        )
 
     @patch("/{space_id:uuid}", summary="Rename or describe a knowledge base (manage)")
     async def update_space(
@@ -66,7 +81,15 @@ class KBSpaceController(Controller):
         space, level = await access.get_space(db_session, current_user, space_id, Level.manage)
         await spaces.update(db_session, current_user, space, name=data.name, description=data.description)
         items = {i.space.id: i for i in await spaces.list_visible(db_session, current_user)}
-        return views.space(items.get(space.id) or spaces.SpaceItem(space=space, level=level, documents=0))
+        return views.space(
+            items.get(space.id)
+            or spaces.SpaceItem(
+                space=space,
+                level=level,
+                capabilities=(await access.principal(db_session, current_user)).capabilities(space.id),
+                documents=0,
+            )
+        )
 
     @delete("/{space_id:uuid}", summary="Archive a knowledge base (manage)")
     async def archive_space(
@@ -82,7 +105,13 @@ class KBSpaceController(Controller):
         space, _ = await access.get_space(db_session, current_user, space_id)
         return [
             TreeItemResponse(
-                id=i.id, parent_id=i.parent_id, title=i.title, kind=i.kind, position=i.position, level=i.level
+                id=i.id,
+                parent_id=i.parent_id,
+                title=i.title,
+                kind=i.kind,
+                position=i.position,
+                level=i.level,
+                capabilities=i.capabilities,
             )
             for i in await documents.tree(db_session, current_user, space)
         ]

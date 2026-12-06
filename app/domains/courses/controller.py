@@ -82,6 +82,11 @@ async def get_course_for(
     course = await session.get(Course, course_id)
     if course is None:
         raise NotFoundError("Course not found")
+    if right == "read":
+        clause = await content_read_filter(session, user, Course)
+        visible = await session.scalar(select(Course.id).where(Course.id == course.id, clause))
+        if visible is None:
+            raise NotFoundError("Course not found")
     if course.organization_id == user.organization_id:
         return course
     if course.workspace_id is None:
@@ -131,8 +136,6 @@ class CourseController(Controller):
         self, db_session: AsyncSession, current_user: CurrentUser, course_id: uuid.UUID
     ) -> CourseResponse:
         course = await get_course_for(db_session, current_user, course_id, "read")
-        if not current_user.is_content_manager:
-            await content_read_filter(db_session, current_user, Course)  # 403 without any read right
         return to_course(course)
 
     @get("/")
