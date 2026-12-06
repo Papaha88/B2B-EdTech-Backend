@@ -84,3 +84,29 @@ async def test_project_learning_and_tenant_isolation(client: AsyncTestClient[Any
     assert (await client.get(f"/api/v1/projects/{pid}/learning", headers=eh)).json()[0]["lesson_id"] == lesson["id"]
     assert (await client.get(f"/api/v1/projects/{pid}/tasks", headers=foreign.h)).status_code == 404
     assert (await client.get(f"/api/v1/employees/{employee['id']}/projects", headers=org.h)).json()[0]["id"] == pid
+
+
+async def test_task_can_be_created_and_updated_without_assignees(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    employee, eh = await org.employee("task-owner@example.com")
+    project = await client.post("/api/v1/projects", headers=org.h, json={"name": "Backlog"})
+    assert project.status_code == 201, project.text
+    pid = project.json()["id"]
+    tasks_url = f"/api/v1/projects/{pid}/tasks"
+
+    created = await client.post(tasks_url, headers=org.h, json={"title": "Plan the release"})
+    assert created.status_code == 201, created.text
+    assert created.json()["assignee_ids"] == []
+    task_url = f"{tasks_url}/{created.json()['id']}"
+
+    member_url = f"/api/v1/projects/{pid}/members/{employee['id']}"
+    assert (await client.put(member_url, headers=org.h, json={})).status_code == 200
+    assigned = await client.patch(task_url, headers=org.h, json={"employee_ids": [employee["id"]]})
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["assignee_ids"] == [employee["id"]]
+
+    cleared = await client.patch(task_url, headers=org.h, json={"employee_ids": [], "department_ids": []})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["assignee_ids"] == []
+    assert (await client.get(tasks_url, headers=org.h)).json()[0]["assignee_ids"] == []
+    assert (await client.patch(task_url, headers=eh, json={"status": "done"})).status_code == 403

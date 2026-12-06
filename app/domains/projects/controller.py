@@ -158,8 +158,6 @@ class ProjectController(Controller):
     async def create_task(self, db_session: AsyncSession, current_user: CurrentUser, project_id: uuid.UUID, data: TaskCreate) -> dict:
         row = await service.project(db_session, current_user, project_id, manage=True)
         ids = await service.assignees(db_session, current_user, row, data.employee_ids, data.department_ids)
-        if not ids:
-            raise ValidationError.single("employee_ids", "ASSIGNEE_REQUIRED", "Choose at least one project participant")
         task = ProjectTask(project_id=row.id, title=data.title.strip(), description=data.description, status=data.status, due_at=data.due_at)
         db_session.add(task)
         await db_session.flush()
@@ -177,8 +175,6 @@ class ProjectController(Controller):
         if service.manages(row, current_user):
             if "employee_ids" in changes or "department_ids" in changes:
                 ids = await service.assignees(db_session, current_user, row, changes.pop("employee_ids", []), changes.pop("department_ids", []))
-                if not ids:
-                    raise ValidationError.single("employee_ids", "ASSIGNEE_REQUIRED", "Choose at least one project participant")
                 await service.replace_assignees(db_session, task, ids)
         else:
             if set(changes) != {"status"}:
