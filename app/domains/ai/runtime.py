@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+import msgspec
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,7 +26,7 @@ from app.domains.ai import attachments as files
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
 from app.domains.ai.prompts import build_system_prompt
-from app.domains.ai.schemas import message_view, run_view, to_builtins
+from app.domains.ai.schemas import QuestionForm, message_view, run_view, to_builtins
 from app.domains.ai.stream import RunEventBus, publish_safely
 from app.domains.ai.tools import (
     METHODS,
@@ -405,8 +406,29 @@ class RunExecutor:
 
             _, pending = unanswered_tool_calls(state.messages)
             if pending:
-                call = pending[0]
+                call = next((c for c in pending if c["name"] == "ask_user"), pending[0])
                 decision = None
+                if call["name"] == "ask_user":
+                    try:
+                        form = msgspec.json.decode(call["arguments"], type=QuestionForm)
+                        if not form.question.strip() or any(not option.strip() for option in form.options):
+                            raise ValueError("Question and options must not be blank")
+                    except (ValueError, msgspec.DecodeError) as exc:
+                        await self._save_tool_result(call, ToolOutcome(json.dumps({"error": str(exc)}), True))
+                        continue
+                    async with self.deps.sessionmaker() as session, session.begin():
+                        run = await self._locked_run(session)
+                        run.status = AIRunStatus.awaiting_confirmation
+                        run.pending_action = {
+                            "kind": "question",
+                            "tool_call_id": call["id"],
+                            "question": form.question,
+                            "options": list(dict.fromkeys(form.options)),
+                        }
+                    await publish_run(
+                        self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action
+                    )
+                    return
                 if self._needs_confirmation(call):
                     action = state.pending_action or {}
                     if action.get("tool_call_id") == call["id"] and action.get("decision"):

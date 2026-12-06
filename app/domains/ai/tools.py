@@ -342,3 +342,24 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 TOOL_SPECS.extend([SEARCH_TOOL, READ_URL_TOOL])
+TOOL_SPECS.append(
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": "Ask a clarification using a form and wait for the user. Always allows a custom text answer.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "options": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+    }
+)

@@ -23,6 +23,7 @@ EVENT_TYPES: frozenset[str] = frozenset(
         # users
         "user.invited",
         "user.activated",
+        "user.email_verified",
         "user.updated",
         "user.deleted",
         "user.department_changed",

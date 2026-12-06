@@ -1,10 +1,33 @@
 # EdTech LMS — backend
 
+### Department metadata (phase 1)
+
+Department responses retain existing fields and add `description`, `head_user_id`,
+`responsible_user_id`, and `knowledge_space_id`. POST accepts nullable `description`
+(up to 5000 characters) and `head_user_id`; PATCH accepts these fields and optional
+`name`. Omitted PATCH fields remain unchanged; explicit null clears description/head.
+Heads must be active same-organization users (`422 INVALID_HEAD` otherwise).
+Responsibility resolves to the active head, otherwise the earliest-created active
+primary-role organization admin (UUID breaks ties), or null if none exists. Blocked
+heads fall back without changing the configured head; deleted heads are cleared.
+
+Every newly created department, including CSV-created path nodes, receives a unique
+KBSpace (`kb_spaces.department_id`); migration `0021` idempotently backfills existing
+departments. These spaces have no implicit ACL or KBResponsible grants: neither
+department membership nor head/responsible metadata grants content access. Existing
+KB admin access and explicit ACLs remain authoritative. Department deletion preserves
+the KB/content and clears its association; rename/archive do not modify KB metadata.
+This does not implement universal RBAC, projects, tasks, or membership changes.
+
 Multi-tenant B2B-платформа корпоративного обучения. Спецификация API — [docs/BACKEND_API.md](docs/BACKEND_API.md).
 
 **Стек:** Python 3.14 · uv · Litestar 2.25 · msgspec · SQLAlchemy 2.1 (async, asyncpg) + advanced-alchemy · Alembic · PostgreSQL 17 · Kafka (KRaft) · ClickHouse · Redis · Argon2 · nh3.
 
 ## Быстрый старт
+
+`PUBLIC_BASE_URL` должен указывать на фронтенд (локально `http://localhost:5173`, в production — адрес сайта),
+а не на REST API. Приглашение сотрудника ведёт на страницу `/activate?token=...`: пользователь задаёт
+пароль и входит в компанию. На фронте уже предусмотрены проверка приглашения и сообщение об истёкшей ссылке.
 
 ```bash
 docker compose up -d --build
@@ -50,7 +73,7 @@ docker compose -f docker-compose.test.yml run --rm --build tests
 - **Подтверждение опасных действий.** `DELETE`, `…/revoke`, `…/archive` ставят запуск на паузу (`awaiting_confirmation`, in-app уведомление); админ подтверждает или отклоняет: `POST /ai/runs/{id}/confirm {approve, comment?}`. Отключается `AI_CONFIRM_DESTRUCTIVE=false`.
 - **Вложения:** картинки (PNG, JPEG, GIF, WEBP) и документы (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, TXT/MD/CSV). Из документов сервер извлекает текст. Длинные документы агент дочитывает инструментом `read_attachment`. Картинку агент может загрузить в урок (`upload_attachment` → `/lessons/{id}/images`), а CSV — в импорт сотрудников. Старые `.doc/.xls/.ppt` не поддерживаются (422 `UNSUPPORTED_FILE_FORMAT`).
 - **Модели** — [config/ai_models.toml](config/ai_models.toml): список, модель по умолчанию (`gpt-6-luna`), для каждой — `supports_images`, `supports_documents`, `document_mode` (`text` — текст извлекает сервер; `native` — PDF уходит модели файлом), опционально `temperature`, `max_output_tokens`, `extra_body`. Файл перечитывается при изменении; в compose каталог `config/` смонтирован в `api` и `workers`, пересборка не нужна. Если модель не принимает картинки или документы, загрузка отклоняется с 422 `MODEL_DOES_NOT_SUPPORT_IMAGES` / `MODEL_DOES_NOT_SUPPORT_DOCUMENTS`.
-- **Интернет** — агент умеет искать (`web_search`) через Tavily и открывать публичные HTTP/HTTPS страницы (`read_url`). Для поиска задайте `AI_WEB_SEARCH_API_KEY`; без него чтение ссылок остаётся доступным. URL-reader запрещает внутренние/непубличные IP-адреса, проверяет DNS при подключении и каждом переходе, ограничивает редиректы, таймаут, размер скачивания и длину текста. См. `AI_WEB_*` в [.env.example](.env.example).
+- **Интернет** — агент ищет (`web_search`) через SearXNG без API-ключа и открывает публичные HTTP/HTTPS страницы (`read_url`). В compose включён внутренний сервис `searxng` с JSON API из [config/searxng.yml](config/searxng.yml), без публикации порта на хост. `AI_WEB_SEARCH_URL` — полный URL endpoint `/search`; в compose по умолчанию `http://searxng:8080/search`, при запуске Python на хосте — `http://localhost:8080/search` (нужен отдельно доступный SearXNG). Если копируете `.env.example` в `.env` для compose, задайте `AI_WEB_SEARCH_URL=http://searxng:8080/search`. Пустой URL отключает поиск; чтение ссылок работает независимо. Адрес поисковика задаёт оператор сервера, модель не может его менять. SearXNG не взимает плату за запросы, но поисковые системы могут ограничивать частоту и возвращать CAPTCHA; сбои движков возвращаются в `unresponsive_engines`. На своём экземпляре обязательно включите `search.formats: [html, json]`, иначе API вернёт 403. URL-reader запрещает внутренние/непубличные IP-адреса и ограничивает редиректы, таймаут, скачивание и длину текста. Настройки: `AI_WEB_*` в [.env.example](.env.example). Старый `AI_WEB_SEARCH_API_KEY` больше не используется.
 - **Провайдер:** OpenAI-совместимый Chat Completions с tool calling, `AI_BASE_URL` (по умолчанию `https://api.a6api.vip/v1`), ключ — `AI_API_KEY`. Без ключа `POST …/messages` отвечает 503 `AI_NOT_CONFIGURED`, а цикл агента в воркере не запускается.
 - **Асинхронность:** запрос ставится в очередь (`202`), выполняет его воркер (`AI_MAX_CONCURRENT_RUNS` параллельно). В диалоге одновременно может выполняться один запрос; по завершении приходит in-app уведомление.
 - **Стриминг (SSE).** `GET /ai/runs/{id}/events` (`text/event-stream`): воркер пишет события в Redis Stream запуска, API отдаёт их браузеру по мере появления. Ссылка с одноразовым билетом лежит в `run.stream_url` — подходит для нативного `EventSource`, которому нельзя передать заголовки (`?ticket=`, живёт 15 минут, только этот запуск). Можно и с `Authorization: Bearer`. Поток хранит историю 24 ч: поздний клиент получает всё с начала, после обрыва — продолжение с `Last-Event-ID`. Если стриминг сломан, `GET /ai/runs/{id}` и БД остаются источником правды.
@@ -85,6 +108,15 @@ docker compose -f docker-compose.test.yml run --rm --build tests
 | `GET /ai/attachments/{id}` | скачать вложение |
 
 Все `/ai/*` — только `admin`. За прокси (nginx) для SSE отключите буферизацию: ответ уже содержит `X-Accel-Buffering: no`.
+
+Агент задаёт уточнения инструментом `ask_user {question, options?: string[]}`: один вопрос, до 10 вариантов,
+свободный ответ доступен всегда. Запуск приостанавливается в `awaiting_confirmation`, а `pending_action`
+содержит `{kind: "question", tool_call_id, question, options}`; эта форма также приходит через SSE
+`awaiting_confirmation` и сохраняется после перезагрузки. Ответ:
+`POST /ai/runs/{id}/answer {tool_call_id, option?: string, text?: string}`. Нужен вариант или непустой текст,
+можно отправить оба. Ответ доступен только владельцу диалога, повторный/устаревший ответ даёт 409.
+После ответа тот же запуск переходит в очередь; ответ сохраняется как результат инструмента в истории.
+Для вопросов `/confirm` недоступен; отмена работает через обычный `/cancel`.
 
 ## ИИ-ассистент в чате (`/ai/chat`)
 

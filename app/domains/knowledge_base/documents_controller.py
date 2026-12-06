@@ -295,8 +295,11 @@ class KBDocumentController(Controller):
         pending: Annotated[bool, Parameter(description="Only pending proposals")] = True,
     ) -> list[ProposalResponse]:
         document, level = await access.get_document(db_session, current_user, document_id)
+        can_approve = (await access.principal(db_session, current_user)).permits(
+            document.space_id, Level.approve, document.path
+        )
         rows = await proposals.list_for_document(db_session, document, pending_only=pending)
-        return [views.proposal(p, level) for p in rows]
+        return [views.proposal(p, level, can_approve=can_approve) for p in rows]
 
     @post(
         "/{document_id:uuid}/proposals",
@@ -314,6 +317,9 @@ class KBDocumentController(Controller):
         """Operations target top-level blocks by the ids from GET .../markdown; new content is Markdown.
         Nothing changes until someone with the approve level applies the proposal."""
         document, level = await access.get_document(db_session, current_user, document_id)
+        can_approve = (await access.principal(db_session, current_user)).permits(
+            document.space_id, Level.approve, document.path
+        )
         by_agent = request.headers.get(AGENT_HEADER) is not None
         proposal = await proposals.create(
             db_session,
@@ -324,7 +330,7 @@ class KBDocumentController(Controller):
             author_type="ai" if by_agent else "user",
             source="ai_agent" if by_agent else "user",
         )
-        return views.proposal(proposal, level)
+        return views.proposal(proposal, level, can_approve=can_approve)
 
     @get(
         "/{document_id:uuid}/markdown", summary="A page as Markdown with a block-id marker before every block"
@@ -354,7 +360,10 @@ class KBDocumentController(Controller):
         return CollabAccess(
             document_id=document.id,
             level=code,
-            read_only=level < Level.edit or document.kind != "page",
+            read_only=not (await access.principal(db_session, current_user)).permits(
+                document.space_id, Level.edit, document.path
+            )
+            or document.kind != "page",
             user=CollabUser(
                 id=current_user.id, name=f"{current_user.first_name} {current_user.last_name}".strip()
             ),

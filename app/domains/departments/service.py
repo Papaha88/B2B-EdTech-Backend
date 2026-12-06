@@ -20,8 +20,8 @@ from app.core.errors import (
 )
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser, get_department
-from app.db.base import DepartmentStatus, utcnow
-from app.db.models import Department, User
+from app.db.base import DepartmentStatus, UserStatus, utcnow
+from app.db.models import Department, DepartmentMembership, KBSpace, User
 
 
 class DepartmentRuleError(ConflictError):
@@ -52,35 +52,102 @@ class Counters:
     direct: int
     subtree: int
     children: int
+    responsible_user_id: uuid.UUID | None = None
+    knowledge_space_id: uuid.UUID | None = None
+
+
+async def default_responsible(session: AsyncSession, organization_id: uuid.UUID) -> uuid.UUID | None:
+    return await session.scalar(
+        select(User.id)
+        .where(
+            User.organization_id == organization_id,
+            User.role_code == "admin",
+            User.status == UserStatus.active,
+        )
+        .order_by(User.created_at, User.id)
+        .limit(1)
+    )
+
+
+async def validate_head(
+    session: AsyncSession, organization_id: uuid.UUID, head_user_id: uuid.UUID | None
+) -> None:
+    if head_user_id is not None and not await session.scalar(
+        select(User.id).where(
+            User.id == head_user_id,
+            User.organization_id == organization_id,
+            User.status == UserStatus.active,
+        )
+    ):
+        raise ValidationError.single(
+            "head_user_id", "INVALID_HEAD", "Head must be an active organization user"
+        )
 
 
 async def compute_counters(session: AsyncSession, organization_id: uuid.UUID) -> dict[uuid.UUID, Counters]:
     rows = (
         await session.execute(
-            select(Department.id, Department.path, Department.parent_id).where(
+            select(Department.id, Department.path, Department.parent_id, Department.head_user_id).where(
                 Department.organization_id == organization_id
             )
         )
     ).all()
-    direct = dict(
+    user_departments: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    primary_rows = await session.execute(
+        select(User.id, User.department_id)
+        .join(Department, Department.id == User.department_id)
+        .where(
+            User.organization_id == organization_id,
+            Department.organization_id == organization_id,
+        )
+    )
+    for user_id, department_id in primary_rows:
+        user_departments[user_id].add(department_id)
+    extra_rows = await session.execute(
+        select(DepartmentMembership.user_id, DepartmentMembership.department_id)
+        .join(Department, Department.id == DepartmentMembership.department_id)
+        .where(
+            DepartmentMembership.organization_id == organization_id,
+            Department.organization_id == organization_id,
+            Department.status == DepartmentStatus.active,
+        )
+    )
+    for user_id, department_id in extra_rows:
+        user_departments[user_id].add(department_id)
+    direct: dict[uuid.UUID, int] = defaultdict(int)
+    for departments_for_user in user_departments.values():
+        for department_id in departments_for_user:
+            direct[department_id] += 1
+    children: dict[uuid.UUID, int] = defaultdict(int)
+    active_users = set(
+        await session.scalars(
+            select(User.id).where(User.organization_id == organization_id, User.status == UserStatus.active)
+        )
+    )
+    fallback = await default_responsible(session, organization_id)
+    spaces = dict(
         (
             await session.execute(
-                select(User.department_id, func.count())
-                .where(User.organization_id == organization_id, User.department_id.is_not(None))
-                .group_by(User.department_id)
+                select(KBSpace.department_id, KBSpace.id).where(
+                    KBSpace.organization_id == organization_id, KBSpace.department_id.is_not(None)
+                )
             )
         ).all()
     )
-    children: dict[uuid.UUID, int] = defaultdict(int)
-    for _, _, parent_id in rows:
+    for _, _, parent_id, _ in rows:
         if parent_id:
             children[parent_id] += 1
     result: dict[uuid.UUID, Counters] = {}
-    for dept_id, path, _ in rows:
-        subtree = sum(
-            direct.get(other_id, 0) for other_id, other_path, _ in rows if other_path.startswith(path)
+    for dept_id, path, _, head_id in rows:
+        descendants = {other_id for other_id, other_path, _, _ in rows if other_path.startswith(path)}
+        subtree_users = sum(1 for memberships in user_departments.values() if memberships & descendants)
+        result[dept_id] = Counters(
+            direct.get(dept_id, 0),
+            subtree_users,
+            children.get(dept_id, 0),
+            head_id if head_id in active_users else fallback,
+            spaces.get(dept_id),
         )
-        result[dept_id] = Counters(direct.get(dept_id, 0), subtree, children.get(dept_id, 0))
     return result
 
 
@@ -91,6 +158,10 @@ def to_response(dept: Department, counters: dict[uuid.UUID, Counters]) -> dict[s
         "organization_id": dept.organization_id,
         "parent_id": dept.parent_id,
         "name": dept.name,
+        "description": dept.description,
+        "head_user_id": dept.head_user_id,
+        "responsible_user_id": c.responsible_user_id,
+        "knowledge_space_id": c.knowledge_space_id,
         "path": dept.path,
         "depth": dept.depth,
         "status": dept.status,
@@ -182,6 +253,18 @@ async def _create_node(
     )
     session.add(dept)
     await session.flush()
+    # No ACL rules or KBResponsible rows: department metadata must not grant content rights.
+    session.add(
+        KBSpace(
+            id=uuid.uuid4(),
+            organization_id=organization_id,
+            department_id=dept.id,
+            name=name,
+            description=None,
+            created_by=None,
+        )
+    )
+    await session.flush()
     return dept
 
 
@@ -212,13 +295,64 @@ def _created_side_effects(
 
 
 async def create_department(
-    session: AsyncSession, user: CurrentUser, name: str, parent_id: uuid.UUID | None
+    session: AsyncSession,
+    user: CurrentUser,
+    name: str,
+    parent_id: uuid.UUID | None,
+    *,
+    description: str | None = None,
+    head_user_id: uuid.UUID | None = None,
 ) -> Department:
     name = normalize_name(name)
+    await validate_head(session, user.organization_id, head_user_id)
     await lock_tree(session, user.organization_id)
     parent = await get_department(session, user.organization_id, parent_id) if parent_id else None
     dept = await _create_node(session, user.organization_id, name, parent)
+    dept.description = description
+    dept.head_user_id = head_user_id
     _created_side_effects(session, dept, user.id)
+    return dept
+
+
+async def update_metadata(
+    session: AsyncSession, user: CurrentUser, dept_id: uuid.UUID, changes: dict[str, Any]
+) -> Department:
+    await lock_tree(session, user.organization_id)
+    dept = await get_department(session, user.organization_id, dept_id)
+    if "head_user_id" in changes:
+        await validate_head(session, user.organization_id, changes["head_user_id"])
+    if "name" in changes:
+        changes["name"] = normalize_name(changes["name"])
+        await _assert_unique_name(session, user.organization_id, dept.parent_id, changes["name"], dept.id)
+    before = {
+        key: {"before": getattr(dept, key), "after": value}
+        for key, value in changes.items()
+        if getattr(dept, key) != value
+    }
+    for key in before:
+        setattr(dept, key, changes[key])
+    if before:
+        await session.flush()
+        record_action(
+            session,
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            action="department.updated",
+            target_type="department",
+            target_id=dept.id,
+            changes=before,
+            department_id=dept.id,
+        )
+        emit_event(
+            session,
+            "department.updated",
+            aggregate_type="department",
+            aggregate_id=dept.id,
+            actor_id=user.id,
+            organization_id=user.organization_id,
+            department_id=dept.id,
+            payload={"department_id": dept.id, "fields": sorted(before)},
+        )
     return dept
 
 
@@ -377,8 +511,15 @@ async def delete_department(session: AsyncSession, user: CurrentUser, dept_id: u
     await lock_tree(session, user.organization_id)
     dept = await get_department(session, user.organization_id, dept_id)
     has_children = await session.scalar(select(Department.id).where(Department.parent_id == dept.id).limit(1))
-    has_users = await session.scalar(select(User.id).where(User.department_id == dept.id).limit(1))
-    if has_children or has_users:
+    has_users = await session.scalar(
+        select(User.id).where(User.department_id == dept.id).limit(1)
+    )
+    has_memberships = await session.scalar(
+        select(DepartmentMembership.user_id)
+        .where(DepartmentMembership.department_id == dept.id)
+        .limit(1)
+    )
+    if has_children or has_users or has_memberships:
         raise _rule("DEPARTMENT_NOT_EMPTY", "Department has children or employees")
     parent_id = dept.parent_id
     await session.delete(dept)

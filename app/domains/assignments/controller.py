@@ -12,7 +12,7 @@ from app.core.errors import ForbiddenError, NotFoundError
 from app.core.permissions import CurrentUser, get_department, require_permission
 from app.core.schemas import Limit, Offset, Page, Schema
 from app.db.base import AssignmentStatus, AttemptStatus
-from app.db.models import Assignment, Attempt, Department, Lesson, User
+from app.db.models import Assignment, Attempt, Department, DepartmentMembership, Lesson, ProjectLearning, User
 from app.domains.assignments import service
 
 
@@ -125,24 +125,57 @@ class AssignmentController(Controller):
         employee_id: uuid.UUID | None = None,
         department_id: uuid.UUID | None = None,
         workspace_id: uuid.UUID | None = None,
+        project_id: uuid.UUID | None = None,
         limit: Limit = 20,
         offset: Offset = 0,
     ) -> Page[AssignmentResponse]:
         stmt = select(Assignment).where(Assignment.organization_id == current_user.organization_id)
         roles = current_user.effective_roles
-        if current_user.is_admin:
+        if project_id is not None:
+            from app.domains.projects import service as project_service
+
+            project_row = await project_service.project(db_session, current_user, project_id)
+            stmt = stmt.join(Lesson, Lesson.id == Assignment.lesson_id).where(
+                Assignment.id.in_(
+                    select(ProjectLearning.assignment_id).where(ProjectLearning.project_id == project_row.id)
+                ),
+                Lesson.organization_id == current_user.organization_id,
+            )
+            if not current_user.is_admin and not project_service.manages(project_row, current_user):
+                stmt = stmt.where(Assignment.employee_id == current_user.id)
+            elif employee_id is not None:
+                stmt = stmt.where(Assignment.employee_id == employee_id)
+        elif current_user.is_admin:
             if employee_id:
                 stmt = stmt.where(Assignment.employee_id == employee_id)
             if department_id:
                 dept = await get_department(db_session, current_user.organization_id, department_id)
                 stmt = (
                     stmt.join(User, User.id == Assignment.employee_id)
-                    .join(Department, Department.id == User.department_id)
-                    .where(Department.path.startswith(dept.path))
+                    .where(
+                        User.organization_id == current_user.organization_id,
+                        User.id.in_(
+                            select(DepartmentMembership.user_id)
+                            .join(Department, Department.id == DepartmentMembership.department_id)
+                            .where(
+                                DepartmentMembership.organization_id == current_user.organization_id,
+                                Department.path.startswith(dept.path),
+                            )
+                        ),
+                    )
                 )
             if workspace_id:
                 stmt = stmt.join(Lesson, Lesson.id == Assignment.lesson_id).where(
                     Lesson.workspace_id == workspace_id
+                )
+            if project_id is not None:
+                from app.domains.projects import service as project_service
+
+                project_row = await project_service.project(db_session, current_user, project_id)
+                stmt = stmt.where(
+                    Assignment.id.in_(
+                        select(ProjectLearning.assignment_id).where(ProjectLearning.project_id == project_row.id)
+                    )
                 )
         elif department_id is not None:
             await require_permission(
@@ -151,8 +184,17 @@ class AssignmentController(Controller):
             dept = await get_department(db_session, current_user.organization_id, department_id)
             stmt = (
                 stmt.join(User, User.id == Assignment.employee_id)
-                .join(Department, Department.id == User.department_id)
-                .where(Department.path.startswith(dept.path))
+                .where(
+                    User.organization_id == current_user.organization_id,
+                    User.id.in_(
+                        select(DepartmentMembership.user_id)
+                        .join(Department, Department.id == DepartmentMembership.department_id)
+                        .where(
+                            DepartmentMembership.organization_id == current_user.organization_id,
+                            Department.path.startswith(dept.path),
+                        )
+                    ),
+                )
             )
         elif workspace_id is not None:
             await require_permission(db_session, current_user, "assignments:read", workspace_id=workspace_id)

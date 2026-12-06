@@ -84,6 +84,7 @@ async def create(
 class SpaceItem:
     space: KBSpace
     level: Level
+    capabilities: list[str]
     documents: int
 
 
@@ -108,7 +109,15 @@ async def list_visible(session: AsyncSession, user: CurrentUser) -> list[SpaceIt
             )
         ).all()
     )
-    return [SpaceItem(space=s, level=who.level(s.id), documents=counts.get(s.id, 0)) for s in spaces]
+    return [
+        SpaceItem(
+            space=s,
+            level=who.level(s.id),
+            capabilities=who.capabilities(s.id),
+            documents=counts.get(s.id, 0),
+        )
+        for s in spaces
+    ]
 
 
 async def update(
@@ -200,6 +209,11 @@ async def replace_rules(
     document: KBDocument | None = None,
 ) -> list[KBAccessRule]:
     """Replace the rules of the space (or of a document subtree). The editor keeps `manage` rights."""
+    if space.project_id is not None:
+        raise ForbiddenError("Project knowledge-base access is managed per project member")
+    who = await access.principal(session, user)
+    if who.level(space.id, document.path if document else None) < Level.manage:
+        raise ForbiddenError("Custom management does not delegate legacy ACL authority")
     await _check_subjects(session, space.organization_id, rules)
     unique = {(r.subject_type, r.subject_id, r.subject_role): r for r in rules}
     await session.execute(
@@ -227,7 +241,7 @@ async def replace_rules(
     await session.flush()
     access.forget(session)
     who = await access.principal(session, user)
-    if not who.is_admin and who.level(space.id, document.path if document else None) < Level.manage:
+    if who.level(space.id, document.path if document else None) < Level.manage:
         raise ValidationError.single("rules", "SELF_LOCKOUT", "You would lose the right to manage access")
     track(
         session,
@@ -272,6 +286,11 @@ async def replace_responsibles(
     user_ids: list[uuid.UUID],
     document: KBDocument | None = None,
 ) -> list[User]:
+    if space.project_id is not None:
+        raise ForbiddenError("Project knowledge-base approval is managed per project member")
+    who = await access.principal(session, user)
+    if not who.permits(space.id, Level.manage, document.path if document else None):
+        raise ForbiddenError("Custom management does not delegate approval authority")
     wanted = set(user_ids)
     if wanted:
         found = set(

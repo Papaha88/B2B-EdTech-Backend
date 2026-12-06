@@ -118,23 +118,23 @@ async def _search(query: str, settings: Settings) -> dict[str, Any]:
     query = query.strip()
     if not 2 <= len(query) <= 500:
         raise WebToolInputError("query must be between 2 and 500 characters")
-    if not settings.ai_web_search_api_key:
-        return {"error": "Web search is not configured; set AI_WEB_SEARCH_API_KEY."}
+    search_url = settings.ai_web_search_url.strip()
+    if not search_url:
+        return {"error": "Web search is not configured; set AI_WEB_SEARCH_URL."}
     max_results = max(1, min(20, settings.ai_web_max_results))
     try:
         async with (
-            httpx.AsyncClient(timeout=settings.ai_web_timeout_seconds) as client,
+            httpx.AsyncClient(timeout=settings.ai_web_timeout_seconds, follow_redirects=False) as client,
             client.stream(
-                "POST",
-                "https://api.tavily.com/search",
-                json={
-                    "api_key": settings.ai_web_search_api_key,
-                    "query": query,
-                    "max_results": max_results,
-                    "search_depth": "basic",
-                },
+                "GET",
+                search_url,
+                params={"q": query, "format": "json", "categories": "general"},
             ) as response,
         ):
+            if response.status_code == 403:
+                return {
+                    "error": "SearXNG denied JSON search. Enable search.formats: [html, json] in settings.yml."
+                }
             response.raise_for_status()
             body = bytearray()
             async for chunk in response.aiter_bytes():
@@ -146,7 +146,7 @@ async def _search(query: str, settings: Settings) -> dict[str, Any]:
         return {"error": f"Search provider request failed: {type(exc).__name__}"}
     if not isinstance(data, dict):
         return {"error": "Search provider returned an invalid response."}
-    search_results = data.get("results", [])
+    search_results = data.get("results")
     if not isinstance(search_results, list):
         return {"error": "Search provider returned an invalid results list."}
     results = []
@@ -161,7 +161,7 @@ async def _search(query: str, settings: Settings) -> dict[str, Any]:
                 "score": item.get("score"),
             }
         )
-    return {"query": query, "results": results}
+    return {"query": query, "results": results, "unresponsive_engines": data.get("unresponsive_engines", [])}
 
 
 async def _read_url(raw_url: str, settings: Settings) -> dict[str, Any]:

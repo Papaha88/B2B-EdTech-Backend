@@ -36,6 +36,14 @@ class TemplateSpec:
 
 
 TEMPLATES: dict[str, TemplateSpec] = {
+    "email_verification": TemplateSpec(
+        key="email_verification",
+        variables=("code", "ttl_minutes"),
+        required=("code",),
+        subject="Confirm your EdTech LMS email address",
+        body_text="Your email confirmation code is {{ code }}. It expires in {{ ttl_minutes }} minutes.",
+        customizable=False,
+    ),
     "onboarding_invite": TemplateSpec(
         key="onboarding_invite",
         variables=("employee_first_name", "organization_name", "activation_url", "ttl_hours"),
@@ -286,7 +294,10 @@ def build_message(task: EmailTask) -> EmailMessage:
         if decrypted is None:
             raise RuntimeError("Cannot decrypt email secrets (JWT_SECRET rotated?)")
         secrets = json.loads(decrypted)
-    values = _derived_values(task.template, payload.get("values") or {}, secrets)
+    if task.template == "email_verification":
+        values = {**(payload.get("values") or {}), **secrets}
+    else:
+        values = _derived_values(task.template, payload.get("values") or {}, secrets)
     subject = render(subject_tpl, values)
     if "\r" in subject or "\n" in subject:
         raise ValueError("Email subject must not contain line breaks")

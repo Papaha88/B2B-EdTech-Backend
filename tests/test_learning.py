@@ -216,7 +216,6 @@ async def test_full_learning_flow(client: AsyncTestClient[Any]) -> None:
     aid = assignments[0]["id"]
     ev = (await events("assignment.created"))[0]
     assert ev.department_id is not None and ev.payload["source_department_id"] == sales["id"]
-
     assert (await client.get("/api/v1/lessons", headers=eh)).json()["total"] == 1
     version = (await client.get(f"/api/v1/lessons/{lid}/versions/1", headers=eh)).json()
     assert all(
@@ -393,6 +392,45 @@ async def test_full_learning_flow(client: AsyncTestClient[Any]) -> None:
         and by_id["lesson_milestones"]["levels"][0]["progress_percent"] == 20
     )
     assert achievements["total_levels"] == 17
+
+
+async def test_assignments_use_all_department_memberships(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    primary = await org.department("Primary")
+    secondary = await org.department("Secondary")
+    employee, eh = await org.employee("multi@example.com", department_id=primary["id"])
+    lesson = await org.published_lesson()
+
+    membership = await client.post(
+        f"/api/v1/departments/{secondary['id']}/members/{employee['id']}", headers=org.h
+    )
+    assert membership.status_code == 201, membership.text
+    assert set(membership.json()["department_ids"]) == {primary["id"], secondary["id"]}
+
+    assigned_to_secondary = await client.post(
+        "/api/v1/assignments",
+        json={"lesson_id": lesson["id"], "department_ids": [secondary["id"]]},
+        headers=org.h,
+    )
+    assert assigned_to_secondary.status_code == 201, assigned_to_secondary.text
+    assert [item["employee_id"] for item in assigned_to_secondary.json()] == [employee["id"]]
+
+    another_lesson = await org.published_lesson()
+    assigned_to_both = await client.post(
+        "/api/v1/assignments",
+        json={"lesson_id": another_lesson["id"], "department_ids": [primary["id"], secondary["id"]]},
+        headers=org.h,
+    )
+    assert assigned_to_both.status_code == 201, assigned_to_both.text
+    assert [item["employee_id"] for item in assigned_to_both.json()] == [employee["id"]]
+
+    for department in (primary, secondary):
+        listed = await client.get(f"/api/v1/assignments?department_id={department['id']}", headers=org.h)
+        assert listed.status_code == 200
+        assert {item["lesson_id"] for item in listed.json()["items"]} == {
+            lesson["id"], another_lesson["id"]
+        }
+    assert (await client.get("/api/v1/assignments", headers=eh)).json()["total"] == 2
 
 
 async def test_revoke_and_course_assignment(client: AsyncTestClient[Any]) -> None:

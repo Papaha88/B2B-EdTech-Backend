@@ -146,6 +146,19 @@ class Decision(Schema):
     comment: Annotated[str, msgspec.Meta(max_length=2000)] | None = None
 
 
+class QuestionForm(Schema):
+    question: Annotated[str, msgspec.Meta(min_length=1, max_length=2000)]
+    options: Annotated[
+        list[Annotated[str, msgspec.Meta(min_length=1, max_length=300)]], msgspec.Meta(max_length=10)
+    ] = []
+
+
+class QuestionAnswer(Schema):
+    tool_call_id: str
+    option: Annotated[str, msgspec.Meta(max_length=300)] | None = None
+    text: Annotated[str, msgspec.Meta(max_length=4000)] = ""
+
+
 class RollbackItem(Schema):
     action_id: uuid.UUID
     description: str

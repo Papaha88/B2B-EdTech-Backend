@@ -119,6 +119,10 @@ async def invite_employee(
     )
     session.add(user)
     await session.flush()
+    if department is not None:
+        from app.domains.departments.memberships import replace_primary_department
+
+        await replace_primary_department(session, user, department.id)
     raw_token = await issue_onboarding_token(session, user)
     org_name = await session.scalar(select(Organization.name).where(Organization.id == organization_id))
     await enqueue_email(
@@ -208,10 +212,10 @@ async def update_employee(
     old_department_id = user.department_id
     if "department_id" in data:
         new_department_id = data["department_id"]
-        if new_department_id is not None:
-            await get_active_department(session, current.organization_id, new_department_id)
         if new_department_id != old_department_id:
-            user.department_id = new_department_id
+            from app.domains.departments.memberships import replace_primary_department
+
+            await replace_primary_department(session, user, new_department_id)
             changes["department_id"] = {"before": old_department_id, "after": new_department_id}
             changed.append("department_id")
     if not changed:

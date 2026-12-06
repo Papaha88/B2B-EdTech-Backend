@@ -44,6 +44,7 @@ from app.domains.ai.schemas import (
     ModelResponse,
     ModelsResponse,
     PostMessageResponse,
+    QuestionAnswer,
     RollbackItem,
     RollbackResponse,
     RunDetail,
@@ -419,6 +420,19 @@ class AIController(Controller):
         await publish_messages(bus, run.id, closed)
         if run.status == AIRunStatus.cancelled:
             await publish_run(bus, run, "run_cancelled")
+        return run_view(run)
+
+    @post("/runs/{run_id:uuid}/answer", status_code=200)
+    async def answer_question(
+        self, db_session: AsyncSession, current_user: CurrentUser, run_id: uuid.UUID, data: QuestionAnswer
+    ) -> RunResponse:
+        run, message = await service.answer_question(
+            db_session, current_user, run_id, data.tool_call_id, data.option, data.text
+        )
+        await db_session.commit()
+        bus = get_event_bus()
+        await publish_messages(bus, run.id, [message])
+        await publish_run(bus, run, "run_status")
         return run_view(run)
 
     @post("/runs/{run_id:uuid}/rollback", status_code=200)

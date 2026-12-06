@@ -56,9 +56,11 @@ class Settings(BaseSettings):
     smtp_sender_email: str = "no-reply@edtech.local"
     smtp_sender_name: str = "EdTech LMS"
 
-    public_base_url: str = "http://localhost:8000"
+    # Browser-facing frontend origin used by invitation and notification links.
+    public_base_url: str = "http://localhost:5173"
     onboarding_token_ttl_hours: int = 72
     workspace_invite_ttl_hours: int = 72
+    email_verification_code_ttl_minutes: int = 15
 
     csv_max_file_size_bytes: int = 5 * 1024 * 1024
     csv_max_rows: int = 10_000
@@ -94,7 +96,7 @@ class Settings(BaseSettings):
     ai_tool_result_max_chars: int = 15_000
     ai_context_max_chars: int = 400_000
     ai_run_stale_after_seconds: int = 900
-    ai_web_search_api_key: str = ""
+    ai_web_search_url: str = "http://localhost:8080/search"
     ai_web_timeout_seconds: float = 20.0
     ai_web_max_response_bytes: int = 5 * 1024 * 1024
     ai_web_max_results: int = 5
