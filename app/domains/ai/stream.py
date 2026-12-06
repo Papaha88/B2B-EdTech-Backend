@@ -94,20 +94,45 @@ class RedisEventBus:
         self._redis = redis.from_url(url, decode_responses=True)
 
     @staticmethod
-    def _key(run_id: uuid.UUID) -> str:
+    def key(run_id: uuid.UUID | str) -> str:
         return f"edtech:ai:run:{run_id}:events"
 
-    async def publish(self, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> str:
-        key = self._key(run_id)
-        event_id = await self._redis.xadd(
-            key, {"event": event, "data": _dumps(data)}, maxlen=STREAM_MAXLEN, approximate=True
+    @classmethod
+    def _erased_key(cls, run_id: uuid.UUID | str) -> str:
+        return f"{cls.key(run_id)}:erased"
+
+    async def erase(self, run_id: uuid.UUID | str) -> None:
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.set(self._erased_key(run_id), "1", ex=STREAM_TTL_SECONDS)
+            pipe.delete(self.key(run_id))
+            await pipe.execute()
+
+    async def close(self) -> None:
+        await self._redis.aclose()
+
+    async def publish(self, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> str | None:
+        # Keep the check and write atomic with erase(), including for a running agent.
+        event_id = await self._redis.eval(
+            """
+            if redis.call('EXISTS', KEYS[2]) == 1 then return nil end
+            local id = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], '*',
+                                  'event', ARGV[2], 'data', ARGV[3])
+            redis.call('EXPIRE', KEYS[1], ARGV[4])
+            return id
+            """,
+            2,
+            self.key(run_id),
+            self._erased_key(run_id),
+            STREAM_MAXLEN,
+            event,
+            _dumps(data),
+            STREAM_TTL_SECONDS,
         )
-        await self._redis.expire(key, STREAM_TTL_SECONDS)
-        return str(event_id)
+        return str(event_id) if event_id is not None else None
 
     async def read(self, run_id: uuid.UUID, after: str | None, block_ms: int | None) -> list[StreamEvent]:
         response = await self._redis.xread(
-            {self._key(run_id): after or "0-0"}, count=500, block=block_ms or None
+            {self.key(run_id): after or "0-0"}, count=500, block=block_ms or None
         )
         events: list[StreamEvent] = []
         for _key, entries in response or []:

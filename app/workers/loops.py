@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
@@ -16,12 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import Settings
 from app.core.events import envelope
 from app.db.base import EmailStatus, OutboxStatus, utcnow
-from app.db.models import EmailTask, Notification, OutboxEvent
+from app.db.models import AccountErasure, EmailTask, Notification, OutboxEvent
 from app.domains.assignments.service import expire_overdue
 from app.domains.calendar import mail as calendar_mail
 from app.domains.notifications.email import build_message, send_message
 from app.domains.notifications.rules import handle_event
 from app.domains.users.csv_import import process_next_job
+from app.domains.users.erasure import ANALYTICS_SHARED_LOCK
 
 logger = logging.getLogger("app.workers")
 
@@ -247,7 +249,18 @@ def clickhouse_row(env: dict[str, Any]) -> list[Any] | None:
         return None
 
 
-async def analytics_consumer_loop(settings: Settings, stop: asyncio.Event) -> None:
+_UUID_PATTERN = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
+
+
+def _analytics_user_references(row: list[Any]) -> set[uuid.UUID]:
+    references = {uuid.UUID(value) for value in _UUID_PATTERN.findall(row[9])}
+    references.add(row[8])
+    if row[4] is not None:
+        references.add(row[4])
+    return references
+
+
+async def analytics_consumer_loop(sessionmaker: SessionMaker, settings: Settings, stop: asyncio.Event) -> None:
     import clickhouse_connect
 
     client: Any = None
@@ -286,17 +299,26 @@ async def analytics_consumer_loop(settings: Settings, stop: asyncio.Event) -> No
         rows = [r for r in (clickhouse_row(e) for e in envelopes) if r is not None]
         if not rows:
             return
-        for start in range(0, len(rows), settings.clickhouse_batch_size):
-            try:
-                await client.insert(
-                    "events",
-                    rows[start : start + settings.clickhouse_batch_size],
-                    column_names=CLICKHOUSE_COLUMNS,
-                    database=db,
+        references = [_analytics_user_references(row) for row in rows]
+        async with sessionmaker() as session, session.begin():
+            await session.execute(ANALYTICS_SHARED_LOCK)
+            erased = set(
+                await session.scalars(
+                    select(AccountErasure.id).where(AccountErasure.id.in_(set().union(*references)))
                 )
-            except Exception:
-                await asyncio.sleep(settings.clickhouse_batch_interval)
-                raise
+            )
+            retained = [row for row, ids in zip(rows, references, strict=True) if ids.isdisjoint(erased)]
+            for start in range(0, len(retained), settings.clickhouse_batch_size):
+                try:
+                    await client.insert(
+                        "events",
+                        retained[start : start + settings.clickhouse_batch_size],
+                        column_names=CLICKHOUSE_COLUMNS,
+                        database=db,
+                    )
+                except Exception:
+                    await asyncio.sleep(settings.clickhouse_batch_interval)
+                    raise
 
     await _consume("analytics_consumer", "edtech-analytics", settings, stop, handle, on_start=ensure_client)
 

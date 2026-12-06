@@ -22,7 +22,7 @@ from app.db.models import (
     User,
     UserRoleAssignment,
 )
-from app.domains.users import csv_import, service
+from app.domains.users import csv_import, erasure, service
 from app.domains.users.views import (
     MeResponse,
     UserResponse,
@@ -38,6 +38,10 @@ class MeUpdate(Schema, kw_only=True):
     first_name: Name128 | None = None
     last_name: Name128 | None = None
     position: Position | None = None
+
+
+class MeDelete(Schema, kw_only=True):
+    password: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 
 
 class EmployeeCreate(Schema, kw_only=True):
@@ -141,6 +145,12 @@ class MeController(Controller):
     ) -> MeResponse:
         user = await service.update_me(db_session, current_user, _present(data))
         return await to_me_response(db_session, current_user, user)
+
+    @delete("/")
+    async def delete_me(
+        self, db_session: AsyncSession, current_user: CurrentUser, data: MeDelete
+    ) -> None:
+        await erasure.erase_account(db_session, current_user, data.password)
 
     @get("/reviews")
     async def my_reviews(

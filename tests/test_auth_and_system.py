@@ -235,3 +235,25 @@ async def test_email_is_unique_across_organizations(client: AsyncTestClient[Any]
         json={"email": "person@example.com", "password": "Secret123", "organization_slug": beta.slug},
     )
     assert wrong_organization.status_code == 401
+
+
+async def test_self_deletion_releases_email_and_invalidates_tokens(client: AsyncTestClient[Any]) -> None:
+    org = await register(client, "Alpha")
+    email = "self-delete@example.com"
+    employee = await org.invite(email)
+    tokens = await _activate(client, email, "Secret123")
+    headers = bearer(tokens["access_token"])
+
+    denied = await client.request("DELETE", "/api/v1/me", json={"password": "Other1234"}, headers=headers)
+    assert denied.status_code == 401, denied.text
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    erased = await client.request("DELETE", "/api/v1/me", json={"password": "Secret123"}, headers=headers)
+    assert erased.status_code == 204, erased.text
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 401
+    refreshed = await client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert refreshed.status_code == 401
+
+    other_org = await register(client, "Beta")
+    replacement = await other_org.invite(email)
+    assert replacement["id"] != employee["id"]

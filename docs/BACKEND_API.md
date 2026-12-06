@@ -125,7 +125,7 @@ Payload несёт только ID и технические поля (ника�
 | Цикл | Тип | Что делает |
 |---|---|---|
 | `outbox_publisher_loop` | poll PG | Outbox → Kafka (§4.3) |
-| `analytics_consumer_loop` | Kafka, group `edtech-analytics` | Батчами пишет **все** события в ClickHouse (§4.5). Ручной commit offset только после успешного insert (at-least-once); битые сообщения пропускает |
+| `analytics_consumer_loop` | Kafka, group `edtech-analytics` | Батчами пишет события в ClickHouse (§4.5), пропуская события удалённых аккаунтов. Ручной commit offset только после успешного insert (at-least-once); битые сообщения пропускает |
 | `notifications_consumer_loop` | Kafka, group `edtech-notifications` | На событие `notification.requested` сразу отправляет конкретный `EmailTask` (`payload.email_task_id`) |
 | `email_worker_loop` | poll PG | Страховочный опрос `email_tasks` со статусом `pending` (до 20 шт., `FOR UPDATE SKIP LOCKED`), экспоненциальный backoff `EMAIL_RETRY_BACKOFF_SECONDS * 2^(attempts-1)`, после `EMAIL_MAX_RETRIES` (3) → `failed` |
 | `in_app_notifications_consumer_loop` | Kafka, group `edtech-in-app-notifications` | По правилам (§4.7) создаёт строки `notifications`; на `attempt.completed` также начисляет достижения |
@@ -327,6 +327,18 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 ## 7. API — все эндпоинты
 
 Ниже пути указаны относительно `/api/v1`. «Доступ» — кто может вызвать (сверх аутентификации).
+
+### Самоудаление аккаунта
+
+`DELETE /me` с действующим access-токеном и JSON `{"password": "текущий пароль"}` удаляет
+аккаунт вызывающего пользователя. Неверный пароль возвращает `401`. После ответа `204`
+старые access- и refresh-токены больше не действуют, а email можно зарегистрировать снова.
+
+Связанные строки PostgreSQL удаляются в той же транзакции. Воркер повторяет очистку
+аналитики ClickHouse, потоков запусков в Redis и файлов личных диалогов ИИ до успеха.
+Общие материалы организации сохраняются. Уже опубликованные сообщения Kafka остаются
+до истечения срока хранения топика. При их повторном чтении записи с UUID удалённого
+пользователя пропускаются при загрузке в ClickHouse.
 
 ### 7.0. Сводная таблица
 

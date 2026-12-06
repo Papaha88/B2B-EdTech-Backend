@@ -223,6 +223,17 @@ class User(UUIDPk, Timestamps, Base):
         return f"{self.first_name} {self.last_name}".strip()
 
 
+class AccountErasure(UUIDPk, CreatedAt, Base):
+    __tablename__ = "account_erasures"
+    __table_args__ = (
+        Index("ix_account_erasures_pending", "created_at", postgresql_where=text("completed_at IS NULL")),
+    )
+
+    attachment_keys: Mapped[list[str]]
+    run_ids: Mapped[list[str]]
+    completed_at: Mapped[datetime | None]
+
+
 class UserRoleAssignment(UUIDPk, CreatedAt, Base):
     __tablename__ = "user_role_assignments"
     __table_args__ = (
