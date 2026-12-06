@@ -193,7 +193,7 @@ class Department(UUIDPk, Timestamps, Base):
 
 class User(UUIDPk, Timestamps, Base):
     __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("organization_id", "email"),)
+    __table_args__ = (UniqueConstraint("email"),)
 
     organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
     email: Mapped[str] = mapped_column(String(320))

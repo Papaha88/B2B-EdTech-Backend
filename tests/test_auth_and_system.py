@@ -194,79 +194,44 @@ async def _orgs(client: AsyncTestClient[Any], access_token: str) -> list[tuple[s
     return [(o["id"], o["current"]) for o in r.json()]
 
 
-async def test_login_without_organization_and_switching(client: AsyncTestClient[Any]) -> None:
-    alpha = await register(client, "Alpha", email="person@example.com")
+async def test_email_is_unique_across_organizations(client: AsyncTestClient[Any]) -> None:
+    alpha = await register(client, "Alpha")
     beta = await register(client, "Beta")
-    gamma = await register(client, "Gamma")
-    await beta.invite("person@example.com")
+    await alpha.invite("person@example.com")
+
+    duplicate = await client.post(
+        "/api/v1/employees",
+        json={"email": "Person@Example.com", "first_name": "A", "last_name": "B"},
+        headers=beta.h,
+    )
+    assert duplicate.status_code == 409, duplicate.text
+
+    duplicate_registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": "Other",
+            "admin_email": "Person@Example.com",
+            "admin_password": "Secret123",
+            "admin_first_name": "A",
+            "admin_last_name": "B",
+        },
+    )
+    assert duplicate_registration.status_code == 409, duplicate_registration.text
+
     pair = await _activate(client, "person@example.com", "Secret123")
-    await gamma.invite("person@example.com")
-    other = await _activate(client, "person@example.com", "Other1234")
-
-    # activation links accounts proven by the same password only
-    assert sorted(await _orgs(client, pair["access_token"])) == sorted([(alpha.id, False), (beta.id, True)])
-    assert await _orgs(client, other["access_token"]) == [(gamma.id, True)]
-
-    # no organization in the request: the most recently used account with this password wins
+    assert await _orgs(client, pair["access_token"]) == [(alpha.id, True)]
     login = await client.post(
         "/api/v1/auth/login", json={"email": "Person@Example.com", "password": "Secret123"}
     )
-    assert login.status_code == 200
-    assert sorted(await _orgs(client, login.json()["access_token"])) == sorted(
-        [(alpha.id, False), (beta.id, True)]
+    assert login.status_code == 200, login.text
+    token = login.json()["access_token"]
+    assert await _orgs(client, token) == [(alpha.id, True)]
+    switched = await client.post(
+        "/api/v1/auth/session/switch", json={"organization_id": beta.id}, headers=bearer(token)
     )
-    gamma_login = await client.post(
-        "/api/v1/auth/login", json={"email": "person@example.com", "password": "Other1234"}
-    )
-    assert await _orgs(client, gamma_login.json()["access_token"]) == [(gamma.id, True)]
-    bad = await client.post(
-        "/api/v1/auth/login", json={"email": "person@example.com", "password": "Nope12345"}
-    )
-    assert bad.status_code == 401 and bad.json()["detail"] == "Invalid credentials"
-
-    # switching stays within the verified set and survives refresh
-    h = bearer(login.json()["access_token"])
-    switched = await client.post("/api/v1/auth/session/switch", json={"organization_id": alpha.id}, headers=h)
-    assert switched.status_code == 200
-    me = (await client.get("/api/v1/me", headers=bearer(switched.json()["access_token"]))).json()
-    assert me["role_code"] == "admin"
-    refreshed = await client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": switched.json()["refresh_token"]}
-    )
-    assert sorted(await _orgs(client, refreshed.json()["access_token"])) == sorted(
-        [(alpha.id, True), (beta.id, False)]
-    )
-    for target in (gamma.id, "00000000-0000-0000-0000-000000000000"):
-        r = await client.post("/api/v1/auth/session/switch", json={"organization_id": target}, headers=h)
-        assert r.status_code == 404
-    # another organization's admin cannot hop into the person's account
-    r = await client.post("/api/v1/auth/session/switch", json={"organization_id": alpha.id}, headers=beta.h)
-    assert r.status_code == 404
-
-    again = await client.post(
-        "/api/v1/auth/login", json={"email": "person@example.com", "password": "Secret123"}
-    )
-    assert (alpha.id, True) in await _orgs(client, again.json()["access_token"])
-
-    # legacy slug login pins the organization; a blocked account drops out of the set
-    legacy = await client.post(
+    assert switched.status_code == 404
+    wrong_organization = await client.post(
         "/api/v1/auth/login",
         json={"email": "person@example.com", "password": "Secret123", "organization_slug": beta.slug},
     )
-    assert (beta.id, True) in await _orgs(client, legacy.json()["access_token"])
-    beta_people = (await client.get("/api/v1/employees", headers=beta.h)).json()
-    person = next(u for u in beta_people["items"] if u["email"] == "person@example.com")
-    r = await client.patch(f"/api/v1/employees/{person['id']}", json={"status": "blocked"}, headers=beta.h)
-    assert r.status_code == 200
-    assert await _orgs(client, again.json()["access_token"]) == [(alpha.id, True)]
-    r = await client.post(
-        "/api/v1/auth/session/switch",
-        json={"organization_id": beta.id},
-        headers=bearer(again.json()["access_token"]),
-    )
-    assert r.status_code == 404
-    pinned = await client.post(
-        "/api/v1/auth/login",
-        json={"email": "person@example.com", "password": "Secret123", "organization_slug": beta.slug},
-    )
-    assert pinned.status_code == 401 and pinned.json()["detail"] == "Account is not active"
+    assert wrong_organization.status_code == 401

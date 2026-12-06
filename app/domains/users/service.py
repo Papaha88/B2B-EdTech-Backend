@@ -90,9 +90,7 @@ async def invite_employee(
     actor_type: Literal["user", "system"] = "user",
 ) -> User:
     email = email.strip().lower()
-    exists = await session.scalar(
-        select(User.id).where(User.organization_id == organization_id, User.email == email)
-    )
+    exists = await session.scalar(select(User.id).where(User.email == email))
     if exists:
         raise ConflictError(
             "Employee with this email already exists",

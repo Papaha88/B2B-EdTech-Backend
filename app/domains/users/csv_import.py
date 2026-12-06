@@ -7,6 +7,7 @@ import uuid
 from datetime import timedelta
 
 from sqlalchemy import delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
@@ -144,9 +145,7 @@ async def process_job(session: AsyncSession, job: CsvImportJob) -> None:
                 for field, code, message in row_errors:
                     add_error(index, field, code, message)
                 continue
-            exists = await session.scalar(
-                select(User.id).where(User.organization_id == job.organization_id, User.email == email)
-            )
+            exists = await session.scalar(select(User.id).where(User.email == email))
             if exists:
                 job.skipped_rows += 1
                 add_error(index, "email", "DUPLICATE_EXISTING_USER", "User already exists")
@@ -165,7 +164,16 @@ async def process_job(session: AsyncSession, job: CsvImportJob) -> None:
                         actor_type="system",
                     )
                 job.created_rows += 1
+            except IntegrityError as exc:
+                if getattr(exc.orig.__cause__, "constraint_name", None) != "uq_users_email":
+                    raise
+                job.skipped_rows += 1
+                add_error(index, "email", "DUPLICATE_EXISTING_USER", "User already exists")
             except AppError as exc:
+                if exc.errors and exc.errors[0].get("code") == "DUPLICATE_EXISTING_USER":
+                    job.skipped_rows += 1
+                    add_error(index, "email", "DUPLICATE_EXISTING_USER", "User already exists")
+                    continue
                 job.error_rows += 1
                 field = exc.errors[0].get("field") if exc.errors else None
                 add_error(index, field or "department", exc.code, exc.detail)

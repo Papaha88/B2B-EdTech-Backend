@@ -28,9 +28,9 @@ from app.db.models import OnboardingToken, Organization, User
 from app.domains.auth.service import (
     SignIn,
     linked_accounts,
-    linked_after_password_set,
     load_active_user,
     sign_in,
+    sign_in_user,
     switch_organization,
 )
 from app.domains.organizations.service import register_organization
@@ -149,7 +149,7 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
                 admin_first_name=data.admin_first_name,
                 admin_last_name=data.admin_last_name,
             )
-            pair = _signed_in(await linked_after_password_set(db_session, admin, data.admin_password))
+            pair = _signed_in(await sign_in_user(db_session, admin))
             return RegisterResponse(
                 organization=OrganizationBrief(id=org.id, name=org.name, slug=org.slug),
                 access_token=pair.access_token,
@@ -175,7 +175,7 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             user.status = UserStatus.active
             user.password_hash = await hash_password(data.password)
             await db_session.flush()
-            result = await linked_after_password_set(db_session, user, data.password)
+            result = await sign_in_user(db_session, user)
             record_action(
                 db_session,
                 organization_id=user.organization_id,
