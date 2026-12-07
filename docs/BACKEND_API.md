@@ -82,7 +82,7 @@ infrastructure/ config, db engine/session, workers
 2. **JWT auth** (Litestar `JWTAuth`).
 3. **RequestId** — генерирует `uuid4` на запрос, кладёт в `scope["request_id"]` и в contextvar (подхватывается аудитом и телом ошибок).
 4. **Security headers** — `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
-5. **Rate limit** — только для `/auth/login|register|activate|organization|refresh`: `RATE_LIMIT_ATTEMPTS` (10) запросов в минуту.
+5. **Rate limit** — защита от подбора, только для эндпоинтов `/auth/*` с угадываемыми секретами (`login`, `register`, `activate`, `organization`, `verify-email` и т. п.): `RATE_LIMIT_ATTEMPTS` (10) запросов в минуту на `IP + путь`. `/auth/refresh` не ограничивается: refresh-токен подписан, подбирать нечего, а фронтенд вызывает его при каждой загрузке страницы.
 
 CORS: `CORS_ORIGINS` (через запятую), `allow_headers=*`, `expose_headers=[X-App-Version, X-Min-Client-Version, ETag]`.
 

@@ -43,6 +43,8 @@ from app.domains.auth.service import (
 from app.domains.notifications.email import enqueue_email
 from app.domains.organizations.service import register_organization
 
+SKIP_RATE_LIMIT_OPT = "skip_rate_limit"
+
 
 class RegisterRequest(Schema, kw_only=True):
     organization_name: Annotated[str, msgspec.Meta(min_length=2, max_length=255)]
@@ -467,7 +469,16 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             )
             return OrganizationSlugResponse(organization_slug=slug or "")
 
-        @post("/refresh", status_code=200)
+        @post(
+            "/refresh",
+            status_code=200,
+            summary="Renew the token pair",
+            description=(
+                "Exchanges a valid refresh token for a new pair. Not subject to the sign-in attempt limit: "
+                "the token is signed, so there is nothing to guess, and the app calls it on every page load."
+            ),
+            opt={SKIP_RATE_LIMIT_OPT: True},
+        )
         async def refresh(self, db_session: AsyncSession, data: RefreshRequest) -> TokenPair:
             try:
                 claims = decode_token_claims(data.refresh_token, "refresh")

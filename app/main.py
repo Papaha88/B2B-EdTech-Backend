@@ -40,7 +40,7 @@ from app.domains.assistant.controller import (
     EscalationController,
 )
 from app.domains.audit.controller import AuditController
-from app.domains.auth.controller import SessionController, build_auth_controller
+from app.domains.auth.controller import SKIP_RATE_LIMIT_OPT, SessionController, build_auth_controller
 from app.domains.calendar.controller import CalendarController
 from app.domains.calendar.google_controller import CalendarGoogleController
 from app.domains.courses.controller import CatalogController, CourseController
@@ -95,6 +95,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
     rate_limit = RateLimitConfig(
         rate_limit=("minute", settings.rate_limit_attempts),
         identifier_for_request=_client_identifier,
+        exclude_opt_key=SKIP_RATE_LIMIT_OPT,
         store="rate_limit",
         set_rate_limit_headers=True,
     )
