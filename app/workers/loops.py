@@ -252,11 +252,16 @@ def clickhouse_row(env: dict[str, Any]) -> list[Any] | None:
 _UUID_PATTERN = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
 
 
+_ACTOR_ID = CLICKHOUSE_COLUMNS.index("actor_id")
+_AGGREGATE_ID = CLICKHOUSE_COLUMNS.index("aggregate_id")
+_PAYLOAD = CLICKHOUSE_COLUMNS.index("payload")
+
+
 def _analytics_user_references(row: list[Any]) -> set[uuid.UUID]:
-    references = {uuid.UUID(value) for value in _UUID_PATTERN.findall(row[9])}
-    references.add(row[8])
-    if row[4] is not None:
-        references.add(row[4])
+    references = {uuid.UUID(value) for value in _UUID_PATTERN.findall(row[_PAYLOAD])}
+    references.add(row[_AGGREGATE_ID])
+    if row[_ACTOR_ID] is not None:
+        references.add(row[_ACTOR_ID])
     return references
 
 
