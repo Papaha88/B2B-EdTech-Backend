@@ -1,4 +1,4 @@
-"""WhisperX inference over newline-delimited JSON on stdin/stdout."""
+"""Speech recognition over newline-delimited JSON on stdin/stdout."""
 
 import json
 import logging
@@ -10,6 +10,7 @@ from time import monotonic
 
 SAMPLE_RATE = 16_000
 MAX_PAUSE = 1.0
+MEDIA_FORMATS = frozenset({"mp3", "wav", "mov", "mp4", "m4a", "webm", "matroska", "ogg", "flac"})
 LOGGER = logging.getLogger("transcription.ml")
 
 
@@ -60,21 +61,23 @@ def speaker_turns(segments):
     return turns
 
 
-def decode_mp3(path, max_minutes):
+def decode_audio(path, max_minutes):
     import av
     import numpy as np
 
     pcm = bytearray()
     max_bytes = max_minutes * 60 * SAMPLE_RATE * 2
     try:
-        # Auto-detect the container before checking its codec; do not trust the name/MIME.
-        with av.open(path) as source:
+        # Probe known media containers only. In particular, never open playlists or network URLs.
+        with av.open(
+            path,
+            options={
+                "format_whitelist": ",".join(sorted(MEDIA_FORMATS)),
+                "protocol_whitelist": "file",
+            },
+        ) as source:
             streams = source.streams.audio
-            if (
-                source.format.name != "mp3"
-                or not streams
-                or streams[0].codec_context.name not in {"mp3", "mp3float"}
-            ):
+            if not streams or not MEDIA_FORMATS.intersection(source.format.name.split(",")):
                 raise JobError("INVALID_AUDIO")
             resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
             for frame in source.decode(audio=0):
@@ -114,6 +117,42 @@ class Pipeline:
         offline = offline in {"true", "1"}
         if offline:
             os.environ["HF_HUB_OFFLINE"] = "1"
+        self.engine = os.getenv("TRANSCRIPTION_ENGINE", "faster-whisper")
+        if self.engine not in {"faster-whisper", "whisperx"}:
+            raise JobError("ML_CONFIG")
+
+        import ctranslate2
+
+        threads = int(os.environ["TRANSCRIPTION_CPU_THREADS"])
+        requested = os.getenv("TRANSCRIPTION_DEVICE", "cpu")
+        cuda_available = requested != "cpu" and ctranslate2.get_cuda_device_count() > 0
+        self.device = device_for(requested, cuda_available)
+        gpu = self.device == "cuda"
+        cpu_model = "base" if self.engine == "faster-whisper" else "small"
+        self.model_name = os.getenv("TRANSCRIPTION_MODEL", "large-v3-turbo" if gpu else cpu_model)
+        compute = os.getenv("TRANSCRIPTION_COMPUTE_TYPE", "float16" if gpu else "int8")
+        self.language = os.getenv("TRANSCRIPTION_LANGUAGE", "ru")
+        if compute not in ctranslate2.get_supported_compute_types(self.device):
+            raise JobError("ML_CONFIG")
+        LOGGER.info(
+            "stage=load_whisper engine=%s model=%s device=%s cpu_threads=%d",
+            self.engine, self.model_name, self.device, threads,
+        )
+        if self.engine == "faster-whisper":
+            from faster_whisper import WhisperModel
+
+            self.model = WhisperModel(
+                self.model_name,
+                device=self.device,
+                compute_type=compute,
+                cpu_threads=threads,
+                download_root=str(cache / "whisper"),
+                local_files_only=offline,
+            )
+        else:
+            self.load_whisperx(cache, offline, compute, threads)
+
+    def load_whisperx(self, cache, offline, compute, threads):
         token = os.getenv("HF_TOKEN") or None
         diarization_model = os.getenv(
             "TRANSCRIPTION_DIARIZATION_MODEL", "pyannote/speaker-diarization-community-1"
@@ -121,7 +160,6 @@ class Pipeline:
         if not token and not offline and not Path(diarization_model).is_file():
             raise JobError("HF_TOKEN_REQUIRED")
 
-        import ctranslate2
         import nltk
         import torch
         import whisperx
@@ -133,29 +171,14 @@ class Pipeline:
             if offline or not nltk.download("punkt_tab", download_dir=os.environ["NLTK_DATA"], quiet=True):
                 raise JobError("MODEL_LOAD_FAILED") from None
 
-        threads = int(os.environ["TRANSCRIPTION_CPU_THREADS"])
         torch.set_num_threads(threads)
         torch.set_num_interop_threads(1)
-        requested = os.getenv("TRANSCRIPTION_DEVICE", "cpu")
-        cuda_available = (
-            requested != "cpu" and torch.cuda.is_available() and ctranslate2.get_cuda_device_count() > 0
-        )
-        self.device = device_for(requested, cuda_available)
-        gpu = self.device == "cuda"
-        self.model_name = os.getenv("TRANSCRIPTION_MODEL", "large-v3-turbo" if gpu else "small")
-        compute = os.getenv("TRANSCRIPTION_COMPUTE_TYPE", "float16" if gpu else "int8")
-        self.language = os.getenv("TRANSCRIPTION_LANGUAGE", "ru")
         try:
-            self.batch = int(os.getenv("TRANSCRIPTION_BATCH_SIZE", "8" if gpu else "2"))
-            if not 1 <= self.batch <= 64 or compute not in ctranslate2.get_supported_compute_types(
-                self.device
-            ):
+            self.batch = int(os.getenv("TRANSCRIPTION_BATCH_SIZE", "8" if self.device == "cuda" else "2"))
+            if not 1 <= self.batch <= 64:
                 raise JobError("ML_CONFIG")
         except ValueError:
             raise JobError("ML_CONFIG") from None
-        LOGGER.info(
-            "stage=load_whisper model=%s device=%s cpu_threads=%d", self.model_name, self.device, threads
-        )
         self.model = whisperx.load_model(
             self.model_name,
             self.device,
@@ -184,14 +207,31 @@ class Pipeline:
         started = monotonic()
         self.error_code = "MODEL_LOAD_FAILED"
         LOGGER.info("stage=decode")
-        audio = decode_mp3(path, int(os.environ["TRANSCRIPTION_MAX_DURATION_MINUTES"]))
+        audio = decode_audio(path, int(os.environ["TRANSCRIPTION_MAX_DURATION_MINUTES"]))
         if not audio.any():
             raise JobError("NO_SPEECH")
         if self.model is None:
             self.load()
+        self.error_code = "TRANSCRIPTION_FAILED"
+        if self.engine == "faster-whisper":
+            segments, info = self.model.transcribe(audio, language=self.language, vad_filter=True)
+            turns = [
+                {"start": segment.start, "end": segment.end, "text": segment.text.strip(), "speaker": None}
+                for segment in segments if segment.text.strip()
+            ]
+            if not turns:
+                raise JobError("NO_SPEECH")
+            LOGGER.info(
+                "engine=%s model=%s device=%s duration=%.2fs total=%.2fs segments=%d",
+                self.engine, self.model_name, self.device, len(audio) / SAMPLE_RATE,
+                monotonic() - started, len(turns),
+            )
+            return {"language": info.language, "segments": turns, "diarized": False}
+        return self.run_whisperx(audio, started)
+
+    def run_whisperx(self, audio, started):
         import whisperx
 
-        self.error_code = "TRANSCRIPTION_FAILED"
         recognition_start = monotonic()
         LOGGER.info("stage=recognize duration=%.2fs", len(audio) / SAMPLE_RATE)
         result = self.model.transcribe(audio, batch_size=self.batch, print_progress=False)

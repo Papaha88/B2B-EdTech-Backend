@@ -1,6 +1,6 @@
 """Render structured speaker turns as a UTF-8 transcript."""
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 
 class Turn(TypedDict):
@@ -13,6 +13,7 @@ class Turn(TypedDict):
 class Transcript(TypedDict):
     language: str
     segments: list[Turn]
+    diarized: NotRequired[bool]
 
 
 def timestamp(seconds: float) -> str:
@@ -25,9 +26,13 @@ def format_txt(transcript: Transcript) -> str:
     speakers: dict[str, int] = {}
     blocks = []
     for turn in transcript["segments"]:
+        interval = f"[{timestamp(turn['start'])} – {timestamp(turn['end'])}]"
+        if not transcript.get("diarized", True):
+            blocks.append(f"{interval}\n{turn['text']}")
+            continue
         speaker = turn["speaker"]
         label = "Спикер не определён"
         if speaker is not None:
             label = f"Спикер {speakers.setdefault(speaker, len(speakers) + 1)}"
-        blocks.append(f"[{timestamp(turn['start'])} – {timestamp(turn['end'])}] {label}:\n{turn['text']}")
+        blocks.append(f"{interval} {label}:\n{turn['text']}")
     return "\n\n".join(blocks) + "\n"

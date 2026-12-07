@@ -1123,6 +1123,27 @@ class CalendarEvent(UUIDPk, Timestamps, Base):
     conference_request_id: Mapped[str | None] = mapped_column(String(64))
 
 
+class MeetingTranscript(UUIDPk, CreatedAt, Base):
+    __tablename__ = "meeting_transcripts"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued', 'processing', 'ready', 'failed')", name="valid_status"),
+        Index(
+            "ix_meeting_transcripts_pending",
+            "created_at",
+            postgresql_where=text("status IN ('queued', 'processing')"),
+        ),
+    )
+
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("calendar_events.id", ondelete="CASCADE"), unique=True
+    )
+    status: Mapped[str] = mapped_column(String(16))
+    lease_token: Mapped[uuid.UUID | None]
+    lease_until: Mapped[datetime | None]
+    transcript: Mapped[str | None] = mapped_column(Text)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+
+
 class CalendarEventAttendee(UUIDPk, Timestamps, Base):
     """A colleague invited to an internal meeting and their answer. The organizer is not listed here."""
 

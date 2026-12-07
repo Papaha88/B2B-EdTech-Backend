@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import signal
 import tempfile
 from collections.abc import AsyncIterator
@@ -17,7 +18,7 @@ from app.domains.transcription.formatter import Transcript
 from app.domains.transcription.queue import KafkaTranscriptionQueue
 
 _ERRORS = {
-    "INVALID_AUDIO": (422, "A valid MP3 audio recording is required"),
+    "INVALID_AUDIO": (422, "A supported audio or video recording is required"),
     "DURATION_LIMIT": (422, "Audio exceeds the configured duration limit"),
     "NO_SPEECH": (422, "No speech detected"),
     "ML_CONFIG": (503, "Invalid transcription model configuration"),
@@ -87,7 +88,8 @@ class Worker:
                 status_code=503,
             ) from None
         if error := reply.get("error"):
-            status, detail = _ERRORS[error]
+            status, detail = _ERRORS.get(error, _ERRORS["TRANSCRIPTION_FAILED"])
+            error = error if error in _ERRORS else "TRANSCRIPTION_FAILED"
             if status >= 500:
                 await self.stop(force=True)
             raise AppError(detail, code=error, status_code=status)
@@ -107,9 +109,9 @@ class TranscriptionService:
         await asyncio.gather(*(worker.stop() for worker in self.workers))
 
     @contextlib.asynccontextmanager
-    async def slot(self) -> AsyncIterator[Worker]:
+    async def slot(self, *, wait: bool = False) -> AsyncIterator[Worker]:
         try:
-            worker = self.available.get_nowait()
+            worker = await self.available.get() if wait else self.available.get_nowait()
         except asyncio.QueueEmpty:
             raise RateLimitedError("All transcription slots are occupied") from None
         try:
@@ -122,20 +124,38 @@ class TranscriptionService:
             prefix="job-" if self.queue else "edtech-transcription-", dir=self.settings.queue_dir
         ) as directory:
             path = Path(directory) / "recording.mp3"
-            size = 0
-            with path.open("wb") as target:
-                while chunk := await upload.read(MIB):
-                    size += len(chunk)
-                    if size > self.settings.max_file_bytes:
-                        raise PayloadTooLargeError("MP3 exceeds the configured file size limit")
-                    write = asyncio.create_task(asyncio.to_thread(target.write, chunk))
-                    try:
-                        await asyncio.shield(write)
-                    except asyncio.CancelledError:
-                        await write
-                        raise
-            if not size:
-                raise ValidationError.single("file", "EMPTY_FILE", "The file is empty")
-            if self.queue:
-                return await self.queue.submit(path)
-            return await worker.run(path)
+            await self.save_upload(upload, path)
+            return await self._run(path, worker)
+
+    async def save_upload(self, upload: UploadFile, path: Path) -> None:
+        size = 0
+        with path.open("xb") as target:
+            while chunk := await upload.read(MIB):
+                size += len(chunk)
+                if size > self.settings.max_file_bytes:
+                    raise PayloadTooLargeError("Recording exceeds the configured file size limit")
+                write = asyncio.create_task(asyncio.to_thread(target.write, chunk))
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    await write
+                    raise
+        if not size:
+            raise ValidationError.single("file", "EMPTY_FILE", "The file is empty")
+
+    async def transcribe_recording(self, path: Path) -> Transcript:
+        async with self.slot(wait=True) as worker:
+            if not self.queue:
+                return await worker.run(path)
+            with tempfile.TemporaryDirectory(prefix="job-", dir=self.settings.queue_dir) as directory:
+                spool = Path(directory) / "recording.mp3"
+                copy = asyncio.create_task(asyncio.to_thread(shutil.copyfile, path, spool))
+                try:
+                    await asyncio.shield(copy)
+                except asyncio.CancelledError:
+                    await copy
+                    raise
+                return await self._run(spool, worker)
+
+    async def _run(self, path: Path, worker: Worker) -> Transcript:
+        return await self.queue.submit(path) if self.queue else await worker.run(path)

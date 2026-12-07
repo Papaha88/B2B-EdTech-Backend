@@ -255,6 +255,12 @@ cuda = [
     { name = "torchvision", version = "0.23.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 
+[package.dev-dependencies]
+fast = [
+    { name = "ctranslate2", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-23-edtech-transcription-ml-cpu' and extra == 'extra-23-edtech-transcription-ml-cuda') or (sys_platform == 'darwin' and extra == 'extra-23-edtech-transcription-ml-cpu' and extra == 'extra-23-edtech-transcription-ml-cuda') or (sys_platform == 'linux' and extra == 'extra-23-edtech-transcription-ml-cpu' and extra == 'extra-23-edtech-transcription-ml-cuda')" },
+    { name = "faster-whisper", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra == 'extra-23-edtech-transcription-ml-cpu' and extra == 'extra-23-edtech-transcription-ml-cuda') or (sys_platform == 'darwin' and extra == 'extra-23-edtech-transcription-ml-cpu' and extra == 'extra-23-edtech-transcription-ml-cuda') or (sys_platform == 'linux' and extra == 'extra-23-edtech-transcription-ml-cpu' and extra == 'extra-23-edtech-transcription-ml-cuda')" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "ctranslate2", specifier = "==4.7.1" },
@@ -270,6 +276,12 @@ requires-dist = [
     { name = "whisperx", specifier = "==3.8.6" },
 ]
 provides-extras = ["cpu", "cuda"]
+
+[package.metadata.requires-dev]
+fast = [
+    { name = "ctranslate2", specifier = "==4.7.1" },
+    { name = "faster-whisper", specifier = "==1.2.1" },
+]
 
 [[package]]
 name = "einops"

@@ -30,7 +30,7 @@ def build_transcription_controller(service: TranscriptionService | None) -> type
                 try:
                     if not isinstance(upload, UploadFile) or len(parts) != 1:
                         raise ValidationError.single(
-                            "file", "FILE_REQUIRED", "Provide one MP3 in the file field"
+                            "file", "FILE_REQUIRED", "Provide one recording in the file field"
                         )
                     transcript = await service.transcribe(upload, worker)
                 finally:

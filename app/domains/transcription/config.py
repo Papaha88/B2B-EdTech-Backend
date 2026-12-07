@@ -17,6 +17,7 @@ class TranscriptionSettings(BaseSettings):
     )
 
     queue_dir: Path | None = None
+    meeting_spool_dir: Path | None = None
     kafka_topic: str = "edtech.transcription.v1"
 
     python: Path = ML_ROOT / ".venv/bin/python"
@@ -25,6 +26,7 @@ class TranscriptionSettings(BaseSettings):
     max_concurrent_jobs: int = Field(default=1, ge=1, le=8)
     timeout_seconds: float = Field(default=7200, gt=0, le=86400)
     device: Literal["auto", "cpu", "cuda"] = "cpu"
+    engine: Literal["faster-whisper", "whisperx"] = "faster-whisper"
     model: str | None = None
     compute_type: str | None = None
     cpu_threads: int = Field(default=4, ge=1, le=64)
@@ -61,6 +63,7 @@ class TranscriptionSettings(BaseSettings):
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             env[name] = str(self.cpu_threads)
         for name in (
+            "engine",
             "device",
             "model",
             "compute_type",

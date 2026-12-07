@@ -134,19 +134,21 @@ services:
     restart: "no"
 
   api:
-    build: { context: ., target: transcription-api }
+    build: { context: ., target: "${TRANSCRIPTION_IMAGE_TARGET:-transcription-fast-api}" }
     image: edtech-backend-api:local
     init: true
     environment:
       <<: *app-env
       HF_TOKEN: ${HF_TOKEN:-}
       TRANSCRIPTION_DEVICE: ${TRANSCRIPTION_DEVICE:-cpu}
+      TRANSCRIPTION_ENGINE: ${TRANSCRIPTION_ENGINE:-faster-whisper}
       TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-}
       TRANSCRIPTION_COMPUTE_TYPE: ${TRANSCRIPTION_COMPUTE_TYPE:-}
       TRANSCRIPTION_CPU_THREADS: ${TRANSCRIPTION_CPU_THREADS:-4}
       TRANSCRIPTION_BATCH_SIZE: ${TRANSCRIPTION_BATCH_SIZE:-}
       TRANSCRIPTION_LANGUAGE: ${TRANSCRIPTION_LANGUAGE:-ru}
       TRANSCRIPTION_MODEL_CACHE_DIR: ${TRANSCRIPTION_MODEL_CACHE_DIR:-/data/transcription-models}
+      TRANSCRIPTION_MEETING_SPOOL_DIR: ${TRANSCRIPTION_MEETING_SPOOL_DIR:-/data/transcription-models/meeting-recordings}
       TRANSCRIPTION_DIARIZATION_MODEL: ${TRANSCRIPTION_DIARIZATION_MODEL:-pyannote/speaker-diarization-community-1}
       TRANSCRIPTION_MAX_FILE_SIZE_MB: ${TRANSCRIPTION_MAX_FILE_SIZE_MB:-200}
       TRANSCRIPTION_MAX_DURATION_MINUTES: ${TRANSCRIPTION_MAX_DURATION_MINUTES:-180}

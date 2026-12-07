@@ -1,6 +1,7 @@
 """Litestar application factory."""
 
 import logging
+from functools import partial
 from typing import Any
 
 from advanced_alchemy.extensions.litestar import (
@@ -60,6 +61,8 @@ from app.domains.projects.controller import EmployeeProjectsController, ProjectC
 from app.domains.system.controller import SystemController
 from app.domains.transcription.config import TranscriptionSettings
 from app.domains.transcription.controller import build_transcription_controller
+from app.domains.transcription.meeting_controller import build_meeting_transcript_controller
+from app.domains.transcription.meeting_jobs import lifespan as transcription_lifespan
 from app.domains.transcription.service import TranscriptionService
 from app.domains.users.controller import EmployeeController, MeController
 from app.domains.web.static import build_static_handlers
@@ -147,6 +150,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
             CalendarController,
             CalendarGoogleController,
             build_transcription_controller(transcription),
+            build_meeting_transcript_controller(transcription),
         ],
     )
 
@@ -159,7 +163,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
     )
 
     return Litestar(
-        on_shutdown=[transcription.close] if transcription else [],
+        lifespan=[partial(transcription_lifespan, transcription)] if transcription else [],
         route_handlers=[api, *build_static_handlers(settings)],
         plugins=[SQLAlchemyPlugin(config=db_config)],
         dependencies={"current_user": Provide(provide_current_user, sync_to_thread=False)},

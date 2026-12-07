@@ -1,6 +1,7 @@
 services:
   api:
     build:
+      target: transcription-api
       args:
         TRANSCRIPTION_ACCELERATOR: cuda
     image: edtech-backend-api:cuda

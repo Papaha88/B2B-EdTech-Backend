@@ -1,179 +1,126 @@
-# Транскрибация MP3 с разделением спикеров
+# Транскрибация записей встреч
 
-`POST /api/v1/transcription` принимает один MP3 в поле `file` формы
-`multipart/form-data`. Нужен действующий access token пользователя организации,
-как для остальных приватных маршрутов LMS. Ответ 200 содержит UTF‑8 TXT с
-временными метками и нумерацией спикеров по первому появлению.
+В карточке внутренней встречи организатор загружает готовую запись из Meet
+или другого сервиса. Закрытие карточки и смена страницы не прерывают обработку.
+У приглашённых участников и организатора результат открывается в карточке
+встречи и скачивается как TXT с временными метками. Организатор также может
+удалить результат, отменить задание или повторить загрузку после ошибки.
 
-```bash
-curl --fail-with-body http://localhost:8000/api/v1/transcription \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-  -F "file=@meeting.mp3;type=audio/mpeg" \
-  --output transcription.txt
-```
+Поддерживаются MP3, WAV, FLAC, OGG, M4A, MP4, WebM и MKV с аудиодорожкой.
+Распознавание выполняется на сервере. Аудио хранится в очереди до завершения
+обработки, затем удаляется. Текст хранится в PostgreSQL вместе с привязкой
+к встрече. Доступ проверяется при каждом запросе.
 
-Пример строки результата
+## Движок и модель
 
-```text
-[00:00:01 – 00:00:07] Спикер 1:
-Коллеги, предлагаю перенести встречу на пятницу.
-```
-
-## Запуск проекта
-
-1. Примите условия доступа на странице [Pyannote Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1).
-   Создайте [токен Hugging Face](https://huggingface.co/settings/tokens) с правом
-   чтения модели и передайте его как `HF_TOKEN` через окружение или локальный
-   `.env`. Храните токен вне Git и вне образов.
-2. Запустите весь проект стандартной командой. Существующий Compose-сервис
-   `collab` использует соседний checkout `../B2B-EdTech-Frontend`.
-3. Отправьте первый MP3. Он инициирует загрузку моделей и поэтому может
-   обрабатываться дольше последующих запросов. Для первоначальной загрузки
-   нужен исходящий доступ к Hugging Face и репозиторию данных NLTK.
-
-Локальный и серверный запуск на CPU (Linux x86-64, Docker на Apple Silicon,
-WSL2)
+Docker Compose по умолчанию собирает облегчённый образ. Многоязычная
+`base` (74 млн параметров) работает на CPU в INT8 через
+[Faster-Whisper и CTranslate2](https://github.com/SYSTRAN/faster-whisper).
+Быстрый режим даёт временные метки сегментов. ML-процесс переиспользует
+загруженную модель, а первый запуск скачивает веса из Hugging Face.
+[Размеры моделей Whisper](https://github.com/openai/whisper#available-models-and-languages)
 
 ```bash
-docker compose up -d --build
+docker compose up -d --build api workers
 ```
 
-Если в соседнем checkout отсутствует `Dockerfile.collab`, запустите
-backend и его инфраструктуру явным списком сервисов. Совместное
-редактирование базы знаний требует отдельного сервиса `collab`.
+Можно выбрать `TRANSCRIPTION_MODEL=small`, если нужна более точная модель.
+Для выравнивания слов и разделения спикеров используйте WhisperX.
+Для загрузки Community-1 потребуется принять условия доступа к
+[модели Pyannote](https://huggingface.co/pyannote/speaker-diarization-community-1)
+и передать токен чтения через `HF_TOKEN`.
 
 ```bash
-docker compose up -d --build api workers mailpit
+TRANSCRIPTION_IMAGE_TARGET=transcription-api TRANSCRIPTION_ENGINE=whisperx \
+  docker compose up -d --build api workers
 ```
 
-Сервер на Linux x86-64 с NVIDIA GPU или WSL2 с доступом Docker к NVIDIA GPU
+Для Linux x86-64 с NVIDIA GPU или WSL2 с доступом Docker к GPU используйте
+`docker-compose.gpu.yml`. В этом образе есть CUDA-зависимости, а по умолчанию
+выбирается `large-v3-turbo`.
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build api workers
 ```
 
-Для GPU нужен драйвер с поддержкой CUDA 12.8 и настроенный NVIDIA Container
-Toolkit на Linux либо поддержка GPU в Docker Desktop для WSL2. CUDA 12.8
-и cuDNN 9 поставляются с CUDA-пакетами PyTorch в образе. У CPU-образа свой
-набор колёс PyTorch без NVIDIA-библиотек. Для моделей, PyTorch и временных
-файлов понадобится несколько гигабайт диска. Потребление RAM и VRAM зависит
-от модели, длительности аудио и размера батча.
-
-На macOS Apple Silicon для прямого запуска CPU-окружения нужны macOS 14
-или новее и доступные колёса зависимостей для ARM64.
-
-При запуске backend напрямую из checkout ML-окружение устанавливается
-отдельной командой uv. У ML-компонента по-прежнему нет отдельной команды запуска.
+При прямом запуске из checkout установите ML-зависимости в отдельное окружение.
 
 ```bash
 uv sync --locked
-uv python install 3.13.12
-uv sync --project transcription-ml --locked --python 3.13.12 --extra cpu
-uv run --locked uvicorn app.main:app --port 8000
+uv sync --project transcription-ml --locked --python 3.13.12 --only-group fast
+TRANSCRIPTION_MEETING_SPOOL_DIR=.cache/transcription/meeting-recordings \
+  uv run --locked uvicorn app.main:app --port 8000
 ```
 
-Для прямого запуска нужны доступная настроенная инфраструктура LMS и
-FFmpeg с разделяемыми библиотеками для TorchCodec. Для CUDA используйте
-`--extra cuda` на Linux x86-64 и сделайте каталоги cuBLAS и cuDNN из
-ML-окружения доступными динамическому загрузчику, как в Compose override.
+Для WhisperX замените `--only-group fast` на `--extra cpu`. Для CUDA используйте
+`--extra cuda` и настройте пути к библиотекам cuBLAS и cuDNN, как в Compose override.
 
 ## Конфигурация
 
 | Переменная | Значение по умолчанию |
 | --- | --- |
-| `TRANSCRIPTION_DEVICE` | `cpu` в основном Compose-файле, `cuda` в GPU override. `auto` выбирает CUDA, когда она доступна PyTorch и CTranslate2 |
-| `TRANSCRIPTION_MODEL` | `small` на CPU, `large-v3-turbo` на CUDA |
+| `TRANSCRIPTION_ENGINE` | `faster-whisper`. Режим со спикерами — `whisperx` |
+| `TRANSCRIPTION_DEVICE` | `cpu`, в GPU override — `cuda` |
+| `TRANSCRIPTION_MODEL` | `base` на CPU, `small` в режиме WhisperX на CPU, `large-v3-turbo` на CUDA |
 | `TRANSCRIPTION_COMPUTE_TYPE` | `int8` на CPU, `float16` на CUDA |
-| `TRANSCRIPTION_CPU_THREADS` | 4 вычислительных потока на ML-процесс |
-| `TRANSCRIPTION_BATCH_SIZE` | 2 на CPU, 8 на CUDA |
+| `TRANSCRIPTION_CPU_THREADS` | 4 на ML-процесс |
+| `TRANSCRIPTION_BATCH_SIZE` | Для WhisperX: 2 на CPU, 8 на CUDA |
 | `TRANSCRIPTION_LANGUAGE` | `ru` |
-| `TRANSCRIPTION_DIARIZATION_MODEL` | `pyannote/speaker-diarization-community-1` |
 | `TRANSCRIPTION_MAX_FILE_SIZE_MB` | 200 МиБ |
 | `TRANSCRIPTION_MAX_DURATION_MINUTES` | 180 минут |
 | `TRANSCRIPTION_MAX_CONCURRENT_JOBS` | 1 на процесс API |
-| `TRANSCRIPTION_TIMEOUT_SECONDS` | 7200 секунд на обработку, включая первую загрузку моделей |
-| `TRANSCRIPTION_MODEL_CACHE_DIR` | `.cache/transcription` в checkout, Docker volume `transcription_models` в `/data/transcription-models` |
-| `TRANSCRIPTION_OFFLINE` | `false`. После успешного запроса с нужной конфигурацией `true` использует сохранённые веса и данные выравнивания |
-| `TRANSCRIPTION_PYTHON` | `transcription-ml/.venv/bin/python` в checkout, `/opt/transcription-venv/bin/python` в образе |
-| `HF_TOKEN` | Токен чтения Community-1 для первой загрузки |
+| `TRANSCRIPTION_TIMEOUT_SECONDS` | 7200 секунд на обработку, включая загрузку моделей |
+| `TRANSCRIPTION_MODEL_CACHE_DIR` | `.cache/transcription` в checkout, `/data/transcription-models` в Docker |
+| `TRANSCRIPTION_MEETING_SPOOL_DIR` | В Compose — `/data/transcription-models/meeting-recordings`. При другом способе запуска задайте путь, чтобы включить загрузку в карточке встречи |
+| `TRANSCRIPTION_OFFLINE` | `false`. Установите `true`, чтобы использовать уже скачанные модели |
+| `TRANSCRIPTION_PYTHON` | `transcription-ml/.venv/bin/python` в checkout, `/opt/transcription-venv/bin/python` в Docker |
 
-Кеш сохраняется при пересоздании API-контейнера. Для проверки офлайн-режима
-после первого успешного запроса перезапустите API с `TRANSCRIPTION_OFFLINE=true`
-и снова отправьте MP3. Задайте лимит тела и таймаут ожидания ответа для этого
-маршрута на reverse proxy. Значения должны учитывать размер multipart-запроса
-и заданный таймаут обработки. Стандартный Compose запускает один процесс API.
-При добавлении процессов или увеличении лимита заданий каждый экземпляр
-ML-процесса загружает свою копию моделей.
+В Compose модели и очередь встреч находятся в постоянном Docker volume.
+При развёртывании с несколькими экземплярами API задайте общий постоянный
+каталог очереди. У прокси должен быть лимит тела не меньше
+`TRANSCRIPTION_MAX_FILE_SIZE_MB` плюс 1 МиБ на multipart-заголовки.
 
-## Обработка и ошибки
+## API
 
-API на Python 3.14 ограничивает размер и число одновременных загрузок,
-создаёт отдельный временный каталог на запрос и передаёт путь к файлу через
-локальный pipe. Python 3.13 проверяет MP3 по контейнеру и кодеку, декодирует
-аудио с ограничением длительности и выполняет VAD, WhisperX, выравнивание и
-диаризацию Community-1. API форматирует структурированный результат. Аудио
-и текст не хранятся в БД. В логах ML остаются длительности, модель,
-устройство и количество спикеров.
+С действующим JWT:
 
-ML-процесс стартует лениво и переиспользует загруженные модели. При превышении
-таймаута API останавливает процесс и очищает временный каталог. Следующий
-запрос запускает новый процесс. При штатном завершении API закрывает pipe
-и даёт дочернему процессу время выйти.
+- `GET /api/v1/calendar/events/{event_id}/transcript` возвращает статус встречи
+  (`none`, `queued`, `processing`, `ready`, `failed`) и готовый текст.
+- `POST /api/v1/calendar/events/{event_id}/transcript` принимает один файл в
+  multipart-поле `file` и возвращает 202. Ошибку распознавания можно увидеть
+  в статусе, а исходную запись загрузить повторно.
+- `DELETE /api/v1/calendar/events/{event_id}/transcript` удаляет транскрипт
+  или отменяет ожидающее задание.
 
-- **401** — нужен действительный JWT access token.
-- **413** — превышен лимит файла или тела запроса.
-- **422** — проверьте, что передан один непустой MP3, что его длительность
-  укладывается в лимит и в записи есть речь.
-- **429** — заняты все слоты. Повторите запрос после завершения обработки.
-- **503** — проверьте ML-окружение, доступ к модели, доступность CUDA и память.
-  При нехватке памяти снизьте размер батча, используйте меньшую модель или
-  уменьшите число параллельных заданий.
-- **504** — превышен таймаут транскрибации. Сверьте лимит приложения и прокси
-  с длительностью и моделью.
-
-Версии ML-зависимостей закреплены в `transcription-ml/uv.lock`. Основные
-компоненты включают WhisperX 3.8.6, Faster-Whisper 1.2.1, CTranslate2 4.7.1,
-Pyannote Audio 4.0.4, PyTorch и Torchaudio 2.8.0.
-
-## Тестирование
+Самостоятельная транскрибация без встречи, как и раньше, через
+`POST /api/v1/transcription` с multipart-полем `file` и ответом UTF-8 TXT.
 
 ```bash
-uv run --locked pytest -q tests/test_transcription.py
-docker compose -f docker-compose.test.yml run --rm --build tests
+curl --fail-with-body http://localhost:8000/api/v1/transcription \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -F "file=@meeting.mp3" \
+  --output transcription.txt
 ```
-
-Автотесты проверяют API, формирование TXT и жизненный цикл subprocess.
-Для проверки качества Community-1 используйте разрешённые к обработке
-записи с одним и несколькими спикерами, паузами и без речи. Сверяйте текст,
-границы реплик и номера спикеров с записью. Время распознавания и
-диаризации выводится в `docker compose logs api`. Во время обработки
-`docker compose logs -f api` показывает текущий этап и прогресс диаризации.
 
 ## Режим с Kafka
 
-Подключите override, чтобы отправлять задания существующему сервису
-`workers`. Он использует тот же CPU-образ с Python 3.13, собираемый для API.
+Опциональный override переносит распознавание в существующий сервис
+`workers`. API управляет очередью встреч и передаёт распознавание через
+Kafka. Запись обрабатывается на общем томе `transcription_queue`, в Kafka
+передаётся только ID задания.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.transcription-kafka.yml \
-  up -d --build api workers mailpit
+  up -d --build api workers
 ```
 
-При доступном `Dockerfile.collab` можно опустить имена сервисов для запуска
-всего Compose-стека. Обычная конфигурация продолжает выполнять ML в дочернем
-процессе API. GPU override относится к этому обычному режиму.
+## Проверки
 
-HTTP-контракт остаётся прежним. API сохраняет запись во временный каталог
-тома `transcription_queue` и публикует только ID задания в Kafka-топик
-`edtech.transcription.v1`. Сервис `workers` обрабатывает задания последовательно,
-переиспользует ML-процесс и атомарно записывает результат. По умолчанию API
-принимает до четырёх одновременных запросов в режиме с Kafka. API возвращает TXT
-и удаляет временные данные. Таймаут включает ожидание в очереди. После
-истечения таймаута воркер пропускает удалённое задание или останавливает его
-обработку. Просроченные каталоги, оставшиеся после аварийного завершения API,
-периодически очищаются воркером.
+```bash
+docker compose -f docker-compose.test.yml run --rm --build tests \
+  pytest -q tests/test_transcription.py tests/test_meeting_transcripts.py
+```
 
-Kafka возвращает сообщения повторно при сбое до подтверждения. Воркер
-пропускает уже сохранённые результаты и задания, каталог которых удалён.
-Режим с общим Docker-томом рассчитан на один хост. При недоступности Kafka
-маршрут отвечает `503 ML_QUEUE_UNAVAILABLE`.
+Тесты покрывают обработку в фоне, права доступа, повтор после ошибки,
+удаление, формирование TXT и жизненный цикл ML-процесса. Реальные записи
+проверяйте отдельно. Время этапов и модель видны в логах ML.
