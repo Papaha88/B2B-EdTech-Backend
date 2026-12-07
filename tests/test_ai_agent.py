@@ -422,7 +422,9 @@ async def test_provider_error_and_not_configured(
     run_id = (await send(client, org.h, conv["id"], "Привет")).json()["run"]["id"]
     await run_agent(app, FailingLLM())
     run = (await client.get(f"/api/v1/ai/runs/{run_id}", headers=org.h)).json()
-    assert run["status"] == "failed" and "502" in run["error"]
+    assert run["status"] == "failed"
+    assert run["error"] == "Сервис ИИ временно недоступен. Попробуйте ещё раз."
+    assert "bad gateway" not in json.dumps(run, ensure_ascii=False)
     assert run["messages"][-1]["is_error"] and run["messages"][-1]["role"] == "assistant"
     assert await events("ai.run_failed")
 

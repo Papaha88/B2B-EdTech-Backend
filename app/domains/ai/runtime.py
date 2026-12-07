@@ -6,6 +6,8 @@ Everything the user should see live (tokens, tool calls, actions, statuses) is p
 run's event stream; persisted messages are published as `message` events.
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -14,7 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import msgspec
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
@@ -32,6 +34,7 @@ from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
 from app.domains.ai import modes
 from app.domains.ai.catalog import ModelSpec, get_catalog
+from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
 from app.domains.ai.prompts import build_system_prompt
 from app.domains.ai.run_telemetry import record_segment, segment_queue_wait_ms
@@ -314,6 +317,7 @@ class RunExecutor:
         self.run_id = run_id
         self.settings = deps.settings
         self.queue_wait_ms: int | None = None
+        self._action: str | None = None
 
     async def _emit(self, event: str, data: dict[str, Any]) -> None:
         await publish_safely(self.deps.bus, self.run_id, event, data)
@@ -367,7 +371,30 @@ class RunExecutor:
                 attachments=attachments,
             )
 
+    async def _heartbeat(self) -> None:
+        """Keeps a live run fresh while the model or a tool works, so it is never taken for a dead one."""
+        while True:
+            await asyncio.sleep(self.settings.ai_heartbeat_interval_seconds)
+            try:
+                async with self.deps.sessionmaker() as session, session.begin():
+                    await session.execute(
+                        update(AIRun)
+                        .where(AIRun.id == self.run_id, AIRun.status == AIRunStatus.running)
+                        .values(heartbeat_at=utcnow())
+                    )
+            except Exception:
+                logger.warning("heartbeat of AI run %s failed", self.run_id, exc_info=True)
+
     async def execute(self) -> None:
+        heartbeat = asyncio.create_task(self._heartbeat(), name=f"ai-run-heartbeat-{self.run_id}")
+        try:
+            await self._execute()
+        finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
+
+    async def _execute(self) -> None:
         try:
             async with self.deps.sessionmaker() as session:
                 run = await session.get(AIRun, self.run_id)
@@ -384,9 +411,10 @@ class RunExecutor:
                         session, run.conversation_id, "cancelled by the user"
                     )
             await publish_messages(self.deps.bus, self.run_id, closed)
-        except Exception as exc:
+        except Exception:
             logger.exception("AI run %s crashed", self.run_id)
-            await self._fail(f"Internal error: {type(exc).__name__}: {exc}", "Внутренняя ошибка агента.")
+            message = "Внутренняя ошибка агента. Попробуйте ещё раз."
+            await self._fail(message, message)
         await record_segment(
             self.deps.sessionmaker, self.run_id, self.trace, queue_wait_ms=self.queue_wait_ms
         )
@@ -463,7 +491,16 @@ class RunExecutor:
                     elif verdict == modes.Gate.confirm:
                         await self._await_confirmation(state, call, prepared)
                         return
-                outcome = await self._run_tool(state, call, decision, prepared)
+                self._action = None
+                try:
+                    async with asyncio.timeout(self.settings.ai_tool_timeout_seconds):
+                        outcome = await self._run_tool(state, call, decision, prepared)
+                except TimeoutError:
+                    description = self._action or call["name"]
+                    logger.warning("AI run %s: tool %s timed out", self.run_id, call["name"])
+                    message = action_timeout_message(description, self.settings.ai_tool_timeout_seconds)
+                    await self._fail(message, message)
+                    return
                 await self._save_tool_result(call, outcome)
                 continue
 
@@ -486,7 +523,9 @@ class RunExecutor:
                 )
             except LLMError as exc:
                 await forwarder.flush()
-                await self._fail(str(exc), f"Не удалось получить ответ модели {model.display_name}: {exc}")
+                logger.warning("AI run %s: model %s failed: %s", self.run_id, model.id, exc)
+                message = provider_message(exc, model.display_name)
+                await self._fail(message, message)
                 return
             await forwarder.flush()
             await self._save_assistant(result)
@@ -701,6 +740,7 @@ class RunExecutor:
             return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
 
     async def _started(self, call: dict[str, Any], description: str, **extra: Any) -> None:
+        self._action = description
         await self._emit(
             "action_started",
             {"tool_call_id": call["id"], "tool": call["name"], "description": description, **extra},

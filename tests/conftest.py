@@ -4,6 +4,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,6 +30,8 @@ from app.core.security import decrypt_secret  # noqa: E402
 from app.db.models import EmailTask, EmailVerificationChallenge, OutboxEvent, User  # noqa: E402
 from app.db.session import get_sessionmaker  # noqa: E402
 from app.main import create_app  # noqa: E402
+from tests.ai_worker_process import Workers  # noqa: E402
+from tests.fake_openai_provider import FakeProvider  # noqa: E402
 
 KEEP_TABLES = {"roles", "plans", "alembic_version"}
 
@@ -59,6 +62,21 @@ def app() -> Any:
 async def client(app: Any) -> AsyncIterator[AsyncTestClient[Any]]:
     async with AsyncTestClient(app=app) as c:
         yield c
+
+
+@pytest.fixture
+async def provider() -> AsyncIterator[FakeProvider]:
+    fake = FakeProvider()
+    await fake.start()
+    yield fake
+    await fake.close()
+
+
+@pytest.fixture
+async def workers(provider: FakeProvider, tmp_path: Path) -> AsyncIterator[Workers]:
+    started = Workers(provider, tmp_path)
+    yield started
+    await started.close()
 
 
 def bearer(token: str) -> dict[str, str]:

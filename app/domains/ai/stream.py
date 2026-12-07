@@ -19,6 +19,7 @@ logger = logging.getLogger("app.ai.stream")
 TERMINAL_EVENTS = frozenset({"run_completed", "run_failed", "run_cancelled"})
 STREAM_TTL_SECONDS = 24 * 3600
 STREAM_MAXLEN = 20_000
+QUEUE_CHANNEL = "edtech:ai:runs:queued"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,14 @@ class RunEventBus(Protocol):
         """Events after `after` (None = from the beginning); waits up to `block_ms` when there are none."""
         ...
 
+    async def notify_queued(self) -> None:
+        """Wake AI workers: a run was queued (new request, confirmation or answer)."""
+        ...
+
+    async def wait_queued(self, max_wait: float) -> bool:
+        """Wait up to `max_wait` seconds for a `notify_queued` signal; True when one arrived."""
+        ...
+
 
 class MemoryEventBus:
     """Single-process bus (tests, local runs without Redis)."""
@@ -47,6 +56,24 @@ class MemoryEventBus:
         self._events: OrderedDict[uuid.UUID, list[StreamEvent]] = OrderedDict()
         self._max_runs = max_runs
         self._changed: asyncio.Event | None = None
+        self._queued: asyncio.Event | None = None
+
+    def _queued_signal(self) -> asyncio.Event:
+        if self._queued is None:
+            self._queued = asyncio.Event()
+        return self._queued
+
+    async def notify_queued(self) -> None:
+        self._queued_signal().set()
+
+    async def wait_queued(self, max_wait: float) -> bool:
+        signal = self._queued_signal()
+        try:
+            await asyncio.wait_for(signal.wait(), timeout=max_wait)
+        except TimeoutError:
+            return False
+        signal.clear()
+        return True
 
     def _signal(self) -> asyncio.Event:
         if self._changed is None:
@@ -92,6 +119,7 @@ class RedisEventBus:
         import redis.asyncio as redis
 
         self._redis = redis.from_url(url, decode_responses=True)
+        self._queue_pubsub: redis.client.PubSub | None = None
 
     @staticmethod
     def key(run_id: uuid.UUID | str) -> str:
@@ -108,7 +136,25 @@ class RedisEventBus:
             await pipe.execute()
 
     async def close(self) -> None:
+        if self._queue_pubsub is not None:
+            await self._queue_pubsub.aclose()
         await self._redis.aclose()
+
+    async def notify_queued(self) -> None:
+        await self._redis.publish(QUEUE_CHANNEL, "1")
+
+    async def wait_queued(self, max_wait: float) -> bool:
+        if self._queue_pubsub is None:
+            pubsub = self._redis.pubsub(ignore_subscribe_messages=True)
+            await pubsub.subscribe(QUEUE_CHANNEL)
+            self._queue_pubsub = pubsub
+        try:
+            message = await self._queue_pubsub.get_message(ignore_subscribe_messages=True, timeout=max_wait)
+        except Exception:
+            pubsub, self._queue_pubsub = self._queue_pubsub, None
+            await pubsub.aclose()
+            raise
+        return message is not None
 
     async def publish(self, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> str | None:
         # Keep the check and write atomic with erase(), including for a running agent.
@@ -155,6 +201,14 @@ def get_event_bus() -> RunEventBus:
         _bus = RedisEventBus(url) if url else MemoryEventBus()
         _bus_url = url
     return _bus
+
+
+async def notify_queued_safely(bus: RunEventBus) -> None:
+    """A lost wake-up only delays the run until the worker's next poll."""
+    try:
+        await bus.notify_queued()
+    except Exception as exc:
+        logger.warning("failed to wake AI workers: %s", exc)
 
 
 async def publish_safely(bus: RunEventBus, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> None:

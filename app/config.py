@@ -3,10 +3,10 @@
 import base64
 import hashlib
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _INSECURE_SECRETS = {"", "change-me", "dev-secret-change-me"}
 
@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     rate_limit_attempts: int = 10
 
     worker_poll_interval: float = 2.0
+    # Background loops run by `python -m app.workers`: empty WORKER_LOOPS = all of them.
+    worker_loops: Annotated[list[str], NoDecode] = []
+    worker_loops_exclude: Annotated[list[str], NoDecode] = []
     email_max_retries: int = 3
     email_retry_backoff_seconds: int = 30
     notification_retention_days: int = 30
@@ -97,7 +100,14 @@ class Settings(BaseSettings):
     ai_inline_document_chars: int = 40_000
     ai_tool_result_max_chars: int = 15_000
     ai_context_max_chars: int = 400_000
-    ai_run_stale_after_seconds: int = 900
+    ai_run_stale_after_seconds: int = 120
+    ai_first_token_timeout_seconds: float = 60.0
+    ai_stream_idle_timeout_seconds: float = 60.0
+    ai_tool_timeout_seconds: float = 120.0
+    ai_heartbeat_interval_seconds: float = 15.0
+    ai_worker_drain_seconds: float = 60.0
+    # 0 = warm the default model only when the AI worker starts.
+    ai_warmup_idle_seconds: float = 600.0
     ai_web_search_url: str = "http://localhost:8080/search"
     ai_web_timeout_seconds: float = 20.0
     ai_web_max_response_bytes: int = 5 * 1024 * 1024
@@ -208,6 +218,13 @@ class Settings(BaseSettings):
     @classmethod
     def _strip(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("worker_loops", "worker_loops_exclude", mode="before")
+    @classmethod
+    def _split_names(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [name.strip() for name in value.split(",") if name.strip()]
+        return value
 
     @model_validator(mode="after")
     def _check_production(self) -> Settings:

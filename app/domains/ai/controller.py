@@ -56,7 +56,7 @@ from app.domains.ai.schemas import (
     run_view,
     stream_url,
 )
-from app.domains.ai.stream import TERMINAL_EVENTS, get_event_bus
+from app.domains.ai.stream import TERMINAL_EVENTS, get_event_bus, notify_queued_safely
 from app.domains.ai.tools import ApiGateway, Principal
 
 TERMINAL_STATUSES = {AIRunStatus.completed, AIRunStatus.failed, AIRunStatus.cancelled}
@@ -395,6 +395,7 @@ class AIController(Controller):
         )
         await db_session.commit()
         bus = get_event_bus()
+        await notify_queued_safely(bus)
         await publish_run(bus, run, "run_status")
         await publish_messages(bus, run.id, [message])
         return PostMessageResponse(
@@ -431,6 +432,8 @@ class AIController(Controller):
         )
         await db_session.commit()
         bus = get_event_bus()
+        if run.status == AIRunStatus.queued:
+            await notify_queued_safely(bus)
         if message is not None:
             await publish_messages(bus, run.id, [message])
         await publish_run(bus, run, "run_status", decision="approved" if data.approve else "rejected")
@@ -457,6 +460,8 @@ class AIController(Controller):
         )
         await db_session.commit()
         bus = get_event_bus()
+        if run.status == AIRunStatus.queued:
+            await notify_queued_safely(bus)
         await publish_messages(bus, run.id, [message])
         await publish_run(bus, run, "run_status")
         return run_view(run)

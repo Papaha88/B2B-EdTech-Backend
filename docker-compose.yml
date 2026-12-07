@@ -186,7 +186,9 @@ services:
 
   workers:
     image: edtech-backend:latest
-    environment: *app-env
+    environment:
+      <<: *app-env
+      WORKER_LOOPS_EXCLUDE: ai_agent
     command: ["python", "-m", "app.workers"]
     # the AI agent runs API calls in-process here, so it needs the same file storage and model config
     volumes:
@@ -201,6 +203,28 @@ services:
       migrate: { condition: service_completed_successfully }
       kafka: { condition: service_healthy }
       clickhouse: { condition: service_healthy }
+      searxng: { condition: service_started }
+    restart: unless-stopped
+
+  # The admin AI agent queue in its own process: scale it with replicas without duplicating other loops.
+  ai-worker:
+    image: edtech-backend:latest
+    environment:
+      <<: *app-env
+      WORKER_LOOPS: ai_agent
+    command: ["python", "-m", "app.workers"]
+    volumes:
+      - uploads:/data/lesson-images
+      - ai_attachments:/data/ai-attachments
+      - lesson_documents:/data/lesson-documents
+      - kb_files:/data/kb-files
+      - ./config:/app/config:ro
+    stop_grace_period: 90s
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
       searxng: { condition: service_started }
     restart: unless-stopped
 

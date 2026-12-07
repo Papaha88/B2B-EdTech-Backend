@@ -104,7 +104,8 @@ async def test_failed_run_streams_failure(client: AsyncTestClient[Any], app: Any
     await run_agent(app, FailingLLM())
     events = await read_sse(client, run["stream_url"])
     assert [e["event"] for e in events][-1] == "run_failed"
-    assert "502" in events[-1]["data"]["error"]
+    assert events[-1]["data"]["error"] == "Сервис ИИ временно недоступен. Попробуйте ещё раз."
+    assert "bad gateway" not in json.dumps(events, ensure_ascii=False)
     assert any(e["event"] == "text_delta" for e in events)  # partial output was streamed before the failure
 
 

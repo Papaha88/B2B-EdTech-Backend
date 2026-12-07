@@ -26,6 +26,7 @@ from app.core.errors import AppError, ForbiddenError, ValidationError
 from app.core.permissions import CurrentUser
 from app.core.sanitize import sanitize_html
 from app.domains.ai.catalog import ModelSpec
+from app.domains.ai.errors import PROVIDER_OVERLOADED, PROVIDER_UNAVAILABLE
 from app.domains.ai.llm import LLMClient, LLMError
 from app.domains.assistant import guard, knowledge, summary
 from app.domains.assistant.providers import auth_error
@@ -133,7 +134,7 @@ def provider_failure(exc: LLMError, provider_type: str) -> AppError:
         logger.warning("assistant LLM call failed: %s", exc)
     if exc.status_code == 429:  # the provider's own limit, not the platform quota
         return AIProviderError(
-            "Сервис ИИ перегружен. Попробуйте через минуту.",
+            PROVIDER_OVERLOADED,
             status_code=503,
             extra={
                 "retryable": True,
@@ -144,7 +145,7 @@ def provider_failure(exc: LLMError, provider_type: str) -> AppError:
             headers={"Retry-After": "30"},
         )
     return AIProviderError(
-        "Сервис ИИ временно недоступен. Попробуйте ещё раз.",
+        PROVIDER_UNAVAILABLE,
         extra={"retryable": True, "reason": "provider_error", "provider_type": provider_type},
     )
 
