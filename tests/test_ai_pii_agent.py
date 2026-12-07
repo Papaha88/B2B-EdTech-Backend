@@ -65,7 +65,7 @@ async def test_agent_sees_labels_in_tool_results_and_acts_on_the_right_employee(
     sales = await org.department("Sales")
     ivan = await org.invite(IVAN.email, first_name=IVAN.first, last_name=IVAN.last)
     maria = await org.invite(MARIA.email, first_name=MARIA.first, last_name=MARIA.last)
-    conv = await start_conversation(client, org.h, permission_mode="auto")
+    conv = await start_conversation(client, org.h)
     posted = await send(client, org.h, conv["id"], f"Переведи сотрудника {IVAN.email} в отдел Sales")
     assert posted.status_code == 202, posted.text
     run = posted.json()["run"]
@@ -114,7 +114,7 @@ async def test_labels_in_tool_arguments_are_replaced_with_real_values(
 ) -> None:
     org = await register(client)
     sales = await org.department("Sales")
-    conv = await start_conversation(client, org.h, permission_mode="auto")
+    conv = await start_conversation(client, org.h)
     posted = await send(client, org.h, conv["id"], f"Пригласи нового сотрудника {NEW_HIRE_EMAIL} в Sales")
     run = posted.json()["run"]
 
