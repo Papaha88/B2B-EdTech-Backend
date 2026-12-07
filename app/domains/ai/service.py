@@ -4,6 +4,7 @@ import json
 import uuid
 from dataclasses import dataclass
 
+import msgspec
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +27,7 @@ from app.domains.ai import attachments as files
 from app.domains.ai.catalog import get_catalog
 from app.domains.ai.modes import EXECUTION_MODES, EXIT_PLAN_TOOL_NAME
 from app.domains.ai.runtime import add_message, close_dangling_tool_calls
+from app.domains.ai.schemas import PageContext
 from app.domains.assistant import quota
 from app.domains.assistant.providers import plan_ai
 
@@ -205,6 +207,7 @@ async def post_message(
     uploads: list[Upload],
     model_id: str | None,
     permission_mode: AIPermissionMode | None = None,
+    page_context: PageContext | None = None,
 ) -> tuple[AIMessage, AIRun, list[AIAttachment]]:
     settings = get_settings()
     if not settings.ai_api_key:
@@ -236,6 +239,7 @@ async def post_message(
         user_id=user.id,
         model=conversation.model,
         status=AIRunStatus.queued,
+        page_context=msgspec.to_builtins(page_context) if page_context is not None else None,
     )
     session.add(run)
     await session.flush()

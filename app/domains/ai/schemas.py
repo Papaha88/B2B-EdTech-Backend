@@ -40,10 +40,16 @@ class ConversationUpdate(Schema):
     permission_mode: AIPermissionMode | None = None
 
 
+class PageContext(Schema):
+    kind: Annotated[str, msgspec.Meta(min_length=1, max_length=64)]
+    lesson_id: uuid.UUID | None = None
+
+
 class MessageJSON(Schema):
     content: Annotated[str, msgspec.Meta(max_length=20000)] = ""
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
     permission_mode: AIPermissionMode | None = None
+    page_context: PageContext | None = None
 
 
 class AttachmentResponse(Schema):

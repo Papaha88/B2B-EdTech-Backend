@@ -9,6 +9,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import msgspec
@@ -43,6 +44,7 @@ from app.domains.ai.schemas import (
     MessageResponse,
     ModelResponse,
     ModelsResponse,
+    PageContext,
     PostMessageResponse,
     QuestionAnswer,
     RollbackItem,
@@ -130,16 +132,36 @@ async def _conversation(session: AsyncSession, c: AIConversation) -> Conversatio
     )
 
 
-async def _read_message_input(
-    request: Request[Any, Any, Any],
-) -> tuple[str, str | None, AIPermissionMode | None, list[service.Upload]]:
+@dataclass(frozen=True, slots=True)
+class MessageInput:
+    content: str
+    model: str | None
+    permission_mode: AIPermissionMode | None
+    page_context: PageContext | None
+    uploads: list[service.Upload]
+
+
+def _page_context_field(raw: object) -> PageContext | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValidationError.single(
+            "page_context", "VALIDATION_ERROR", "page_context must be a JSON text field"
+        )
+    try:
+        return msgspec.json.decode(raw, type=PageContext)
+    except (msgspec.ValidationError, msgspec.DecodeError) as exc:
+        raise ValidationError.single("page_context", "VALIDATION_ERROR", str(exc)) from None
+
+
+async def _read_message_input(request: Request[Any, Any, Any]) -> MessageInput:
     content_type = request.headers.get("content-type", "")
     if content_type.startswith("application/json"):
         try:
             data = msgspec.json.decode(await request.body(), type=MessageJSON)
         except msgspec.ValidationError as exc:
             raise ValidationError.single(None, "VALIDATION_ERROR", str(exc)) from None
-        return data.content, data.model, data.permission_mode, []
+        return MessageInput(data.content, data.model, data.permission_mode, data.page_context, [])
     form = await request.form()
     content = form.get("content") or ""
     model = form.get("model") or None
@@ -157,7 +179,8 @@ async def _read_message_input(
                 uploads.append(service.Upload(filename=item.filename or "file", content=await item.read()))
     if not isinstance(content, str) or (model is not None and not isinstance(model, str)):
         raise ValidationError.single("content", "VALIDATION_ERROR", "content and model must be text fields")
-    return content, model, permission_mode, uploads
+    page_context = _page_context_field(form.get("page_context"))
+    return MessageInput(content, model, permission_mode, page_context, uploads)
 
 
 def _principal(user: CurrentUser) -> Principal:
@@ -381,17 +404,21 @@ class AIController(Controller):
         conversation_id: uuid.UUID,
         request: Request[Any, Any, Any],
     ) -> PostMessageResponse:
-        """Send a request to the agent: JSON {content, model?, permission_mode?} or multipart with `content`,
-        `model?`, `permission_mode?`, `files`. Then follow `run.stream_url` (Server-Sent Events) or poll `GET /ai/runs/{id}`."""
-        content, model, permission_mode, uploads = await _read_message_input(request)
+        """Send a request to the agent: JSON {content, model?, permission_mode?, page_context?} or multipart
+        with `content`, `model?`, `permission_mode?`, `page_context?` (JSON text), `files`.
+        `page_context` = {kind, lesson_id?} names the page the request comes from; kind `lesson_player`
+        switches the agent to tutor mode (no answers to the lesson's test questions).
+        Then follow `run.stream_url` (Server-Sent Events) or poll `GET /ai/runs/{id}`."""
+        data = await _read_message_input(request)
         message, run, attachments = await service.post_message(
             db_session,
             current_user,
             conversation_id,
-            content=content,
-            uploads=uploads,
-            model_id=model,
-            permission_mode=permission_mode,
+            content=data.content,
+            uploads=data.uploads,
+            model_id=data.model,
+            permission_mode=data.permission_mode,
+            page_context=data.page_context,
         )
         await db_session.commit()
         bus = get_event_bus()

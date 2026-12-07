@@ -32,7 +32,7 @@ from app.db.base import (
 from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun, Organization, User
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
-from app.domains.ai import modes
+from app.domains.ai import modes, tutor
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
@@ -78,6 +78,7 @@ class Snapshot:
     model_id: str
     conversation_id: uuid.UUID
     permission_mode: AIPermissionMode
+    tutor: bool
     principal: Principal | None
     user_name: str
     org_name: str
@@ -364,6 +365,7 @@ class RunExecutor:
                 model_id=run.model or (conversation.model if conversation else ""),
                 conversation_id=run.conversation_id,
                 permission_mode=conversation.permission_mode if conversation else AIPermissionMode.default,
+                tutor=tutor.is_active(run.page_context),
                 principal=principal,
                 user_name=user.full_name if user else "",
                 org_name=org_name or "",
@@ -479,7 +481,11 @@ class RunExecutor:
                         return
                     continue
                 prepared: journal.Prepared | None = None
-                if modes.operation(call) is not None:
+                operation = modes.operation(call)
+                if state.tutor and operation is not None and tutor.is_forbidden(*operation):
+                    await self._save_tool_result(call, await self._blocked_in_lesson(call, *operation))
+                    continue
+                if operation is not None:
                     prepared = await self._prepare(state, call)
                     verdict = modes.gate(state.permission_mode, prepared)
                     if verdict == modes.Gate.block:
@@ -563,6 +569,13 @@ class RunExecutor:
             json.dumps(payload, ensure_ascii=False),
             True,
             finished={"description": prepared.description, "blocked": True},
+        )
+
+    async def _blocked_in_lesson(self, call: dict[str, Any], method: str, path: str) -> ToolOutcome:
+        description = "Не отвечает на вопросы теста за пользователя"
+        await self._started(call, description, method=method, path=path)
+        return ToolOutcome(
+            tutor.blocked_result(), True, finished={"description": description, "blocked": True}
         )
 
     async def _present_plan(self, state: Snapshot, call: dict[str, Any]) -> bool:
@@ -786,10 +799,10 @@ class RunExecutor:
         result = await self.deps.gateway.request(
             state.principal, method, path, query=query, body=body, request_id=request_id
         )
-        return self._api_outcome(prepared, result, _intent(args), limit)
+        return self._api_outcome(prepared, result, _intent(args), limit, redact=state.tutor)
 
     def _api_outcome(
-        self, prepared: journal.Prepared, result: ApiResult, intent: str | None, limit: int
+        self, prepared: journal.Prepared, result: ApiResult, intent: str | None, limit: int, *, redact: bool
     ) -> ToolOutcome:
         finished: dict[str, Any] = {
             "description": prepared.description,
@@ -818,7 +831,8 @@ class RunExecutor:
                 "parent_type": out.parent_type,
                 "parent_id": out.parent_id,
             }
-        text = truncate_json({"status": result.status, "body": result.body}, limit)
+        body = tutor.redact(result.body) if redact else result.body
+        text = truncate_json({"status": result.status, "body": body}, limit)
         return ToolOutcome(text, not result.ok, action, finished)
 
     def _attachment(self, state: Snapshot, raw_id: Any) -> AIAttachment:
@@ -887,7 +901,7 @@ class RunExecutor:
             request_id=request_id,
         )
         prepared.body = {"attachment_id": str(attachment.id), "filename": attachment.filename}
-        return self._api_outcome(prepared, result, None, limit)
+        return self._api_outcome(prepared, result, None, limit, redact=state.tutor)
 
     # ------------------------------------------------------------- prompt assembly
 
@@ -909,6 +923,7 @@ class RunExecutor:
             catalog=self.deps.gateway.catalog_text(),
             attachments=listing,
             permission_mode=state.permission_mode,
+            tutor=state.tutor,
         )
         latest_user = next((m for m in reversed(state.messages) if m.role == AIMessageRole.user), None)
         rendered: list[tuple[AIMessage, dict[str, Any], int]] = []

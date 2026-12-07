@@ -723,6 +723,7 @@ class AIRun(UUIDPk, CreatedAt, Base):
         str_enum(AIRunStatus, "ai_run_status"), default=AIRunStatus.queued
     )
     pending_action: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    page_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     steps: Mapped[int] = mapped_column(Integer, default=0)
     tool_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
