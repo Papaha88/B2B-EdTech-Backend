@@ -141,6 +141,8 @@ class Settings(BaseSettings):
     ai_pii_map_ttl_days: int = 30
     ai_pii_ner_processes: int = 1
     ai_pii_ner_timeout_seconds: float = 5.0
+    # first model load in a cold (or CPU-starved) worker process; not counted against request timeouts
+    ai_pii_ner_load_timeout_seconds: float = 60.0
     ai_pii_detection_cache_ttl_seconds: int = 7 * 24 * 3600
 
     # Knowledge index (RAG): lesson chunks in PostgreSQL (pgvector + full-text search).

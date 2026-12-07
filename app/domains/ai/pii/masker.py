@@ -26,6 +26,9 @@ PII_FIELDS = frozenset({*NAME_FIELDS, *PERSON_FIELDS, *CONTACT_FIELDS})
 MIN_TEXT_CHARS = 3
 _LOOSE_FIELD = re.compile(rf'"({"|".join(sorted(PII_FIELDS))})"\s*:\s*"((?:[^"\\]|\\.){{1,320}})"')
 _RANKS = {"known": 0, "directory": 1, "pattern": 2, "ner": 3}
+# Outputs of these tools are public web pages and the platform's own API schemas: names in them are not the
+# company's personal data, so the costly NER pass is skipped (employees, known values and formats still apply).
+NO_NER_TOOLS = frozenset({"web_search", "read_url", "describe_api_operation"})
 
 type TextHook = Callable[[str, bool], str]
 
@@ -36,6 +39,20 @@ class _Candidate:
     end: int
     rank: int
     resolve: Callable[[], str]
+
+
+def _tool_names(messages: list[Message]) -> dict[str, str]:
+    """tool_call_id -> tool name, from the assistant messages that requested the calls."""
+    names: dict[str, str] = {}
+    for message in messages:
+        calls = message.get("tool_calls")
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(call, dict) and isinstance(function, dict):
+                call_id, name = call.get("id"), function.get("name")
+                if isinstance(call_id, str) and isinstance(name, str):
+                    names[call_id] = name
+    return names
 
 
 def _is_pii_record(record: dict[str, JsonValue]) -> bool:
@@ -127,12 +144,18 @@ class PiiMasker:
             return hook(text, True)
         return json.dumps(self._walk_json(parsed, hook, register), ensure_ascii=False)
 
-    def _walk_message(self, message: Message, hook: TextHook, register: bool) -> Message:
+    def _walk_message(
+        self, message: Message, hook: TextHook, register: bool, tool_names: dict[str, str]
+    ) -> Message:
         role = message.get("role")
         out = dict(message)
         content = message.get("content")
         if role == "tool" and isinstance(content, str):
-            out["content"] = self._json_text(content, hook, register)
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str) and tool_names.get(call_id) in NO_NER_TOOLS:
+                out["content"] = self._json_text(content, lambda text, _: hook(text, False), register)
+            else:
+                out["content"] = self._json_text(content, hook, register)
         elif isinstance(content, str):
             out["content"] = hook(content, role != "system")
         elif isinstance(content, list):
@@ -251,8 +274,9 @@ class PiiMasker:
             collected.append((text, use_ner and self._worth_masking(text)))
             return text
 
+        tool_names = _tool_names(messages)
         for message in messages:
-            self._walk_message(message, collect, register=True)
+            self._walk_message(message, collect, register=True, tool_names=tool_names)
         ner_texts = [text for text, use_ner in collected if use_ner]
         detected = iter(await self._people(ner_texts))
         people = [next(detected) if use_ner else [] for _, use_ner in collected]
@@ -267,7 +291,9 @@ class PiiMasker:
         def apply(text: str, use_ner: bool) -> str:
             return next(masked)
 
-        return [self._walk_message(message, apply, register=False) for message in messages]
+        return [
+            self._walk_message(message, apply, register=False, tool_names=tool_names) for message in messages
+        ]
 
     def mask_outbound(self, text: str) -> str:
         """Text the model wrote for an external service (web search, URL): known values and formats only."""

@@ -1,4 +1,5 @@
-"""API process lifespan of the NER pool: the model is loaded before traffic arrives and stopped on exit."""
+"""API process lifespan of the NER pool: the model is loaded before the process takes traffic (the pod turns
+ready only after it), so the first requests do not wait for it. A failed load is only logged."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
