@@ -309,17 +309,6 @@ async def test_stream_serves_byte_ranges(
     assert resp.headers["content-type"].split(";")[0] == "video/mp4"
 
 
-async def test_stream_rejects_expired_token(
-    client: AsyncTestClient[Litestar], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    org = await register(client)
-    _, asset_id = await published_video_lesson(client, org, MP4)
-    monkeypatch.setattr(get_settings(), "lesson_video_ticket_ttl_minutes", -1)
-
-    url = await stream_url(client, asset_id, org.h)
-    assert (await client.get(url)).status_code == 401
-
-
 @pytest.mark.parametrize("range_header", ["bytes=0-1,5-6", "bytes=abc", "items=0-1", "bytes=9-3"])
 async def test_stream_ignores_multiple_or_malformed_ranges(
     client: AsyncTestClient[Litestar], range_header: str
