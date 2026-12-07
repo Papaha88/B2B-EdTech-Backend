@@ -10,14 +10,17 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+from clickhouse_connect.driver.asyncclient import AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.events import envelope
+from app.db import clickhouse
 from app.db.base import EmailStatus, OutboxStatus, utcnow
 from app.db.models import AccountErasure, EmailTask, Notification, OutboxEvent
+from app.domains.analytics.clickhouse_schema import ensure_schema
 from app.domains.assignments.service import expire_overdue
 from app.domains.calendar import mail as calendar_mail
 from app.domains.notifications.email import build_message, send_message
@@ -265,40 +268,16 @@ def _analytics_user_references(row: list[Any]) -> set[uuid.UUID]:
     return references
 
 
-async def analytics_consumer_loop(sessionmaker: SessionMaker, settings: Settings, stop: asyncio.Event) -> None:
-    import clickhouse_connect
-
-    client: Any = None
+async def analytics_consumer_loop(
+    sessionmaker: SessionMaker, settings: Settings, stop: asyncio.Event
+) -> None:
+    client: AsyncClient | None = None
     db = settings.clickhouse_database
 
     async def ensure_client() -> None:
         nonlocal client
-        client = await clickhouse_connect.get_async_client(
-            host=settings.clickhouse_host,
-            port=settings.clickhouse_port,
-            username=settings.clickhouse_user,
-            password=settings.clickhouse_password,
-        )
-        await client.command(f"CREATE DATABASE IF NOT EXISTS {db}")
-        await client.command(
-            f"""
-            CREATE TABLE IF NOT EXISTS {db}.events (
-                event_id UUID,
-                event_type LowCardinality(String),
-                event_version UInt8,
-                occurred_at DateTime64(3, 'UTC'),
-                actor_id Nullable(UUID),
-                organization_id Nullable(UUID),
-                workspace_id Nullable(UUID),
-                department_id Nullable(UUID),
-                aggregate_type LowCardinality(String),
-                aggregate_id UUID,
-                payload String
-            ) ENGINE = ReplacingMergeTree()
-            PARTITION BY toYYYYMM(occurred_at)
-            ORDER BY event_id
-            """
-        )
+        client = await clickhouse.connect(settings)
+        await ensure_schema(client, db)
 
     async def handle(envelopes: list[dict[str, Any]]) -> None:
         rows = [r for r in (clickhouse_row(e) for e in envelopes) if r is not None]
@@ -313,6 +292,8 @@ async def analytics_consumer_loop(sessionmaker: SessionMaker, settings: Settings
                 )
             )
             retained = [row for row, ids in zip(rows, references, strict=True) if ids.isdisjoint(erased)]
+            if client is None:
+                raise RuntimeError("ClickHouse client is not connected")
             for start in range(0, len(retained), settings.clickhouse_batch_size):
                 try:
                     await client.insert(

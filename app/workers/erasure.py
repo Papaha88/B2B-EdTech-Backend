@@ -6,16 +6,16 @@ from pathlib import Path
 from sqlalchemy import select
 
 from app.config import Settings
+from app.db import clickhouse
 from app.db.base import utcnow
 from app.db.models import AccountErasure
 from app.domains.ai.attachments import remove
 from app.domains.ai.stream import RedisEventBus
+from app.domains.analytics.clickhouse_schema import anonymize_user
 from app.workers.loops import SessionMaker, _forever
 
 
 async def account_erasure_loop(sessionmaker: SessionMaker, settings: Settings, stop: asyncio.Event) -> None:
-    import clickhouse_connect
-
     cache = RedisEventBus(settings.redis_url) if settings.redis_url else None
 
     async def step() -> float:
@@ -36,12 +36,7 @@ async def account_erasure_loop(sessionmaker: SessionMaker, settings: Settings, s
                 for run_id in task.run_ids:
                     await cache.erase(run_id)
 
-            client = await clickhouse_connect.get_async_client(
-                host=settings.clickhouse_host,
-                port=settings.clickhouse_port,
-                username=settings.clickhouse_user,
-                password=settings.clickhouse_password,
-            )
+            client = await clickhouse.connect(settings)
             try:
                 table = f"{settings.clickhouse_database}.events"
                 if await client.command(f"EXISTS TABLE {table}"):
@@ -52,6 +47,7 @@ async def account_erasure_loop(sessionmaker: SessionMaker, settings: Settings, s
                         parameters={"user_id": str(task.id)},
                         settings={"mutations_sync": 2},
                     )
+                await anonymize_user(client, settings.clickhouse_database, task.id)
             finally:
                 await client.close()
 

@@ -31,6 +31,8 @@ from app.core.permissions import CurrentUser
 from app.db.session import get_engine
 from app.domains.access.controller import AccessController
 from app.domains.ai.controller import AIController, AIStreamController
+from app.domains.analytics.ai_controller import AIAnalyticsController
+from app.domains.analytics.ai_store import close_clickhouse
 from app.domains.analytics.controller import AnalyticsController, DashboardController, GamificationController
 from app.domains.assignments.controller import AssignmentController, AttemptController
 from app.domains.assistant.controller import (
@@ -128,6 +130,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
             DashboardController,
             AnalyticsController,
             GamificationController,
+            AIAnalyticsController,
             NotificationTemplateController,
             NotificationController,
             AuditController,
@@ -164,6 +167,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
 
     return Litestar(
         lifespan=[partial(transcription_lifespan, transcription)] if transcription else [],
+        on_shutdown=[close_clickhouse],
         route_handlers=[api, *build_static_handlers(settings)],
         plugins=[SQLAlchemyPlugin(config=db_config)],
         dependencies={"current_user": Provide(provide_current_user, sync_to_thread=False)},

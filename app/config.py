@@ -117,6 +117,7 @@ class Settings(BaseSettings):
     ai_chat_log_retention_days: int = 90
     # Tariff quotas are counted per day; the day starts at midnight UTC+offset (3 = Moscow).
     ai_quota_utc_offset_hours: int = 3
+    ai_response_sla_ms: int = 7000
     # AES-256 key (32 bytes, base64) for API keys of custom AI providers; required in production.
     ai_secrets_key: str = ""
     # Local development only: allow http:// and private addresses for custom AI endpoints.

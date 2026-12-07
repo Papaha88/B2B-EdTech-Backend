@@ -5,7 +5,7 @@ provider and quota -> scenario with access-filtered context -> model -> checks a
 persistence and reply.
 """
 
-import time
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -21,7 +21,14 @@ from app.core.permissions import CurrentUser
 from app.db.base import utcnow
 from app.db.models import AIChatMessage, AIChatThread
 from app.domains.ai.llm import LLMClient
+from app.domains.ai.request_events import (
+    RequestOutcome,
+    emit_request_finished,
+    outcome_from_trace,
+    record_detached,
+)
 from app.domains.ai.service import AINotConfiguredError
+from app.domains.ai.telemetry import RequestTrace, TracingLLMClient, request_error_kind
 from app.domains.assistant import guard, logs, providers, quota
 from app.domains.assistant.scenarios import (
     ACTION_TYPES,
@@ -221,10 +228,11 @@ async def send_message(
     if on_default and not settings.ai_api_key:
         raise AINotConfiguredError("Set AI_API_KEY to enable the AI assistant")
 
+    trace = RequestTrace()
     ctx = ChatContext(
         session=session,
         user=user,
-        llm=provider.llm,
+        llm=TracingLLMClient(provider.llm, trace),
         settings=settings,
         model=provider.model,
         message=request.message,
@@ -236,7 +244,6 @@ async def send_message(
         provider_type=provider.provider_type,
         kb_document_id=request.kb_document_id,
     )
-    started = time.monotonic()
     blocked = guard.check_request(request.message) if request.action_type in GUARDED_ACTIONS else None
     current_quota: dict[str, Any] | None = None
     reserved = False
@@ -260,11 +267,45 @@ async def send_message(
                 if reply.suggestion
                 else "system"
             )
-        latency_ms = int((time.monotonic() - started) * 1000)
+        latency_ms = trace.elapsed_ms()
         answer = await _persist(
             session, user, thread, request, reply, ctx, latency_ms, provider.provider_type
         )
-    except BaseException:
+        emit_request_finished(
+            session,
+            _chat_outcome(
+                trace,
+                request,
+                ctx,
+                conversation_id=thread.id,
+                status="refused" if reply.origin == "refused" else "ok",
+                latency_ms=latency_ms,
+                message_id=answer.id,
+                is_from_kb=reply.is_from_knowledge_base,
+                origin=reply.origin,
+            ),
+            organization_id=user.organization_id,
+            user_id=user.id,
+        )
+    except BaseException as exc:
+        if not isinstance(exc, ValidationError):
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            error_kind = None if cancelled else request_error_kind(exc)
+            if error_kind == "timeout":
+                trace.mark_timeout()
+            await record_detached(
+                sessionmaker,
+                _chat_outcome(
+                    trace,
+                    request,
+                    ctx,
+                    conversation_id=request.thread_id,
+                    status="cancelled" if cancelled else "timeout" if error_kind == "timeout" else "error",
+                    error_kind=error_kind,
+                ),
+                organization_id=user.organization_id,
+                user_id=user.id,
+            )
         if reserved:  # errors, timeouts and rejected requests are not charged
             await quota.refund(sessionmaker, user, provider.limit)
         raise
@@ -278,6 +319,36 @@ async def send_message(
         reply=reply,
         provider_type=provider.provider_type,
         quota=current_quota if on_default else None,
+    )
+
+
+def _chat_outcome(
+    trace: RequestTrace,
+    request: ChatRequest,
+    ctx: ChatContext,
+    *,
+    conversation_id: uuid.UUID | None,
+    status: str,
+    error_kind: str | None = None,
+    latency_ms: int | None = None,
+    message_id: uuid.UUID | None = None,
+    is_from_kb: bool | None = None,
+    origin: str | None = None,
+) -> RequestOutcome:
+    return outcome_from_trace(
+        trace,
+        latency_ms=latency_ms,
+        request_id=message_id,
+        surface="kb_edit" if request.action_type == "kb_edit" else "chat",
+        action_type=request.action_type,
+        conversation_id=conversation_id,
+        provider_type=ctx.provider_type,
+        model=ctx.model.id,
+        status=status,
+        error_kind=error_kind,
+        message_id=message_id,
+        is_from_kb=is_from_kb,
+        origin=origin,
     )
 
 

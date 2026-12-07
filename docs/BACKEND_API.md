@@ -150,6 +150,16 @@ CREATE TABLE IF NOT EXISTS edtech_analytics.events (
 
 Это append-only read model для аналитики/BI. **Важно:** HTTP-эндпоинты аналитики сейчас считают всё по PostgreSQL (source of truth); ClickHouse только накапливает поток событий (в ответах аналитики есть поле `eventual_consistency_note`). При переписывании можно перевести тяжёлые агрегаты на ClickHouse, но контракт ответов должен остаться прежним.
 
+**Аналитика ИИ** (исключение из правила выше: считается в ClickHouse). DDL — `app/domains/analytics/clickhouse_schema.py` (`ensure_schema`, вызывается консьюмером и API при первом подключении). Поверх `events` materialized views строят типизированные таблицы:
+
+| Таблица | Источник | Ключ / движок |
+|---|---|---|
+| `ai_requests` | `ai.request_finished`, одна строка на запрос | `ReplacingMergeTree`, `ORDER BY (organization_id, toDate(occurred_at), event_id)` |
+| `ai_llm_calls` | `ai.request_finished`, `ARRAY JOIN payload.calls` — строка на вызов модели | то же + `call_index` |
+| `ai_feedback` | `ai.feedback_submitted`, последняя оценка сообщения | `ReplacingMergeTree(occurred_at)`, `ORDER BY (organization_id, message_id)` |
+
+Запросы читают с `FINAL` (доставка at-least-once). TTL нет — история KPI не удаляется, в отличие от `ai_chat_logs`. Тексты промптов и ответов в ClickHouse не попадают. При удалении аккаунта в этих таблицах `user_id` обнуляется (`ALTER … UPDATE`), счётчики сохраняются; сырые `events` удаляются как раньше.
+
 ### 4.6. Redis
 
 Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL`, зависимость `redis>=5`) и предназначен для **rate limiting и кэша**. В текущем коде клиент Redis фактически не подключён: rate limit Litestar работает на in-memory store (лимит считается отдельно в каждом процессе/реплике). **При переписывании:** использовать Redis как store для `RateLimitConfig` Litestar (общий лимит на все реплики) и, при необходимости, как кэш (например, дерево департаментов, лидерборд, справочник планов).
@@ -701,6 +711,24 @@ admin — все сотрудники организации (опциональ
 **`GET /analytics/departments/{department_id}`** (admin или `analytics:read:department`) → `{department_id, name, status, <метрики поддерева>, children: [{department_id, name, status, <метрики поддерева ребёнка>}], eventual_consistency_note}`.
 
 **`GET /analytics/employees/export`** (admin) → `text/csv`, `Content-Disposition: attachment; filename=employees-report.csv`. Колонки: `employee_id, employee_name, department_path, assignment_status, progress_percent, score_percent`. Строка на каждое назначение (последняя попытка), сотрудники без назначений тоже попадают одной строкой. Аудит `data.exported`.
+
+### 7.14a. Аналитика ИИ (admin, своя организация, ClickHouse)
+
+Префикс `/ai/analytics`. Общие параметры: `date_from`, `date_to` (даты включительно в сутках `AI_QUOTA_UTC_OFFSET_HOURS`; по умолчанию последние 30 дней, максимум 366; `date_from > date_to` → 422), `surface` (`chat` | `kb_edit` | `agent`). ClickHouse недоступен → 503 `ANALYTICS_UNAVAILABLE`, остальное API работает.
+
+| Роут | Ответ |
+|---|---|
+| `GET /summary` | `requests`, `model_requests`, `active_users`, `succeeded/refused/failed/timed_out/cancelled/awaiting_input`, `error_rate`, `latency_ms{avg,p50,p95,max}`, `ttft_ms{avg,p50,p95}`, `sla_threshold_ms` (`AI_RESPONSE_SLA_MS`, 7000), `within_sla_rate`, токены, `kb_answer_rate`, `feedback{positive,negative,rated,positive_rate}`, `note` |
+| `GET /timeseries?granularity=day\|hour` | `points[{bucket, requests, active_users, failed, latency_p95_ms, prompt_tokens, completion_tokens}]`, пустые бакеты заполнены нулями |
+| `GET /models` | по модели: `requests, llm_calls, tokens, latency_p50_ms, latency_p95_ms, ttft_p50_ms, error_rate` (доля вызовов со `status=error`; вызов, прерванный таймаутом запроса, записывается как `error/timeout` и учитывается, отменённый пользователем — нет) |
+| `GET /scenarios` | по `surface`/`action_type`: запросы, люди, p50/p95, доля ошибок, токены |
+| `GET /users?limit` | топ пользователей (имя и email из PostgreSQL) |
+| `GET /failures?limit&cursor` | ошибки/таймауты/отмены, новые сверху, с `calls[]` по каждому вызову; keyset-курсор |
+| `GET /export` | `text/csv` — строка на запрос; аудит `data.exported` |
+
+Время ответа и SLA считаются по успешным запросам, дошедшим до модели (`status=ok`, `llm_calls>0`); отказы guard без вызова модели идут отдельным счётчиком.
+
+**Событие `ai.request_finished`** — одно на запрос чата/`kb_edit` и на сегмент выполнения агента (до завершения, ошибки, отмены или ожидания пользователя). Payload: `request_id, surface, action_type, conversation_id, message_id, run_id, provider_type, model, status (ok|refused|error|timeout|cancelled|awaiting_input), error_kind, latency_ms, ttft_ms, queue_wait_ms, llm_calls, tool_calls, prompt_tokens, completion_tokens, is_from_kb, origin, calls[]`. Неуспешный запрос чата пишет событие в отдельной транзакции (основная откатывается). Время меряет `TracingLLMClient` (`app/domains/ai/telemetry.py`): задержка и время до первого фрагмента стрима каждого вызова. Прогрев воркера в метрики не попадает.
 
 ### 7.15. Лидерборд, достижения, подписка
 

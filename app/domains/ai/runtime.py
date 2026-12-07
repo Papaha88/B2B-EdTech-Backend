@@ -10,7 +10,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import msgspec
@@ -34,8 +34,10 @@ from app.domains.ai import modes
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
 from app.domains.ai.prompts import build_system_prompt
+from app.domains.ai.run_telemetry import record_segment, segment_queue_wait_ms
 from app.domains.ai.schemas import QuestionForm, message_view, run_view, to_builtins
 from app.domains.ai.stream import RunEventBus, publish_safely
+from app.domains.ai.telemetry import RequestTrace, TracingLLMClient
 from app.domains.ai.tools import (
     METHODS,
     ApiGateway,
@@ -307,9 +309,11 @@ class DeltaForwarder:
 
 class RunExecutor:
     def __init__(self, deps: AgentDeps, run_id: uuid.UUID) -> None:
-        self.deps = deps
+        self.trace = RequestTrace()
+        self.deps = replace(deps, llm=TracingLLMClient(deps.llm, self.trace))
         self.run_id = run_id
         self.settings = deps.settings
+        self.queue_wait_ms: int | None = None
 
     async def _emit(self, event: str, data: dict[str, Any]) -> None:
         await publish_safely(self.deps.bus, self.run_id, event, data)
@@ -368,6 +372,7 @@ class RunExecutor:
             async with self.deps.sessionmaker() as session:
                 run = await session.get(AIRun, self.run_id)
                 if run is not None:
+                    self.queue_wait_ms = segment_queue_wait_ms(run)
                     await publish_run(self.deps.bus, run, "run_status")
             await self._loop()
         except _Stopped:
@@ -382,6 +387,9 @@ class RunExecutor:
         except Exception as exc:
             logger.exception("AI run %s crashed", self.run_id)
             await self._fail(f"Internal error: {type(exc).__name__}: {exc}", "Внутренняя ошибка агента.")
+        await record_segment(
+            self.deps.sessionmaker, self.run_id, self.trace, queue_wait_ms=self.queue_wait_ms
+        )
 
     async def _fail(self, error: str, visible: str | None = None) -> None:
         added: list[AIMessage] = []

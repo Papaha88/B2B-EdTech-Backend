@@ -297,6 +297,7 @@ async def decide(
         "comment": comment,
     }
     run.status = AIRunStatus.queued
+    run.queued_at = utcnow()
     return run, None
 
 
@@ -342,6 +343,7 @@ async def _decide_plan(
     )
     run.pending_action = None
     run.status = AIRunStatus.queued
+    run.queued_at = utcnow()
     run.tool_calls_count += 1
     return message
 
@@ -380,6 +382,7 @@ async def answer_question(
     )
     run.pending_action = None
     run.status = AIRunStatus.queued
+    run.queued_at = utcnow()
     run.tool_calls_count += 1
     return run, message
 
