@@ -15,6 +15,7 @@ from app.db.base import AIRunStatus, utcnow
 from app.db.models import AIRun
 from app.domains.ai.catalog import get_catalog
 from app.domains.ai.llm import LLMEmptyResponseError, OpenAICompatibleClient
+from app.domains.ai.pii.guard import pii_exempt
 from app.domains.ai.runtime import AgentDeps, execute_run, fail_run, publish_messages, publish_run
 from app.domains.ai.stream import get_event_bus
 from app.domains.ai.tools import ApiGateway
@@ -99,11 +100,12 @@ async def warm_up(deps: AgentDeps) -> bool:
     try:
         await asyncio.to_thread(deps.gateway.catalog_text)
         model = get_catalog().get(None)
-        await deps.llm.complete(
-            model=msgspec.structs.replace(model, max_output_tokens=WARMUP_MAX_TOKENS, stream_usage=False),
-            messages=[{"role": "user", "content": "ping"}],
-            tools=[],
-        )
+        with pii_exempt():
+            await deps.llm.complete(
+                model=msgspec.structs.replace(model, max_output_tokens=WARMUP_MAX_TOKENS, stream_usage=False),
+                messages=[{"role": "user", "content": "ping"}],
+                tools=[],
+            )
     except LLMEmptyResponseError:
         pass
     except asyncio.CancelledError:

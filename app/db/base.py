@@ -187,6 +187,11 @@ class AIAttachmentKind(enum.StrEnum):
     document = "document"
 
 
+class AIPiiScopeType(enum.StrEnum):
+    agent_conversation = "agent_conversation"
+    assistant_thread = "assistant_thread"
+
+
 class CalendarEventType(enum.StrEnum):
     internal_meeting = "internal_meeting"
     study_slot = "study_slot"

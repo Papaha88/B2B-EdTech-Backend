@@ -27,6 +27,7 @@ from app.db.base import (
     AIAttachmentKind,
     AIMessageRole,
     AIPermissionMode,
+    AIPiiScopeType,
     AIRunStatus,
     AssignmentStatus,
     AttemptStatus,
@@ -1015,6 +1016,25 @@ class AIUsageDaily(UUIDPk, Timestamps, Base):
     subject_id: Mapped[uuid.UUID] = mapped_column()
     day: Mapped[date] = mapped_column(Date)
     requests: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AIPiiMap(UUIDPk, Timestamps, Base):
+    """Encrypted label <-> value map of one AI dialog: the provider sees labels, users see values.
+
+    A cache of consistent numbering, not the source of truth (messages keep real values): a lost, expired
+    or undecryptable map only starts a new numbering.
+    """
+
+    __tablename__ = "ai_pii_maps"
+    __table_args__ = (UniqueConstraint("scope_type", "scope_id"),)
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    scope_type: Mapped[AIPiiScopeType] = mapped_column(str_enum(AIPiiScopeType, "ai_pii_scope_type"))
+    scope_id: Mapped[uuid.UUID]
+    mapping_enc: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
 
 
 class AIChatLog(UUIDPk, CreatedAt, Base):

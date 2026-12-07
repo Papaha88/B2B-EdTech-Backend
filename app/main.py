@@ -31,6 +31,7 @@ from app.core.permissions import CurrentUser
 from app.db.session import get_engine
 from app.domains.access.controller import AccessController
 from app.domains.ai.controller import AIController, AIStreamController
+from app.domains.ai.pii.lifespan import ner_lifespan
 from app.domains.analytics.ai_controller import AIAnalyticsController
 from app.domains.analytics.ai_store import close_clickhouse
 from app.domains.analytics.controller import AnalyticsController, DashboardController, GamificationController
@@ -166,7 +167,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
     )
 
     return Litestar(
-        lifespan=[partial(transcription_lifespan, transcription)] if transcription else [],
+        lifespan=[*([partial(transcription_lifespan, transcription)] if transcription else []), ner_lifespan],
         on_shutdown=[close_clickhouse],
         route_handlers=[api, *build_static_handlers(settings)],
         plugins=[SQLAlchemyPlugin(config=db_config)],

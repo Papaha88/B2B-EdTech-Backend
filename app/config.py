@@ -132,6 +132,18 @@ class Settings(BaseSettings):
     ai_secrets_key: str = ""
     # Local development only: allow http:// and private addresses for custom AI endpoints.
     ai_custom_provider_allow_insecure: bool = False
+    # Personal data is replaced with labels before any text reaches an AI provider (fail-closed).
+    # off: only for synthetic data, forbidden in production.
+    ai_pii_mode: Literal["mask", "off"] = "mask"
+    # AES-256 key (32 bytes, base64) for label maps of AI dialogs; without it in production
+    # every AI request is blocked (fail-closed).
+    ai_pii_key: str = ""
+    ai_pii_map_ttl_days: int = 30
+    ai_pii_ner_processes: int = 1
+    ai_pii_ner_timeout_seconds: float = 5.0
+    # first model load in a cold (or CPU-starved) worker process; not counted against request timeouts
+    ai_pii_ner_load_timeout_seconds: float = 60.0
+    ai_pii_detection_cache_ttl_seconds: int = 7 * 24 * 3600
 
     # Knowledge index (RAG): lesson chunks in PostgreSQL (pgvector + full-text search).
     # Empty AI_EMBEDDING_MODEL -> full-text search only (no calls to the embeddings API).
@@ -232,6 +244,8 @@ class Settings(BaseSettings):
             self.jwt_secret in _INSECURE_SECRETS or len(self.jwt_secret) < 32
         ):
             raise ValueError("JWT_SECRET must be a random string of at least 32 chars in production")
+        if self.environment == "production" and self.ai_pii_mode != "mask":
+            raise ValueError("AI_PII_MODE=off is allowed only with synthetic data, never in production")
         return self
 
     @property

@@ -18,9 +18,12 @@ from app.config import Settings
 from app.core.errors import NotFoundError, ValidationError
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser
-from app.db.base import utcnow
+from app.db.base import AIPiiScopeType, utcnow
 from app.db.models import AIChatMessage, AIChatThread
 from app.domains.ai.llm import LLMClient
+from app.domains.ai.pii.client import MaskingLLMClient
+from app.domains.ai.pii.session import PiiSession
+from app.domains.ai.pii.types import PiiScope
 from app.domains.ai.request_events import (
     RequestOutcome,
     emit_request_finished,
@@ -229,10 +232,15 @@ async def send_message(
         raise AINotConfiguredError("Set AI_API_KEY to enable the AI assistant")
 
     trace = RequestTrace()
+    pii = PiiSession(
+        PiiScope(AIPiiScopeType.assistant_thread, thread.id, user.organization_id, user.id),
+        sessionmaker,
+        settings,
+    )
     ctx = ChatContext(
         session=session,
         user=user,
-        llm=TracingLLMClient(provider.llm, trace),
+        llm=MaskingLLMClient(TracingLLMClient(provider.llm, trace), pii),
         settings=settings,
         model=provider.model,
         message=request.message,
