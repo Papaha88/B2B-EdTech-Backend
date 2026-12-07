@@ -17,6 +17,7 @@ os.environ.setdefault("AI_API_KEY", "test-key")
 os.environ.setdefault("AI_ATTACHMENT_STORAGE_PATH", "/tmp/ai-attachments")
 os.environ.setdefault("AI_EMBEDDING_MODEL", "")  # tests never call a real embeddings API
 os.environ.setdefault("LESSON_DOCUMENT_STORAGE_PATH", "/tmp/lesson-documents")
+os.environ.setdefault("LESSON_VIDEO_STORAGE_PATH", "/tmp/lesson-videos")
 os.environ.setdefault("KB_FILE_STORAGE_PATH", "/tmp/kb-files")
 # tests talk to a fake Google (httpx.MockTransport), never to the real one
 os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client.apps.googleusercontent.com")
