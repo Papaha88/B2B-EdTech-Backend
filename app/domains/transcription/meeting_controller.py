@@ -1,5 +1,6 @@
 """Publish a transcript on an internal calendar meeting."""
 
+import json
 import uuid
 
 from litestar import Controller, Request, Response, delete, get, post
@@ -7,11 +8,16 @@ from litestar.datastructures import UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.core.errors import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError
 from app.core.permissions import CurrentUser
 from app.core.schemas import Schema
 from app.db.base import CalendarEventStatus, CalendarEventType
 from app.db.models import CalendarEvent, CalendarEventAttendee, MeetingTranscript
+from app.db.session import get_sessionmaker
+from app.domains.assistant import service as assistant
+from app.domains.assistant.controller import get_assistant_llm
+from app.domains.transcription import meeting_notes
 from app.domains.transcription.config import MIB
 from app.domains.transcription.meeting_jobs import recording_path, remove_recording
 from app.domains.transcription.service import TranscriptionService
@@ -27,6 +33,24 @@ class MeetingTranscriptOut(Schema):
     max_file_size_mb: int | None
     text: str | None = None
     error_code: str | None = None
+
+
+class MeetingNotesIn(Schema):
+    project_id: uuid.UUID
+
+
+class MeetingNotesProject(Schema):
+    id: uuid.UUID
+    name: str
+
+
+class MeetingNotesProjects(Schema):
+    projects: list[MeetingNotesProject]
+    recommended_project_id: str | None
+
+
+class MeetingNotesOut(Schema):
+    document_id: str
 
 
 async def meeting_for(
@@ -88,6 +112,83 @@ def build_meeting_transcript_controller(
     class MeetingTranscriptController(Controller):
         path = "/calendar/events/{event_id:uuid}/transcript"
         tags = ["Calendar"]
+
+        @get("/projects")
+        async def notes_projects(
+            self, db_session: AsyncSession, current_user: CurrentUser, event_id: uuid.UUID
+        ) -> MeetingNotesProjects:
+            await meeting_for(db_session, current_user, event_id)
+            await meeting_notes.ready(db_session, event_id)
+            rows = await meeting_notes.candidates(db_session, current_user)
+            return MeetingNotesProjects(
+                projects=[MeetingNotesProject(id=p.id, name=p.name) for p, _ in rows],
+                recommended_project_id=None,
+            )
+
+        @post("/recommend-project", status_code=200)
+        async def recommend_project(
+            self, db_session: AsyncSession, current_user: CurrentUser, event_id: uuid.UUID, request: Request
+        ) -> MeetingNotesProjects:
+            await meeting_for(db_session, current_user, event_id, write=True)
+            job = await meeting_notes.ready(db_session, event_id)
+            rows = await meeting_notes.candidates(db_session, current_user)
+            result = await assistant.send_message(
+                db_session,
+                get_sessionmaker(),
+                current_user,
+                get_assistant_llm(request.app),
+                get_settings(),
+                assistant.ChatRequest(
+                    message=json.dumps({"event_id": str(event_id)}),
+                    action_type="meeting_project",
+                    thread_id=None,
+                    lesson_id=None,
+                    selected_text=None,
+                    block_type=None,
+                    page_type="calendar",
+                    client_message_id=f"meeting-project:{job.id.hex}",
+                ),
+            )
+            return MeetingNotesProjects(
+                projects=[MeetingNotesProject(id=p.id, name=p.name) for p, _ in rows],
+                recommended_project_id=(result.reply.suggestion or {}).get("project_id"),
+            )
+
+        @post("/notes", status_code=201)
+        async def create_notes(
+            self,
+            db_session: AsyncSession,
+            current_user: CurrentUser,
+            event_id: uuid.UUID,
+            data: MeetingNotesIn,
+            request: Request,
+        ) -> MeetingNotesOut:
+            await meeting_for(db_session, current_user, event_id, write=True)
+            job = await meeting_notes.ready(db_session, event_id)
+            rows = await meeting_notes.candidates(db_session, current_user)
+            if data.project_id not in {p.id for p, _ in rows}:
+                raise ForbiddenError("Нет права добавлять документы в базу знаний этого проекта.")
+            result = await assistant.send_message(
+                db_session,
+                get_sessionmaker(),
+                current_user,
+                get_assistant_llm(request.app),
+                get_settings(),
+                assistant.ChatRequest(
+                    message=json.dumps({"event_id": str(event_id), "project_id": str(data.project_id)}),
+                    action_type="meeting_notes",
+                    thread_id=None,
+                    lesson_id=None,
+                    selected_text=None,
+                    block_type=None,
+                    page_type="calendar",
+                    client_message_id=f"meeting-notes:{uuid.uuid5(job.id, str(data.project_id)).hex}",
+                ),
+            )
+            suggestion = result.reply.suggestion or {}
+            if "document_id" not in suggestion:
+                raise AppError("Не удалось создать конспект.", code="AI_PROVIDER_ERROR", status_code=502)
+            return MeetingNotesOut(document_id=suggestion["document_id"])
 
         @get()
         async def get_transcript(
