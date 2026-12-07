@@ -43,6 +43,26 @@ class ConversationUpdate(Schema):
 class PageContext(Schema):
     kind: Annotated[str, msgspec.Meta(min_length=1, max_length=64)]
     lesson_id: uuid.UUID | None = None
+    project_id: uuid.UUID | None = None
+
+
+class ProjectTaskProposalItem(Schema, kw_only=True):
+    title: Annotated[str, msgspec.Meta(min_length=1, max_length=255)]
+    description: Annotated[str, msgspec.Meta(max_length=10_000)] | None = None
+    acceptance_criteria: Annotated[
+        list[Annotated[str, msgspec.Meta(min_length=1, max_length=1000)]],
+        msgspec.Meta(min_length=1, max_length=20),
+    ]
+    status: Annotated[str, msgspec.Meta(pattern=r"^(backlog|ready|in_progress|in_review|done)$")]
+    due_at: datetime | None = None
+    assignee_ids: Annotated[list[uuid.UUID], msgspec.Meta(max_length=20)] = []
+    depends_on: Annotated[list[int], msgspec.Meta(max_length=50)] = []
+
+
+class ProjectTaskProposal(Schema, kw_only=True):
+    project_id: uuid.UUID
+    tasks: Annotated[list[ProjectTaskProposalItem], msgspec.Meta(min_length=1, max_length=50)]
+    warnings: Annotated[list[Annotated[str, msgspec.Meta(max_length=500)]], msgspec.Meta(max_length=30)] = []
 
 
 class MessageJSON(Schema):

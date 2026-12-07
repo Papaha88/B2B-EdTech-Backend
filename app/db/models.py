@@ -431,7 +431,9 @@ class Asset(UUIDPk, CreatedAt, Base):
 class Project(UUIDPk, Timestamps, Base):
     __tablename__ = "projects"
 
-    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text)
     manager_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
@@ -459,6 +461,7 @@ class ProjectTask(UUIDPk, Timestamps, Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text)
+    acceptance_criteria: Mapped[list[str]] = mapped_column(JSONB, default=list)
     status: Mapped[str] = mapped_column(String(16), default="backlog")
     due_at: Mapped[datetime | None]
 
@@ -469,6 +472,19 @@ class ProjectTaskAssignee(UUIDPk, Base):
 
     task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+
+
+class ProjectTaskDependency(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_task_dependencies"
+    __table_args__ = (
+        UniqueConstraint("task_id", "depends_on_task_id"),
+        CheckConstraint("task_id <> depends_on_task_id", name="not_self"),
+    )
+
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True)
+    depends_on_task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True
+    )
 
 
 class ProjectLearning(UUIDPk, CreatedAt, Base):

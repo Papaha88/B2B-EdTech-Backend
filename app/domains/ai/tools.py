@@ -253,6 +253,62 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "propose_project_tasks",
+            "description": (
+                "Prepare a structured project task plan from a sufficiently clear product idea or requirements. "
+                "This never writes anything: it displays the complete proposal and waits for user approval. "
+                "Use only while the request originates from a project task page. Include clear titles, actionable "
+                "descriptions, testable acceptance criteria, task status, ISO-8601 deadlines only when specified, "
+                "verified project member IDs as suggested assignees, and zero-based dependency indexes. "
+                "Do not add guessed company facts or assign people unless there is evidence in current tasks/roles."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "minLength": 1, "maxLength": 255},
+                                "description": {"type": ["string", "null"], "maxLength": 10000},
+                                "acceptance_criteria": {
+                                    "type": "array",
+                                    "items": {"type": "string", "minLength": 1, "maxLength": 1000},
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["backlog", "ready", "in_progress", "in_review", "done"],
+                                },
+                                "due_at": {"type": ["string", "null"], "format": "date-time"},
+                                "assignee_ids": {"type": "array", "items": {"type": "string"}},
+                                "depends_on": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                            },
+                            "required": [
+                                "title",
+                                "description",
+                                "acceptance_criteria",
+                                "status",
+                                "due_at",
+                                "assignee_ids",
+                                "depends_on",
+                            ],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "warnings": {"type": "array", "items": {"type": "string", "maxLength": 500}},
+                },
+                "required": ["project_id", "tasks", "warnings"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "call_api",
             "description": (
                 "Call one LMS REST API operation on behalf of the user (same permissions). "

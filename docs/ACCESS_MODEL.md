@@ -134,3 +134,19 @@ manager/member rules in this release rather than custom-role adapters. New migra
 have been exercised in the isolated test database; apply them to a target deployment
 before using project APIs.
 
+# Planning project tasks with the AI agent
+
+On a project page the agent can turn requirements into a task proposal. It reads existing tasks and
+members, checks ambiguity, duplicates and conflicting requirements, asks clarifying questions, and
+proposes acceptance criteria, decomposition, dependencies and suitable project members. Skill and
+availability recommendations depend on information available to the user; unknowns must be stated.
+
+The `propose_project_tasks` tool persists a pending proposal without creating tasks. The confirmation
+card shows the complete plan and suggested assignees. Approval creates all tasks and dependency links
+in a single transaction, rechecks project management rights and active membership, and records a
+rollback action. Rejection creates nothing and returns feedback to the agent. Dependency cycles and
+references outside the project are rejected. Criteria and dependencies are returned by the task API.
+
+Requires migration `0032` after `0031`. Existing tasks receive an empty criteria list. Semantic checks
+of clarity and contradictions are model-assisted; they are recommendations rather than formal proof.
+

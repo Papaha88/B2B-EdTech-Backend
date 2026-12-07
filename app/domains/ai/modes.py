@@ -84,8 +84,10 @@ def gate(mode: AIPermissionMode, prepared: Prepared) -> Gate:
             return Gate.confirm
 
 
-def tool_specs(mode: AIPermissionMode) -> list[dict[str, Any]]:
+def tool_specs(mode: AIPermissionMode, *, project_tasks: bool = False) -> list[dict[str, Any]]:
     specs = copy.deepcopy(TOOL_SPECS)
+    if not project_tasks:
+        specs = [s for s in specs if s["function"]["name"] != "propose_project_tasks"]
     for spec in specs:
         function = spec["function"]
         if function["name"] == "call_api":

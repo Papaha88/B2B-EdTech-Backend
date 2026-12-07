@@ -12,7 +12,18 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.db.base import AIRunStatus, UserStatus
-from app.db.models import AIRun, Assignment, AuditRecord, Course, Lesson, User
+from app.db.models import (
+    AIAction,
+    AIRun,
+    Assignment,
+    AuditRecord,
+    Course,
+    Lesson,
+    ProjectTask,
+    ProjectTaskAssignee,
+    ProjectTaskDependency,
+    User,
+)
 from app.db.session import get_sessionmaker
 from app.domains.ai.attachments import detect, extract_text_sync
 from app.domains.ai.catalog import ModelSpec
@@ -250,6 +261,107 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
         "ai.run_completed",
         "assignment.created",
     }
+
+
+async def test_agent_proposes_and_approves_atomic_project_task_plan(
+    client: AsyncTestClient[Any], app: Any
+) -> None:
+    org = await register(client)
+    project_resp = await client.post("/api/v1/projects", headers=org.h, json={"name": "Onboarding"})
+    assert project_resp.status_code == 201, project_resp.text
+    project = project_resp.json()
+    employee, _ = await org.employee("project-owner@example.com")
+    assert (
+        await client.put(f"/api/v1/projects/{project['id']}/members/{employee['id']}", headers=org.h, json={})
+    ).status_code == 200
+    conversation = await start_conversation(client, org.h, permission_mode="auto")
+    context = {"kind": "project_tasks", "project_id": project["id"]}
+    posted = await send(
+        client, org.h, conversation["id"], "Разложи онбординг на задачи", page_context=context
+    )
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run"]["id"]
+    proposal = {
+        "project_id": project["id"],
+        "warnings": ["Сроки не заданы"],
+        "tasks": [
+            {
+                "title": "Подготовить план",
+                "description": "Описать этапы",
+                "acceptance_criteria": ["План согласован"],
+                "status": "ready",
+                "due_at": None,
+                "assignee_ids": [employee["id"]],
+                "depends_on": [],
+            },
+            {
+                "title": "Провести онбординг",
+                "description": None,
+                "acceptance_criteria": ["Сотрудник прошёл вводную"],
+                "status": "backlog",
+                "due_at": None,
+                "assignee_ids": [],
+                "depends_on": [0],
+            },
+        ],
+    }
+    assert await run_agent(app, ScriptedLLM(tools(call("propose_project_tasks", **proposal)))) == [
+        uuid.UUID(run_id)
+    ]
+    pending = (await client.get(f"/api/v1/ai/runs/{run_id}", headers=org.h)).json()
+    assert pending["status"] == "awaiting_confirmation"
+    assert pending["pending_action"]["kind"] == "task_plan"
+    assert (await client.get(f"/api/v1/projects/{project['id']}/tasks", headers=org.h)).json() == []
+
+    confirmed = await client.post(f"/api/v1/ai/runs/{run_id}/confirm", headers=org.h, json={"approve": True})
+    assert confirmed.status_code == 200, confirmed.text
+    async with get_sessionmaker()() as session:
+        run = await session.get(AIRun, uuid.UUID(run_id))
+        assert run is not None
+        # Approval creates the actual tasks before the queued model continuation runs.
+        created = list(
+            await session.scalars(
+                select(ProjectTask).where(ProjectTask.project_id == uuid.UUID(project["id"]))
+            )
+        )
+        assert len(created) == 2
+        first = next(task for task in created if task.title == "Подготовить план")
+        second = next(task for task in created if task.title == "Провести онбординг")
+        assert first.acceptance_criteria == ["План согласован"]
+        assert await session.scalar(
+            select(ProjectTaskDependency.id).where(
+                ProjectTaskDependency.task_id == second.id,
+                ProjectTaskDependency.depends_on_task_id == first.id,
+            )
+        )
+        assert await session.scalar(
+            select(ProjectTaskAssignee.id).where(
+                ProjectTaskAssignee.task_id == first.id,
+                ProjectTaskAssignee.user_id == uuid.UUID(employee["id"]),
+            )
+        )
+        action = await session.scalar(select(AIAction).where(AIAction.run_id == uuid.UUID(run_id)))
+        assert action is not None and action.reversibility == "reversible"
+
+
+async def test_agent_task_proposal_requires_matching_managed_project_context(
+    client: AsyncTestClient[Any], app: Any
+) -> None:
+    org = await register(client)
+    project = (await client.post("/api/v1/projects", headers=org.h, json={"name": "Scoped"})).json()
+    conversation = await start_conversation(client, org.h, permission_mode="auto")
+    posted = await send(
+        client,
+        org.h,
+        conversation["id"],
+        "Create tasks",
+        page_context={"kind": "project_tasks", "project_id": str(uuid.uuid4())},
+    )
+    assert posted.status_code == 404, posted.text
+    async with get_sessionmaker()() as session:
+        assert not await session.scalar(
+            select(ProjectTask.id).where(ProjectTask.project_id == uuid.UUID(project["id"]))
+        )
 
 
 async def test_destructive_actions_need_confirmation(client: AsyncTestClient[Any], app: Any) -> None:

@@ -20,6 +20,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
+from app.core.auth import load_current_user
+from app.core.errors import AppError
 from app.core.events import emit_event
 from app.db.base import (
     AIAttachmentKind,
@@ -29,7 +31,16 @@ from app.db.base import (
     UserStatus,
     utcnow,
 )
-from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun, Organization, User
+from app.db.models import (
+    AIAction,
+    AIAttachment,
+    AIConversation,
+    AIMessage,
+    AIRun,
+    Organization,
+    ProjectMember,
+    User,
+)
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
 from app.domains.ai import modes, tutor
@@ -38,7 +49,7 @@ from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
 from app.domains.ai.prompts import build_system_prompt
 from app.domains.ai.run_telemetry import record_segment, segment_queue_wait_ms
-from app.domains.ai.schemas import QuestionForm, message_view, run_view, to_builtins
+from app.domains.ai.schemas import ProjectTaskProposal, QuestionForm, message_view, run_view, to_builtins
 from app.domains.ai.stream import RunEventBus, publish_safely
 from app.domains.ai.telemetry import RequestTrace, TracingLLMClient
 from app.domains.ai.tools import (
@@ -52,6 +63,7 @@ from app.domains.ai.tools import (
     truncate_json,
 )
 from app.domains.ai.web import WebToolInputError, execute_web_tool
+from app.domains.projects import service as project_service
 
 logger = logging.getLogger("app.ai.runtime")
 
@@ -75,6 +87,7 @@ class Snapshot:
     steps: int
     tool_calls_count: int
     pending_action: dict[str, Any] | None
+    page_context: dict[str, Any] | None
     model_id: str
     conversation_id: uuid.UUID
     permission_mode: AIPermissionMode
@@ -362,6 +375,7 @@ class RunExecutor:
                 steps=run.steps,
                 tool_calls_count=run.tool_calls_count,
                 pending_action=run.pending_action,
+                page_context=run.page_context,
                 model_id=run.model or (conversation.model if conversation else ""),
                 conversation_id=run.conversation_id,
                 permission_mode=conversation.permission_mode if conversation else AIPermissionMode.default,
@@ -455,6 +469,45 @@ class RunExecutor:
             if pending:
                 call = next((c for c in pending if c["name"] == "ask_user"), pending[0])
                 decision = None
+                if call["name"] == "propose_project_tasks":
+                    if await self._present_task_plan(state, call):
+                        return
+                    continue
+                if state.permission_mode == AIPermissionMode.plan and call["name"] == "call_api":
+                    args = _safe_args(call["arguments"])
+                    path = normalize_path(str(args.get("path", "")))
+                    method = str(args.get("method", "")).upper()
+                    if method == "POST" and path.endswith("/tasks/batch"):
+                        await self._started(
+                            call, "Создание пачки задач доступно только через подтверждение плана"
+                        )
+                        await self._save_tool_result(
+                            call,
+                            ToolOutcome(
+                                json.dumps(
+                                    {
+                                        "error": "Task batches can only be created by approving a proposed plan."
+                                    }
+                                ),
+                                True,
+                                finished={"blocked": True},
+                            ),
+                        )
+                        continue
+                if self._is_project_task_create_bypass(state, call):
+                    await self._started(call, "Создание плана требует отдельного подтверждения")
+                    await self._save_tool_result(
+                        call,
+                        ToolOutcome(
+                            json.dumps(
+                                {
+                                    "error": "Use propose_project_tasks to show and confirm the complete task plan first."
+                                }
+                            ),
+                            True,
+                        ),
+                    )
+                    continue
                 if call["name"] == "ask_user":
                     try:
                         form = msgspec.json.decode(call["arguments"], type=QuestionForm)
@@ -524,7 +577,12 @@ class RunExecutor:
                 result = await self.deps.llm.complete(
                     model=model,
                     messages=messages,
-                    tools=modes.tool_specs(state.permission_mode),
+                    tools=modes.tool_specs(
+                        state.permission_mode,
+                        project_tasks=bool(
+                            state.page_context and state.page_context.get("kind") == "project_tasks"
+                        ),
+                    ),
                     on_delta=forwarder,
                 )
             except LLMError as exc:
@@ -558,6 +616,17 @@ class RunExecutor:
         if attachment is not None:
             prepared.description = f"{prepared.description}: «{attachment.filename}»"
         return prepared
+
+    @staticmethod
+    def _is_project_task_create_bypass(state: Snapshot, call: dict[str, Any]) -> bool:
+        if call.get("name") != "call_api" or not state.page_context:
+            return False
+        if state.page_context.get("kind") != "project_tasks":
+            return False
+        args = _safe_args(call.get("arguments", "{}"))
+        path = normalize_path(str(args.get("path", ""))).rstrip("/")
+        method = str(args.get("method", "")).upper()
+        return method == "POST" and path.startswith("/api/v1/projects/") and path.endswith("/tasks")
 
     async def _blocked(self, call: dict[str, Any], prepared: journal.Prepared) -> ToolOutcome:
         await self._started(call, prepared.description, method=prepared.method, path=prepared.path)
@@ -599,6 +668,88 @@ class RunExecutor:
             run.status = AIRunStatus.awaiting_confirmation
             run.pending_action = {"kind": "plan", "tool_call_id": call["id"], "plan": plan.strip()}
             _run_event(session, run, "ai.confirmation_required", {"action": "одобрение плана"})
+        await publish_run(self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action)
+        return True
+
+    def _validate_task_plan(self, tasks: list[Any]) -> None:
+        try:
+            project_service.validate_task_plan_dependencies(len(tasks), [task.depends_on for task in tasks])
+        except AppError as exc:
+            raise ValueError(exc.detail) from None
+
+    async def _present_task_plan(self, state: Snapshot, call: dict[str, Any]) -> bool:
+        if state.tutor:
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": "Task planning is unavailable in tutor mode"}), True)
+            )
+            return False
+        page = state.page_context
+        if not isinstance(page, dict) or page.get("kind") != "project_tasks":
+            await self._save_tool_result(
+                call,
+                ToolOutcome(
+                    json.dumps({"error": "Open a project task page before proposing project tasks"}), True
+                ),
+            )
+            return False
+        try:
+            proposal = msgspec.json.decode(call["arguments"], type=ProjectTaskProposal)
+            if str(proposal.project_id) != str(page.get("project_id")):
+                raise ValueError("The proposal project does not match the open project")
+            self._validate_task_plan(proposal.tasks)
+        except (msgspec.DecodeError, msgspec.ValidationError, ValueError) as exc:
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
+            )
+            return False
+        assert state.principal is not None
+        error: str | None = None
+        run: AIRun | None = None
+        async with self.deps.sessionmaker() as session, session.begin():
+            acting_user = await load_current_user(
+                session, state.principal.organization_id, state.principal.user_id
+            )
+            if acting_user is None:
+                error = "User is no longer active"
+            else:
+                try:
+                    project = await project_service.project(
+                        session, acting_user, proposal.project_id, manage=True
+                    )
+                except AppError as exc:
+                    error = str(exc)
+                else:
+                    member_ids = set(
+                        await session.scalars(
+                            select(ProjectMember.user_id).where(ProjectMember.project_id == project.id)
+                        )
+                    )
+                    if any(not set(task.assignee_ids) <= member_ids for task in proposal.tasks):
+                        error = "Suggested assignees must be project members"
+                    else:
+                        pending = {
+                            "kind": "task_plan",
+                            "tool_call_id": call["id"],
+                            "project_id": str(project.id),
+                            "project_name": project.name,
+                            "warnings": proposal.warnings,
+                            "tasks": [msgspec.to_builtins(task) for task in proposal.tasks],
+                        }
+                        run = await self._locked_run(session)
+                        run.status = AIRunStatus.awaiting_confirmation
+                        run.pending_action = pending
+                        _run_event(
+                            session,
+                            run,
+                            "ai.confirmation_required",
+                            {"action": "создание плана задач проекта"},
+                        )
+        if error:
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": error}, ensure_ascii=False), True)
+            )
+            return False
+        assert run is not None
         await publish_run(self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action)
         return True
 
