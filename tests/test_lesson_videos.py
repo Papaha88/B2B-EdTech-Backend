@@ -2,7 +2,7 @@
 
 import hashlib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
@@ -168,7 +168,16 @@ async def test_video_file_block_requires_canonical_asset_id(client: AsyncTestCli
     assert block.json()["type"] == "video_file"
     assert block.json()["payload"] == {"asset_id": asset_id}
 
-    for bad in ("not-a-uuid", asset_id.upper(), asset_id.replace("-", ""), f"{{{asset_id}}}", ""):
+    unknown_id = str(uuid.uuid4())
+    unknown = await client.post(
+        f"{API}/lessons/{lesson_id}/blocks",
+        json={"type": "video_file", "payload": {"asset_id": unknown_id}},
+        headers=org.h,
+    )
+    assert unknown.status_code == 201, unknown.text
+    assert unknown.json()["payload"] == {"asset_id": unknown_id}
+
+    for bad in ("not-a-uuid", asset_id.replace("-", ""), f"{{{asset_id}}}", ""):
         resp = await client.post(
             f"{API}/lessons/{lesson_id}/blocks",
             json={"type": "video_file", "payload": {"asset_id": bad}},
@@ -177,11 +186,28 @@ async def test_video_file_block_requires_canonical_asset_id(client: AsyncTestCli
         assert_field_error(resp, "payload.asset_id", "INVALID_ASSET_ID")
 
 
+async def test_video_file_block_rejects_uppercase_asset_id(client: AsyncTestClient[Litestar]) -> None:
+    org = await register(client)
+    lesson_id = await new_lesson(client, org)
+    asset_id = await uploaded(client, org, lesson_id)
+
+    resp = await client.post(
+        f"{API}/lessons/{lesson_id}/blocks",
+        json={"type": "video_file", "payload": {"asset_id": asset_id.upper()}},
+        headers=org.h,
+    )
+    assert_field_error(resp, "payload.asset_id", "INVALID_ASSET_ID")
+
+
 async def test_playback_access_rules(client: AsyncTestClient[Litestar]) -> None:
     org = await register(client, "Alpha")
     other = await register(client, "Beta")
     lesson_id, asset_id = await published_video_lesson(client, org)
     unused_asset_id = await uploaded(client, org, lesson_id, WEBM)
+    image = await client.post(
+        f"{API}/lessons/{lesson_id}/images", files={"file": ("a.png", PNG, "image/png")}, headers=org.h
+    )
+    assert image.status_code == 201, image.text
     draft_asset_id = await uploaded(client, org, await new_lesson(client, org, "Draft"))
     learner, learner_h = await org.employee("learner@example.com")
     _, outsider_h = await org.employee("outsider@example.com")
@@ -194,6 +220,7 @@ async def test_playback_access_rules(client: AsyncTestClient[Litestar]) -> None:
     assert (await playback(client, asset_id, {})).status_code == 401
     assert (await playback(client, str(uuid.uuid4()), org.h)).status_code == 404
     assert (await playback(client, asset_id, other.h)).status_code == 404
+    assert (await playback(client, image.json()["id"], org.h)).status_code == 404
     assert (await playback(client, asset_id, outsider_h)).status_code == 404
     assert (await playback(client, asset_id, learner_h)).status_code == 404
 
@@ -222,7 +249,9 @@ async def test_playback_issues_short_lived_tokenized_stream_url(client: AsyncTes
     url = relative(body["url"])
     assert urlsplit(url).path == f"{API}/lessons/videos/{mp4_id}/stream"
     assert token_of(url)
-    assert datetime.fromisoformat(body["expires_at"]) > datetime.now(UTC)
+    expires_at = datetime.fromisoformat(body["expires_at"])
+    expected = datetime.now(UTC) + timedelta(minutes=240)
+    assert expected - timedelta(minutes=1) <= expires_at <= expected + timedelta(minutes=1)
 
     full = await client.get(url)
     assert full.status_code == 200, full.text
@@ -262,6 +291,7 @@ async def test_stream_rejects_missing_invalid_and_foreign_tokens(client: AsyncTe
         ("bytes=100-", 100, len(MP4) - 1),
         ("bytes=-1", len(MP4) - 1, len(MP4) - 1),
         ("bytes=-16", len(MP4) - 16, len(MP4) - 1),
+        (f"bytes=10-{len(MP4) * 10}", 10, len(MP4) - 1),
     ],
 )
 async def test_stream_serves_byte_ranges(
@@ -277,6 +307,31 @@ async def test_stream_serves_byte_ranges(
     assert resp.headers["content-range"] == f"bytes {start}-{end}/{len(MP4)}"
     assert int(resp.headers["content-length"]) == end - start + 1
     assert resp.headers["content-type"].split(";")[0] == "video/mp4"
+
+
+async def test_stream_rejects_expired_token(
+    client: AsyncTestClient[Litestar], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = await register(client)
+    _, asset_id = await published_video_lesson(client, org, MP4)
+    monkeypatch.setattr(get_settings(), "lesson_video_ticket_ttl_minutes", -1)
+
+    url = await stream_url(client, asset_id, org.h)
+    assert (await client.get(url)).status_code == 401
+
+
+@pytest.mark.parametrize("range_header", ["bytes=0-1,5-6", "bytes=abc", "items=0-1", "bytes=9-3"])
+async def test_stream_ignores_multiple_or_malformed_ranges(
+    client: AsyncTestClient[Litestar], range_header: str
+) -> None:
+    org = await register(client)
+    _, asset_id = await published_video_lesson(client, org, MP4)
+    url = await stream_url(client, asset_id, org.h)
+
+    resp = await client.get(url, headers={"Range": range_header})
+    assert resp.status_code == 200, resp.text
+    assert resp.content == MP4
+    assert int(resp.headers["content-length"]) == len(MP4)
 
 
 @pytest.mark.parametrize("start", [len(MP4), len(MP4) + 100])
