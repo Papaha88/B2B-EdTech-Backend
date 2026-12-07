@@ -131,6 +131,7 @@ async def test_models_catalog_is_configurable(
     r = (await client.get("/api/v1/ai/models", headers=org.h)).json()
     assert r == {
         "default_model": "glm-5.3",
+        "default_permission_mode": "default",
         "models": [
             {
                 "id": "glm-5.3",
@@ -155,7 +156,7 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
     org = await register(client)
     sales = await org.department("Sales")
     emp, _ = await org.employee("seller@example.com", department_id=sales["id"])
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     assert conv["model"] == "gpt-6-luna" and conv["title"] == "Новый диалог"
 
     posted = await send(
@@ -365,7 +366,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     emp, eh = await org.employee("plain@example.com")
     assert (await client.get("/api/v1/ai/models", headers=eh)).status_code == 200
     before = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
-    mine = await start_conversation(client, eh)
+    mine = await start_conversation(client, eh, permission_mode="auto")
     assert (await send(client, eh, mine["id"], "Создай отдел Hack")).status_code == 202
     after = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
     assert after == before - 1  # an employee's agent request is charged to the tariff quota
@@ -376,7 +377,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     assert json.loads(denied[0]["content"])["status"] == 403  # the employee's agent has the employee's rights
     assert (await client.get(f"/api/v1/ai/conversations/{mine['id']}", headers=org.h)).status_code == 404
 
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     assert (await client.get(f"/api/v1/ai/conversations/{conv['id']}", headers=other.h)).status_code == 404
     await send(client, org.h, conv["id"], "Попробуй")
     llm = ScriptedLLM(
@@ -526,7 +527,7 @@ def test_document_text_extraction() -> None:
 async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
     org = await register(client)
     lesson = (await client.post("/api/v1/lessons", json={"title": "Draft"}, headers=org.h)).json()
-    conv = await start_conversation(client, org.h, model="glm-5.3")
+    conv = await start_conversation(client, org.h, model="glm-5.3", permission_mode="auto")
 
     no_images = await send(
         client, org.h, conv["id"], "что на картинке?", files=[("files", ("pic.png", PNG, "image/png"))]

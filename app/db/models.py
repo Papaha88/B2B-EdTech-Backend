@@ -26,6 +26,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import (
     AIAttachmentKind,
     AIMessageRole,
+    AIPermissionMode,
     AIRunStatus,
     AssignmentStatus,
     AttemptStatus,
@@ -693,6 +694,11 @@ class AIConversation(UUIDPk, Timestamps, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(String(255))
     model: Mapped[str] = mapped_column(String(128))
+    permission_mode: Mapped[AIPermissionMode] = mapped_column(
+        str_enum(AIPermissionMode, "ai_permission_mode"),
+        default=AIPermissionMode.default,
+        server_default=AIPermissionMode.default.value,
+    )
 
 
 class AIRun(UUIDPk, CreatedAt, Base):

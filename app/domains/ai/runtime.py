@@ -19,10 +19,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.events import emit_event
-from app.db.base import AIAttachmentKind, AIMessageRole, AIRunStatus, UserStatus, utcnow
+from app.db.base import (
+    AIAttachmentKind,
+    AIMessageRole,
+    AIPermissionMode,
+    AIRunStatus,
+    UserStatus,
+    utcnow,
+)
 from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun, Organization, User
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
+from app.domains.ai import modes
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
 from app.domains.ai.prompts import build_system_prompt
@@ -30,7 +38,6 @@ from app.domains.ai.schemas import QuestionForm, message_view, run_view, to_buil
 from app.domains.ai.stream import RunEventBus, publish_safely
 from app.domains.ai.tools import (
     METHODS,
-    TOOL_SPECS,
     ApiGateway,
     ApiResult,
     Principal,
@@ -65,6 +72,7 @@ class Snapshot:
     pending_action: dict[str, Any] | None
     model_id: str
     conversation_id: uuid.UUID
+    permission_mode: AIPermissionMode
     principal: Principal | None
     user_name: str
     org_name: str
@@ -347,6 +355,7 @@ class RunExecutor:
                 pending_action=run.pending_action,
                 model_id=run.model or (conversation.model if conversation else ""),
                 conversation_id=run.conversation_id,
+                permission_mode=conversation.permission_mode if conversation else AIPermissionMode.default,
                 principal=principal,
                 user_name=user.full_name if user else "",
                 org_name=org_name or "",
@@ -429,14 +438,24 @@ class RunExecutor:
                         self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action
                     )
                     return
-                if self._needs_confirmation(call):
+                if call["name"] == modes.EXIT_PLAN_TOOL_NAME:
+                    if await self._present_plan(state, call):
+                        return
+                    continue
+                prepared: journal.Prepared | None = None
+                if modes.operation(call) is not None:
+                    prepared = await self._prepare(state, call)
+                    verdict = modes.gate(state.permission_mode, prepared)
+                    if verdict == modes.Gate.block:
+                        await self._save_tool_result(call, await self._blocked(call, prepared))
+                        continue
                     action = state.pending_action or {}
                     if action.get("tool_call_id") == call["id"] and action.get("decision"):
                         decision = action
-                    else:
-                        await self._await_confirmation(state, call)
+                    elif verdict == modes.Gate.confirm:
+                        await self._await_confirmation(state, call, prepared)
                         return
-                outcome = await self._run_tool(state, call, decision)
+                outcome = await self._run_tool(state, call, decision, prepared)
                 await self._save_tool_result(call, outcome)
                 continue
 
@@ -452,7 +471,10 @@ class RunExecutor:
             forwarder = DeltaForwarder(self.deps.bus, self.run_id, step)
             try:
                 result = await self.deps.llm.complete(
-                    model=model, messages=messages, tools=TOOL_SPECS, on_delta=forwarder
+                    model=model,
+                    messages=messages,
+                    tools=modes.tool_specs(state.permission_mode),
+                    on_delta=forwarder,
                 )
             except LLMError as exc:
                 await forwarder.flush()
@@ -466,29 +488,64 @@ class RunExecutor:
 
     # ------------------------------------------------------------- state transitions
 
-    def _needs_confirmation(self, call: dict[str, Any]) -> bool:
-        if not self.settings.ai_confirm_destructive or call["name"] != "call_api":
-            return False
-        try:
-            args = json.loads(call["arguments"] or "{}")
-            return is_destructive(str(args.get("method", "")), normalize_path(str(args.get("path", ""))))
-        except ValueError, ToolInputError, AttributeError:
-            return False
-
-    async def _await_confirmation(self, state: Snapshot, call: dict[str, Any]) -> None:
+    async def _prepare(self, state: Snapshot, call: dict[str, Any]) -> journal.Prepared:
         args = _safe_args(call["arguments"])
-        method = str(args.get("method", "")).upper()
-        path = normalize_path(str(args.get("path", "")))
+        upload = call["name"] == "upload_attachment"
         assert state.principal is not None
         prepared = await journal.prepare(
             self.deps.gateway,
             state.principal,
-            method,
-            path,
-            args.get("query") or {},
-            args.get("body"),
+            "POST" if upload else str(args.get("method", "")).upper(),
+            normalize_path(str(args.get("path", ""))),
+            {} if upload else args.get("query") or {},
+            None if upload else args.get("body"),
             self._request_id(state),
         )
+        attachment = state.attachments.get(str(args.get("attachment_id"))) if upload else None
+        if attachment is not None:
+            prepared.description = f"{prepared.description}: «{attachment.filename}»"
+        return prepared
+
+    async def _blocked(self, call: dict[str, Any], prepared: journal.Prepared) -> ToolOutcome:
+        await self._started(call, prepared.description, method=prepared.method, path=prepared.path)
+        payload = {
+            "status": "blocked_by_plan_mode",
+            "detail": "Plan mode is active: nothing may be changed. Finish the plan and call exit_plan_mode.",
+        }
+        return ToolOutcome(
+            json.dumps(payload, ensure_ascii=False),
+            True,
+            finished={"description": prepared.description, "blocked": True},
+        )
+
+    async def _present_plan(self, state: Snapshot, call: dict[str, Any]) -> bool:
+        """Pause the run with the plan for approval; False when the call was answered right away."""
+        if state.permission_mode != AIPermissionMode.plan:
+            payload = {
+                "status": "not_in_plan_mode",
+                "permission_mode": state.permission_mode.value,
+                "detail": "The user has already left plan mode: carry on with the task.",
+            }
+            await self._save_tool_result(call, ToolOutcome(json.dumps(payload, ensure_ascii=False), False))
+            return False
+        plan = _safe_args(call["arguments"]).get("plan")
+        if not isinstance(plan, str) or not plan.strip():
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": "plan must not be empty"}), True)
+            )
+            return False
+        async with self.deps.sessionmaker() as session, session.begin():
+            run = await self._locked_run(session)
+            run.status = AIRunStatus.awaiting_confirmation
+            run.pending_action = {"kind": "plan", "tool_call_id": call["id"], "plan": plan.strip()}
+            _run_event(session, run, "ai.confirmation_required", {"action": "одобрение плана"})
+        await publish_run(self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action)
+        return True
+
+    async def _await_confirmation(
+        self, state: Snapshot, call: dict[str, Any], prepared: journal.Prepared
+    ) -> None:
+        args = _safe_args(call["arguments"])
         run: AIRun | None = None
         async with self.deps.sessionmaker() as session, session.begin():
             run = await self._locked_run(session)
@@ -496,10 +553,10 @@ class RunExecutor:
             run.pending_action = {
                 "tool_call_id": call["id"],
                 "tool": call["name"],
-                "method": method,
-                "path": path,
-                "query": args.get("query") or {},
-                "body": args.get("body"),
+                "method": prepared.method,
+                "path": prepared.path,
+                "query": prepared.query,
+                "body": prepared.body,
                 "description": prepared.description,
                 "intent": _intent(args),
                 "reversible": bool(prepared.reversible_hint),
@@ -594,7 +651,11 @@ class RunExecutor:
     # ------------------------------------------------------------- tools
 
     async def _run_tool(
-        self, state: Snapshot, call: dict[str, Any], decision: dict[str, Any] | None
+        self,
+        state: Snapshot,
+        call: dict[str, Any],
+        decision: dict[str, Any] | None,
+        prepared: journal.Prepared | None,
     ) -> ToolOutcome:
         limit = self.settings.ai_tool_result_max_chars
         try:
@@ -607,7 +668,7 @@ class RunExecutor:
         try:
             match call["name"]:
                 case "call_api":
-                    return await self._call_api(state, call, args, decision, limit)
+                    return await self._call_api(state, call, args, decision, prepared, limit)
                 case "describe_api_operation":
                     method = str(args.get("method", "")).upper()
                     path = normalize_path(str(args.get("path", "")))
@@ -617,7 +678,7 @@ class RunExecutor:
                 case "read_attachment":
                     return await self._read_attachment(state, call, args)
                 case "upload_attachment":
-                    return await self._upload_attachment(state, call, args, limit)
+                    return await self._upload_attachment(state, call, args, decision, prepared, limit)
                 case "web_search" | "read_url":
                     label = "Ищет в интернете" if call["name"] == "web_search" else "Открывает страницу"
                     await self._started(call, label)
@@ -646,6 +707,7 @@ class RunExecutor:
         call: dict[str, Any],
         args: dict[str, Any],
         decision: dict[str, Any] | None,
+        prepared: journal.Prepared | None,
         limit: int,
     ) -> ToolOutcome:
         method = str(args.get("method", "")).upper()
@@ -658,9 +720,10 @@ class RunExecutor:
         body = args.get("body")
         assert state.principal is not None
         request_id = self._request_id(state)
-        prepared = await journal.prepare(
-            self.deps.gateway, state.principal, method, path, query, body, request_id
-        )
+        if prepared is None:
+            prepared = await journal.prepare(
+                self.deps.gateway, state.principal, method, path, query, body, request_id
+            )
         await self._started(
             call,
             prepared.description,
@@ -671,12 +734,7 @@ class RunExecutor:
             reversible=prepared.reversible_hint,
         )
         if decision is not None and decision.get("decision") != "approved":
-            payload = {"status": "declined_by_user", "comment": decision.get("comment")}
-            return ToolOutcome(
-                json.dumps(payload, ensure_ascii=False),
-                True,
-                finished={"description": prepared.description, "declined": True},
-            )
+            return _declined(prepared, decision)
         result = await self.deps.gateway.request(
             state.principal, method, path, query=query, body=body, request_id=request_id
         )
@@ -748,17 +806,30 @@ class RunExecutor:
         return ToolOutcome(json.dumps(payload, ensure_ascii=False), False)
 
     async def _upload_attachment(
-        self, state: Snapshot, call: dict[str, Any], args: dict[str, Any], limit: int
+        self,
+        state: Snapshot,
+        call: dict[str, Any],
+        args: dict[str, Any],
+        decision: dict[str, Any] | None,
+        prepared: journal.Prepared | None,
+        limit: int,
     ) -> ToolOutcome:
         attachment = self._attachment(state, args.get("attachment_id"))
         path = normalize_path(str(args.get("path", "")))
         assert state.principal is not None
         request_id = self._request_id(state)
-        prepared = await journal.prepare(
-            self.deps.gateway, state.principal, "POST", path, {}, None, request_id
+        if prepared is None:
+            prepared = await self._prepare(state, call)
+        await self._started(
+            call,
+            prepared.description,
+            method="POST",
+            path=path,
+            destructive=False,
+            reversible=prepared.reversible_hint,
         )
-        prepared.description = f"{prepared.description}: «{attachment.filename}»"
-        await self._started(call, prepared.description, method="POST", path=path, destructive=False)
+        if decision is not None and decision.get("decision") != "approved":
+            return _declined(prepared, decision)
         content = await files.load(attachment.storage_key)
         result = await self.deps.gateway.request(
             state.principal,
@@ -789,6 +860,7 @@ class RunExecutor:
             now=utcnow(),
             catalog=self.deps.gateway.catalog_text(),
             attachments=listing,
+            permission_mode=state.permission_mode,
         )
         latest_user = next((m for m in reversed(state.messages) if m.role == AIMessageRole.user), None)
         rendered: list[tuple[AIMessage, dict[str, Any], int]] = []
@@ -910,6 +982,15 @@ def _safe_args(raw: str) -> dict[str, Any]:
     except ValueError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _declined(prepared: journal.Prepared, decision: dict[str, Any]) -> ToolOutcome:
+    payload = {"status": "declined_by_user", "comment": decision.get("comment")}
+    return ToolOutcome(
+        json.dumps(payload, ensure_ascii=False),
+        True,
+        finished={"description": prepared.description, "declined": True},
+    )
 
 
 def _intent(args: dict[str, Any]) -> str | None:

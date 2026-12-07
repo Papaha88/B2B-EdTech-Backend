@@ -169,6 +169,13 @@ AI_ACTIVE_RUN_STATUSES = frozenset(
 )
 
 
+class AIPermissionMode(enum.StrEnum):
+    default = "default"
+    accept_edits = "accept_edits"
+    plan = "plan"
+    auto = "auto"
+
+
 class AIMessageRole(enum.StrEnum):
     user = "user"
     assistant = "assistant"

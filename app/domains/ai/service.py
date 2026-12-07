@@ -12,11 +12,19 @@ from app.core.audit import record_action
 from app.core.errors import AppError, ConflictError, NotFoundError, ValidationError, field_error
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser
-from app.db.base import AI_ACTIVE_RUN_STATUSES, AIAttachmentKind, AIMessageRole, AIRunStatus, utcnow
+from app.db.base import (
+    AI_ACTIVE_RUN_STATUSES,
+    AIAttachmentKind,
+    AIMessageRole,
+    AIPermissionMode,
+    AIRunStatus,
+    utcnow,
+)
 from app.db.models import AIAttachment, AIConversation, AIMessage, AIRun
 from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
 from app.domains.ai.catalog import get_catalog
+from app.domains.ai.modes import EXECUTION_MODES, EXIT_PLAN_TOOL_NAME
 from app.domains.ai.runtime import add_message, close_dangling_tool_calls
 from app.domains.assistant import quota
 from app.domains.assistant.providers import plan_ai
@@ -73,8 +81,42 @@ async def active_run(session: AsyncSession, conversation_id: uuid.UUID) -> AIRun
     )
 
 
+async def last_permission_mode(session: AsyncSession, user: CurrentUser) -> AIPermissionMode:
+    """The mode of the user's most recently updated conversation: new chats start in the last chosen mode."""
+    mode = await session.scalar(
+        select(AIConversation.permission_mode)
+        .where(AIConversation.organization_id == user.organization_id, AIConversation.user_id == user.id)
+        .order_by(AIConversation.updated_at.desc(), AIConversation.id)
+        .limit(1)
+    )
+    return mode or AIPermissionMode.default
+
+
+def set_permission_mode(
+    session: AsyncSession, user: CurrentUser, conversation: AIConversation, mode: AIPermissionMode
+) -> None:
+    if conversation.permission_mode == mode:
+        return
+    previous = conversation.permission_mode
+    conversation.permission_mode = mode
+    conversation.updated_at = utcnow()
+    record_action(
+        session,
+        organization_id=user.organization_id,
+        actor_id=user.id,
+        action="ai.permission_mode_changed",
+        target_type="ai_conversation",
+        target_id=conversation.id,
+        changes={"permission_mode": {"old": previous.value, "new": mode.value}},
+    )
+
+
 async def create_conversation(
-    session: AsyncSession, user: CurrentUser, title: str | None, model: str | None
+    session: AsyncSession,
+    user: CurrentUser,
+    title: str | None,
+    model: str | None,
+    permission_mode: AIPermissionMode | None = None,
 ) -> AIConversation:
     spec = get_catalog().get(model)
     conversation = AIConversation(
@@ -83,6 +125,7 @@ async def create_conversation(
         user_id=user.id,
         title=(title or "").strip()[:255] or DEFAULT_TITLE,
         model=spec.id,
+        permission_mode=permission_mode or await last_permission_mode(session, user),
     )
     session.add(conversation)
     await session.flush()
@@ -161,6 +204,7 @@ async def post_message(
     content: str,
     uploads: list[Upload],
     model_id: str | None,
+    permission_mode: AIPermissionMode | None = None,
 ) -> tuple[AIMessage, AIRun, list[AIAttachment]]:
     settings = get_settings()
     if not settings.ai_api_key:
@@ -180,6 +224,8 @@ async def post_message(
         raise ValidationError.single("content", "TOO_LONG", "Message is too long")
     if model_id:
         conversation.model = get_catalog().get(model_id).id
+    if permission_mode is not None:
+        set_permission_mode(session, user, conversation, permission_mode)
     attachments = await _prepare_uploads(session, user, conversation, uploads, conversation.model)
     if not user.is_admin:
         await quota.reserve(get_sessionmaker(), user, (await plan_ai(session, user.organization_id)).limit)
@@ -227,8 +273,14 @@ async def post_message(
 
 
 async def decide(
-    session: AsyncSession, user: CurrentUser, run_id: uuid.UUID, approve: bool, comment: str | None
-) -> AIRun:
+    session: AsyncSession,
+    user: CurrentUser,
+    run_id: uuid.UUID,
+    approve: bool,
+    comment: str | None,
+    permission_mode: AIPermissionMode | None = None,
+) -> tuple[AIRun, AIMessage | None]:
+    """Resolve a pending action or plan. Approving a plan switches the conversation to the chosen mode."""
     run = await get_run(session, user, run_id, lock=True)
     if (
         run.status != AIRunStatus.awaiting_confirmation
@@ -236,13 +288,62 @@ async def decide(
         or run.pending_action.get("kind") == "question"
     ):
         raise ConflictError("The run is not waiting for a confirmation")
+    comment = (comment or "").strip() or None
+    if run.pending_action.get("kind") == "plan":
+        return run, await _decide_plan(session, user, run, approve, comment, permission_mode)
     run.pending_action = {
         **run.pending_action,
         "decision": "approved" if approve else "rejected",
-        "comment": (comment or "").strip() or None,
+        "comment": comment,
     }
     run.status = AIRunStatus.queued
-    return run
+    return run, None
+
+
+async def _decide_plan(
+    session: AsyncSession,
+    user: CurrentUser,
+    run: AIRun,
+    approve: bool,
+    comment: str | None,
+    permission_mode: AIPermissionMode | None,
+) -> AIMessage:
+    assert run.pending_action is not None
+    if approve and permission_mode not in EXECUTION_MODES:
+        raise ValidationError.single(
+            "permission_mode",
+            "PERMISSION_MODE_REQUIRED",
+            "Choose how to execute the plan: default, accept_edits or auto",
+        )
+    if approve and permission_mode is not None:
+        conversation = await session.get(AIConversation, run.conversation_id)
+        assert conversation is not None
+        set_permission_mode(session, user, conversation, permission_mode)
+        result = {
+            "status": "approved",
+            "permission_mode": permission_mode.value,
+            "comment": comment,
+            "detail": "The user approved the plan. Plan mode is off: execute the approved plan now.",
+        }
+    else:
+        result = {
+            "status": "rejected",
+            "comment": comment,
+            "detail": "The user did not approve the plan. Stay in plan mode and revise it.",
+        }
+    message = await add_message(
+        session,
+        run.conversation_id,
+        run_id=run.id,
+        role=AIMessageRole.tool,
+        tool_call_id=run.pending_action["tool_call_id"],
+        tool_name=EXIT_PLAN_TOOL_NAME,
+        content=json.dumps(result, ensure_ascii=False),
+    )
+    run.pending_action = None
+    run.status = AIRunStatus.queued
+    run.tool_calls_count += 1
+    return message
 
 
 async def answer_question(

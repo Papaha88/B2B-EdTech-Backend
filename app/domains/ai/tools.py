@@ -200,7 +200,7 @@ class ApiGateway:
                 }
                 for p in op.get("parameters", [])
             ],
-            "destructive_requires_confirmation": is_destructive(found["method"], found["path"]),
+            "destructive": is_destructive(found["method"], found["path"]),
         }
         content = op.get("requestBody", {}).get("content", {})
         if "application/json" in content:
@@ -256,8 +256,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "name": "call_api",
             "description": (
                 "Call one LMS REST API operation on behalf of the user (same permissions). "
-                "Use the API catalog from the system prompt. Returns the HTTP status and JSON body. "
-                "DELETE and .../revoke, .../archive operations pause for the user's confirmation."
+                "Use the API catalog from the system prompt. Returns the HTTP status and JSON body."
             ),
             "parameters": {
                 "type": "object",

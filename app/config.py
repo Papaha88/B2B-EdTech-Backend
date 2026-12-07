@@ -90,7 +90,6 @@ class Settings(BaseSettings):
     ai_request_timeout_seconds: float = 180.0
     ai_max_steps: int = 30
     ai_max_concurrent_runs: int = 4
-    ai_confirm_destructive: bool = True
     ai_attachment_max_bytes: int = 20 * 1024 * 1024
     ai_message_max_bytes: int = 50 * 1024 * 1024
     ai_max_files_per_message: int = 10

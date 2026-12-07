@@ -8,7 +8,7 @@ from typing import Annotated, Any
 import msgspec
 
 from app.core.schemas import Schema
-from app.db.base import AIAttachmentKind, AIMessageRole, AIRunStatus
+from app.db.base import AIAttachmentKind, AIMessageRole, AIPermissionMode, AIRunStatus
 from app.db.models import AIAction, AIAttachment, AIMessage, AIRun
 
 
@@ -24,22 +24,26 @@ class ModelResponse(Schema):
 
 class ModelsResponse(Schema):
     default_model: str
+    default_permission_mode: AIPermissionMode
     models: list[ModelResponse]
 
 
 class ConversationCreate(Schema):
     title: Annotated[str, msgspec.Meta(max_length=255)] | None = None
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
+    permission_mode: AIPermissionMode | None = None
 
 
 class ConversationUpdate(Schema):
     title: Annotated[str, msgspec.Meta(min_length=1, max_length=255)] | None = None
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
+    permission_mode: AIPermissionMode | None = None
 
 
 class MessageJSON(Schema):
     content: Annotated[str, msgspec.Meta(max_length=20000)] = ""
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
+    permission_mode: AIPermissionMode | None = None
 
 
 class AttachmentResponse(Schema):
@@ -113,6 +117,7 @@ class ConversationResponse(Schema):
     id: uuid.UUID
     title: str
     model: str
+    permission_mode: AIPermissionMode
     created_at: datetime
     updated_at: datetime
     last_run_status: AIRunStatus | None
@@ -144,6 +149,7 @@ class RunHistoryItem(RunResponse):
 class Decision(Schema):
     approve: bool
     comment: Annotated[str, msgspec.Meta(max_length=2000)] | None = None
+    permission_mode: AIPermissionMode | None = None
 
 
 class QuestionForm(Schema):

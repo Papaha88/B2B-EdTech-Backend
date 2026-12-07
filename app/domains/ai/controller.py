@@ -25,7 +25,7 @@ from app.core.errors import ConflictError, NotFoundError, ValidationError, field
 from app.core.permissions import CurrentUser
 from app.core.schemas import Limit, Offset, Page
 from app.core.security import decode_stream_ticket, decode_token
-from app.db.base import AIMessageRole, AIRunStatus
+from app.db.base import AIMessageRole, AIPermissionMode, AIRunStatus
 from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun
 from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
@@ -121,6 +121,7 @@ async def _conversation(session: AsyncSession, c: AIConversation) -> Conversatio
         id=c.id,
         title=c.title,
         model=c.model,
+        permission_mode=c.permission_mode,
         created_at=c.created_at,
         updated_at=c.updated_at,
         last_run_status=last_status,
@@ -131,17 +132,24 @@ async def _conversation(session: AsyncSession, c: AIConversation) -> Conversatio
 
 async def _read_message_input(
     request: Request[Any, Any, Any],
-) -> tuple[str, str | None, list[service.Upload]]:
+) -> tuple[str, str | None, AIPermissionMode | None, list[service.Upload]]:
     content_type = request.headers.get("content-type", "")
     if content_type.startswith("application/json"):
         try:
             data = msgspec.json.decode(await request.body(), type=MessageJSON)
         except msgspec.ValidationError as exc:
             raise ValidationError.single(None, "VALIDATION_ERROR", str(exc)) from None
-        return data.content, data.model, []
+        return data.content, data.model, data.permission_mode, []
     form = await request.form()
     content = form.get("content") or ""
     model = form.get("model") or None
+    raw_mode = form.get("permission_mode") or None
+    try:
+        permission_mode = AIPermissionMode(raw_mode) if raw_mode is not None else None
+    except ValueError:
+        raise ValidationError.single(
+            "permission_mode", "VALIDATION_ERROR", "Unknown permission mode"
+        ) from None
     uploads: list[service.Upload] = []
     for key in ("files", "file"):
         for item in form.getall(key, []):
@@ -149,7 +157,7 @@ async def _read_message_input(
                 uploads.append(service.Upload(filename=item.filename or "file", content=await item.read()))
     if not isinstance(content, str) or (model is not None and not isinstance(model, str)):
         raise ValidationError.single("content", "VALIDATION_ERROR", "content and model must be text fields")
-    return content, model, uploads
+    return content, model, permission_mode, uploads
 
 
 def _principal(user: CurrentUser) -> Principal:
@@ -203,10 +211,12 @@ class AIController(Controller):
     # ------------------------------------------------------------- models
 
     @get("/models")
-    async def models(self) -> ModelsResponse:
+    async def models(self, db_session: AsyncSession, current_user: CurrentUser) -> ModelsResponse:
+        """Available models and composer defaults: the default model and the user's last permission mode."""
         catalog = get_catalog()
         return ModelsResponse(
             default_model=catalog.default_model,
+            default_permission_mode=await service.last_permission_mode(db_session, current_user),
             models=[
                 ModelResponse(
                     id=m.id,
@@ -253,7 +263,9 @@ class AIController(Controller):
     async def create_conversation(
         self, db_session: AsyncSession, current_user: CurrentUser, data: ConversationCreate
     ) -> ConversationResponse:
-        conversation = await service.create_conversation(db_session, current_user, data.title, data.model)
+        conversation = await service.create_conversation(
+            db_session, current_user, data.title, data.model, data.permission_mode
+        )
         return await _conversation(db_session, conversation)
 
     @get("/conversations/{conversation_id:uuid}")
@@ -277,11 +289,15 @@ class AIController(Controller):
         conversation_id: uuid.UUID,
         data: ConversationUpdate,
     ) -> ConversationResponse:
+        """Rename the conversation or change its model or permission mode (allowed during an active run:
+        a new mode applies from the agent's next tool call)."""
         c = await service.get_conversation(db_session, current_user, conversation_id)
         if data.title is not None:
             c.title = data.title.strip()
         if data.model is not None:
             c.model = get_catalog().get(data.model).id
+        if data.permission_mode is not None:
+            service.set_permission_mode(db_session, current_user, c, data.permission_mode)
         await db_session.flush()
         return await _conversation(db_session, c)
 
@@ -365,11 +381,17 @@ class AIController(Controller):
         conversation_id: uuid.UUID,
         request: Request[Any, Any, Any],
     ) -> PostMessageResponse:
-        """Send a request to the agent: JSON {content, model?} or multipart with `content`, `model?`, `files`.
-        Then follow `run.stream_url` (Server-Sent Events) or poll `GET /ai/runs/{id}`."""
-        content, model, uploads = await _read_message_input(request)
+        """Send a request to the agent: JSON {content, model?, permission_mode?} or multipart with `content`,
+        `model?`, `permission_mode?`, `files`. Then follow `run.stream_url` (Server-Sent Events) or poll `GET /ai/runs/{id}`."""
+        content, model, permission_mode, uploads = await _read_message_input(request)
         message, run, attachments = await service.post_message(
-            db_session, current_user, conversation_id, content=content, uploads=uploads, model_id=model
+            db_session,
+            current_user,
+            conversation_id,
+            content=content,
+            uploads=uploads,
+            model_id=model,
+            permission_mode=permission_mode,
         )
         await db_session.commit()
         bus = get_event_bus()
@@ -402,12 +424,16 @@ class AIController(Controller):
     async def confirm(
         self, db_session: AsyncSession, current_user: CurrentUser, run_id: uuid.UUID, data: Decision
     ) -> RunResponse:
-        """Approve or decline the destructive action the agent is waiting on."""
-        run = await service.decide(db_session, current_user, run_id, data.approve, data.comment)
-        await db_session.commit()
-        await publish_run(
-            get_event_bus(), run, "run_status", decision="approved" if data.approve else "rejected"
+        """Approve or decline the action or plan the agent is waiting on. Approving a plan requires
+        `permission_mode` (default, accept_edits or auto) to execute it with."""
+        run, message = await service.decide(
+            db_session, current_user, run_id, data.approve, data.comment, data.permission_mode
         )
+        await db_session.commit()
+        bus = get_event_bus()
+        if message is not None:
+            await publish_messages(bus, run.id, [message])
+        await publish_run(bus, run, "run_status", decision="approved" if data.approve else "rejected")
         return run_view(run)
 
     @post("/runs/{run_id:uuid}/cancel", status_code=200)

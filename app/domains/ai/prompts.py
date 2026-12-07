@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+from app.db.base import AIPermissionMode
 from app.domains.ai.catalog import ModelSpec
 
 ROLE_NAMES = {
@@ -10,6 +11,33 @@ ROLE_NAMES = {
     "department_manager": "department manager (sees and assigns learning in their departments)",
     "observer": "observer (read-only analytics)",
     "employee": "employee (learns assigned lessons, reads the knowledge base)",
+}
+
+DECLINE_RULE = "If the user declines an operation, do not retry it; explain and continue with the rest."
+
+PERMISSION_RULES = {
+    AIPermissionMode.default: (
+        "- Permission mode «ask»: every modifying operation (POST/PUT/PATCH/DELETE, upload_attachment) pauses "
+        f"until the user confirms it. {DECLINE_RULE}"
+    ),
+    AIPermissionMode.accept_edits: (
+        "- Permission mode «accept edits»: creating and editing run immediately. DELETE, .../revoke, "
+        ".../archive and irreversible operations (publishing, invitations, imports) pause until the user "
+        f"confirms them. {DECLINE_RULE}"
+    ),
+    AIPermissionMode.auto: (
+        "- Permission mode «auto»: operations run immediately without confirmation. Be careful with "
+        "irreversible operations: do only what the request clearly needs."
+    ),
+    AIPermissionMode.plan: (
+        "- PLAN MODE is active: you must NOT change anything. Only read: GET requests, describe_api_operation, "
+        "read_attachment, web_search, read_url; ask_user for clarifications. Modifying calls are blocked.\n"
+        "  Investigate what is needed (look up real ids and current state), then call `exit_plan_mode` with a "
+        "concrete plan in Markdown: the steps, which entities are created/changed/deleted and how. Do not "
+        "describe the plan in a regular message instead of calling the tool. If the user rejects the plan, "
+        "revise it according to their comment and call `exit_plan_mode` again. Once the plan is approved, "
+        "the mode changes and you execute the approved plan."
+    ),
 }
 
 SYSTEM_PROMPT = """\
@@ -25,8 +53,7 @@ Current time (UTC): {now}. Model: {model}.
 - If an API call fails, read the error (`code`, `errors[].code`, `detail`) and fix the request.
   Use `describe_api_operation` when you are unsure about a body or parameters.
 - 403 means the user has no right to do this: say so plainly and do not look for workarounds.
-- Operations DELETE, .../revoke and .../archive pause until the user confirms them. If the
-  user declines, do not retry; explain and continue with the rest.
+{permission_rules}
 - If required context is missing, ask concise, specific questions and WAIT for the user's reply.
   Use the `ask_user` tool to display a question form, with optional suggested answers in `options`.
   The user can always enter their own answer. Ask one focused question at a time; do not combine this
@@ -163,6 +190,7 @@ def build_system_prompt(
     now: datetime,
     catalog: str,
     attachments: str,
+    permission_mode: AIPermissionMode,
 ) -> str:
     return SYSTEM_PROMPT.format(
         user_name=user_name,
@@ -173,4 +201,5 @@ def build_system_prompt(
         model=model.display_name,
         catalog=catalog,
         attachments=attachments or "(none)",
+        permission_rules=PERMISSION_RULES[permission_mode],
     )
