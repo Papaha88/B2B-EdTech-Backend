@@ -30,6 +30,7 @@ from app.db.base import utcnow
 from app.db.models import AIProviderSettings, Plan, Subscription
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.llm import LLMClient, LLMError, OpenAICompatibleClient
+from app.domains.ai.pii.guard import pii_exempt
 from app.domains.assistant.quota import Limit
 
 logger = logging.getLogger("app.assistant.providers")
@@ -171,12 +172,13 @@ async def check_connection(base_url: str, api_key: str, model_name: str) -> int:
     client = custom_client_factory(base_url, api_key)
     started = time.monotonic()
     try:
-        await asyncio.wait_for(
-            client.complete(
-                model=custom_model(model_name), messages=[{"role": "user", "content": "ping"}], tools=[]
-            ),
-            timeout=get_settings().ai_assistant_timeout_seconds,
-        )
+        with pii_exempt():
+            await asyncio.wait_for(
+                client.complete(
+                    model=custom_model(model_name), messages=[{"role": "user", "content": "ping"}], tools=[]
+                ),
+                timeout=get_settings().ai_assistant_timeout_seconds,
+            )
     except LLMError as exc:
         # only the status goes to the log: the provider's message may echo the key
         logger.info("custom AI endpoint check failed: status=%s", exc.status_code)

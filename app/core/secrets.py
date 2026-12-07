@@ -7,6 +7,7 @@ so it can live in a secret manager and be rotated on its own. Every value is bou
 
 import base64
 import hashlib
+import hmac
 import os
 
 from cryptography.exceptions import InvalidTag
@@ -28,6 +29,7 @@ class SecretsNotConfiguredError(AppError):
 _KEYS = {
     "ai": ("ai_secrets_key", "AI_SECRETS_KEY", b"edtech-ai-secrets:"),
     "google": ("google_tokens_key", "GOOGLE_TOKENS_KEY", b"edtech-google-tokens:"),
+    "pii": ("ai_pii_key", "AI_PII_KEY", b"edtech-ai-pii:"),
 }
 
 
@@ -65,3 +67,9 @@ def decrypt(value: str, *, owner: str, purpose: str = "ai") -> str | None:
         return AESGCM(_key(purpose)).decrypt(raw[:12], raw[12:], owner.encode()).decode()
     except ValueError, InvalidTag:
         return None
+
+
+def fingerprint(data: bytes, *, purpose: str) -> str:
+    """Keyed hash: equal inputs give equal ids, but an id cannot be brute-forced back without the key."""
+    subkey = hashlib.sha256(b"fingerprint:" + _key(purpose)).digest()
+    return hmac.new(subkey, data, hashlib.sha256).hexdigest()

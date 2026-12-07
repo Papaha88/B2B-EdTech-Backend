@@ -18,6 +18,7 @@ from app.db.base import (
     AIAttachmentKind,
     AIMessageRole,
     AIPermissionMode,
+    AIPiiScopeType,
     AIRunStatus,
     utcnow,
 )
@@ -26,6 +27,7 @@ from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
 from app.domains.ai.catalog import get_catalog
 from app.domains.ai.modes import EXECUTION_MODES, EXIT_PLAN_TOOL_NAME
+from app.domains.ai.pii import store as pii_store
 from app.domains.ai.runtime import add_message, close_dangling_tool_calls
 from app.domains.ai.schemas import PageContext
 from app.domains.assistant import quota
@@ -418,6 +420,7 @@ async def delete_conversation(
             select(AIAttachment.storage_key).where(AIAttachment.conversation_id == conversation.id)
         )
     )
+    await pii_store.delete_scope(session, AIPiiScopeType.agent_conversation, conversation.id)
     await session.delete(conversation)
     await session.flush()
     return keys

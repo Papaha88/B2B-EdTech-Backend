@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -380,7 +381,9 @@ async def test_analytics_numbers_come_from_the_server(client: AsyncTestClient[An
     facts = llm.last_prompt
     assert "Активных сотрудников: 2." in facts and "просрочено: 1" in facts
     assert "- «Скрипты продаж»: 1 / 0 / нет данных" in facts
-    assert "- Иван ivan (Продажи): 1 / 1 / 0" in facts
+    assert "Иван" not in facts and "ivan" not in facts
+    person = r"\[PERSON_\d+(?:\.\w+)?\]"
+    assert re.search(rf"- {person}(?: {person})* \(Продажи\): 1 / 1 / 0", facts), facts
     assert "Чужой урок" not in facts  # tenant isolation in the summary
 
     llm.then("Средний балл 97%, отстают 42 человека.", "Теперь 98% и 41 человек.")

@@ -25,6 +25,7 @@ from app.db.base import (
     AIAttachmentKind,
     AIMessageRole,
     AIPermissionMode,
+    AIPiiScopeType,
     AIRunStatus,
     UserStatus,
     utcnow,
@@ -36,6 +37,11 @@ from app.domains.ai import modes, tutor
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
+from app.domains.ai.pii.client import MaskingLLMClient
+from app.domains.ai.pii.errors import PiiMaskingError
+from app.domains.ai.pii.guard import masking_enabled
+from app.domains.ai.pii.session import PiiSession
+from app.domains.ai.pii.types import PiiScope
 from app.domains.ai.prompts import build_system_prompt
 from app.domains.ai.run_telemetry import record_segment, segment_queue_wait_ms
 from app.domains.ai.schemas import QuestionForm, message_view, run_view, to_builtins
@@ -319,6 +325,20 @@ class RunExecutor:
         self.settings = deps.settings
         self.queue_wait_ms: int | None = None
         self._action: str | None = None
+        self._pii: PiiSession | None = None
+
+    def _pii_session(self, state: Snapshot) -> PiiSession:
+        """One label map per conversation, kept in memory for the whole run."""
+        assert state.principal is not None
+        if self._pii is None:
+            scope = PiiScope(
+                AIPiiScopeType.agent_conversation,
+                state.conversation_id,
+                state.principal.organization_id,
+                state.principal.user_id,
+            )
+            self._pii = PiiSession(scope, self.deps.sessionmaker, self.settings)
+        return self._pii
 
     async def _emit(self, event: str, data: dict[str, Any]) -> None:
         await publish_safely(self.deps.bus, self.run_id, event, data)
@@ -520,13 +540,22 @@ class RunExecutor:
             step = state.steps + 1
             await self._emit("step_started", {"step": step})
             forwarder = DeltaForwarder(self.deps.bus, self.run_id, step)
+            llm = MaskingLLMClient(self.deps.llm, self._pii_session(state))
             try:
-                result = await self.deps.llm.complete(
+                result = await llm.complete(
                     model=model,
                     messages=messages,
                     tools=modes.tool_specs(state.permission_mode),
                     on_delta=forwarder,
                 )
+            except PiiMaskingError as exc:
+                await forwarder.flush()
+                await self._fail(
+                    f"Personal data masking failed: {exc.reason}",
+                    "Запрос остановлен: не удалось защитить персональные данные перед отправкой модели. "
+                    "Попробуйте ещё раз.",
+                )
+                return
             except LLMError as exc:
                 await forwarder.flush()
                 logger.warning("AI run %s: model %s failed: %s", self.run_id, model.id, exc)
@@ -742,6 +771,13 @@ class RunExecutor:
                 case "web_search" | "read_url":
                     label = "Ищет в интернете" if call["name"] == "web_search" else "Открывает страницу"
                     await self._started(call, label)
+                    if masking_enabled():
+                        try:
+                            args = await self._pii_session(state).mask_outbound(args)
+                        except PiiMaskingError:
+                            return ToolOutcome(
+                                json.dumps({"error": "web tools are temporarily unavailable"}), True
+                            )
                     result = await execute_web_tool(call["name"], args, self.settings)
                     return ToolOutcome(truncate_json(result, limit), "error" in json.loads(result))
                 case other:
@@ -1002,7 +1038,7 @@ class RunExecutor:
             if not is_latest_user:
                 text_parts.append(f"[Document attachment: {label}; read it with read_attachment if needed]")
                 continue
-            if model.document_mode == "native" and attachment.file_format == "pdf":
+            if model.document_mode == "native" and attachment.file_format == "pdf" and not masking_enabled():
                 content = await files.load(attachment.storage_key)
                 rich_parts.append(
                     {

@@ -6,6 +6,9 @@ import time
 from typing import Protocol
 
 from app.config import get_settings
+from app.domains.ai.pii.guard import masking_enabled, opened, require_masked
+from app.domains.ai.pii.masker import redact_for_embedding
+from app.domains.ai.pii.ner import get_ner
 
 logger = logging.getLogger("app.kb.embeddings")
 
@@ -33,6 +36,7 @@ class OpenAIEmbedder:
         )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        require_masked()
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self._batch):
             response = await self._client.embeddings.create(
@@ -70,6 +74,15 @@ def active_model() -> str | None:
     return embedder.model if embedder else None
 
 
+async def _embed_masked(embedder: Embedder, texts: list[str]) -> list[list[float]]:
+    """Personal data never reaches the embeddings API: it is replaced with bare `[KIND]` placeholders."""
+    if not masking_enabled():
+        return await embedder.embed(texts)
+    redacted = await redact_for_embedding(texts, get_ner())
+    with opened():
+        return await embedder.embed(redacted)
+
+
 async def embed_texts(
     texts: list[str], *, max_seconds: float | None = None
 ) -> tuple[list[list[float]], str] | None:
@@ -79,7 +92,7 @@ async def embed_texts(
     if embedder is None or not texts or time.monotonic() < _disabled_until:
         return None
     try:
-        vectors = await asyncio.wait_for(embedder.embed(texts), timeout=max_seconds)
+        vectors = await asyncio.wait_for(_embed_masked(embedder, texts), timeout=max_seconds)
     except Exception as exc:
         _disabled_until = time.monotonic() + COOLDOWN_SECONDS
         logger.warning("embeddings unavailable (%s): falling back to full-text search", type(exc).__name__)

@@ -13,6 +13,7 @@ from openai.types.chat import ChatCompletionChunk
 
 from app.config import Settings
 from app.domains.ai.catalog import ModelSpec
+from app.domains.ai.pii.guard import require_masked
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,7 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]],
         on_delta: OnDelta | None = None,
     ) -> LLMResult:
+        require_masked()
         try:
             if model.stream:
                 return await self._stream(model, messages, tools, on_delta)

@@ -77,6 +77,7 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "ai.escalation_created",
         "ai.feedback_submitted",
         "ai.request_finished",
+        "ai.pii_masking_blocked",
         "ai_provider.updated",
         # knowledge base
         "kb.space.created",

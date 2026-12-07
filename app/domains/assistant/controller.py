@@ -16,9 +16,11 @@ from app.core.auth import admin_guard
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser
 from app.core.schemas import Limit, Offset, Page, Schema
+from app.db.base import AIPiiScopeType
 from app.db.models import AIChatLog, AIChatMessage, AIChatThread, AIEscalation, EmailTask, Lesson, User
 from app.db.session import get_sessionmaker
 from app.domains.ai.llm import LLMClient, OpenAICompatibleClient
+from app.domains.ai.pii import store as pii_store
 from app.domains.assistant import escalation, logs, providers, quota, service, widget
 from app.domains.assistant.knowledge import access_scope
 from app.domains.knowledge_base import documents as kb_documents
@@ -631,6 +633,7 @@ class AssistantExtrasController(Controller):
     ) -> None:
         """Delete own dialog with its messages, log texts and escalation records."""
         thread = await service.get_thread(db_session, current_user, thread_id)
+        await pii_store.delete_scope(db_session, AIPiiScopeType.assistant_thread, thread.id)
         await db_session.delete(thread)
 
     @get("/logs", guards=[admin_guard])

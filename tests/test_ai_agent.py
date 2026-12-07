@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -606,7 +607,9 @@ async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
         "data:image/png;base64,"
     )
     text = parts[0]["text"]
-    assert "Регламент продаж" in text and "ivan@example.com\tИван" in text
+    assert "Регламент продаж" in text
+    assert "ivan@example.com" not in text and "Иван" not in text
+    assert re.search(r"\[EMAIL_\d+\]\t\[PERSON_\d+(?:\.\w+)?\]", text), text
     assert "Use read_attachment with offset=40000" in text
     assert (
         seen["read"]["offset"] == 40_000
