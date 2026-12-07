@@ -53,6 +53,7 @@ from app.domains.knowledge_base.documents_controller import KBDocumentController
 from app.domains.knowledge_base.proposals_controller import KBCollabInternalController, KBProposalController
 from app.domains.knowledge_base.spaces_controller import KBSpaceController
 from app.domains.lessons.controller import LessonController
+from app.domains.lessons.video_controller import LessonVideoController
 from app.domains.notifications.controller import NotificationController, NotificationTemplateController
 from app.domains.offline.controller import OfflineController
 from app.domains.projects.controller import EmployeeProjectsController, ProjectController
@@ -117,6 +118,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
             CatalogController,
             CourseController,
             LessonController,
+            LessonVideoController,
             AssignmentController,
             AttemptController,
             OfflineController,

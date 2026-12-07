@@ -163,7 +163,7 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 | CSV | `csv_import.started`, `csv_import.completed` |
 | Департаменты | `department.created`, `department.updated` (rename/restore), `department.moved`, `department.archived`, `department.deleted` |
 | Курсы | `course.created`, `course.updated`, `course.deleted`, `course.assigned` |
-| Уроки | `lesson.created`, `lesson.updated` (метаданные, добавление/удаление блока), `lesson.deleted`, `lesson.published`, `lesson.image_uploaded`, `lesson.block_order_changed`, `lesson.review_submitted` |
+| Уроки | `lesson.created`, `lesson.updated` (метаданные, добавление/удаление блока), `lesson.deleted`, `lesson.published`, `lesson.image_uploaded`, `lesson.video_uploaded`, `lesson.block_order_changed`, `lesson.review_submitted` |
 | Назначения / прохождение | `assignment.created`, `assignment.revoked`, `attempt.started`, `attempt.answer_submitted`, `attempt.completed`, `achievement.earned` |
 | Прочее | `notification.requested` (создан EmailTask), `notification_template.updated`, `audit.action_recorded` (на каждую запись аудита), `subscription.viewed` |
 
@@ -397,6 +397,9 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 | 51 | `DELETE /lessons/{id}/blocks/{block_id}` | `lessons:manage` | удалить блок из draft |
 | 52 | `POST /lessons/{id}/images` | `lessons:manage` | загрузить картинку (multipart) |
 | 53 | `GET /lessons/images/{asset_id}` | по доступу к уроку | получить картинку |
+| 53a | `POST /lessons/{id}/videos` | `lessons:manage` | загрузить видео MP4/WebM (multipart) |
+| 53b | `GET /lessons/videos/{asset_id}/playback` | по доступу к уроку | короткоживущий URL стрима |
+| 53c | `GET /lessons/videos/{asset_id}/stream?token=` | токен из playback | байты видео, HTTP Range |
 | 54 | `POST /lessons/{id}/publish` | `lessons:publish` | опубликовать draft |
 | 55 | `GET /lessons/{id}/versions` | admin / methodist / `lessons:manage` | список версий |
 | 56 | `GET /lessons/{id}/versions/{n}` | зависит от роли | версия с блоками |
@@ -596,6 +599,12 @@ admin — все сотрудники организации (опциональ
 
 **`GET /lessons/images/{asset_id}`** — отдаёт байты. Asset своей организации. admin — любой; остальным — только если asset используется в блоке опубликованной/архивной версии опубликованного урока, и: employee — назначен этот урок; methodist — всегда; прочие — `courses:read` на workspace урока. Иначе `404`. Заголовки: `Cache-Control: private, max-age=31536000, immutable`, `ETag: "<sha256>"`, `If-None-Match` → `304`.
 
+**`POST /lessons/{id}/videos`** — `lessons:manage`. `multipart/form-data`, поле `file`. Ограничения: обязателен (`FILE_REQUIRED`), не пуст (`EMPTY_FILE`), ≤ `LESSON_VIDEO_MAX_FILE_SIZE_BYTES` (1 ГиБ, `FILE_TOO_LARGE`), формат по сигнатуре: MP4 (`ftyp`) или WebM (EBML с doctype `webm`), иначе `UNSUPPORTED_VIDEO_TYPE`. Транскодирования нет: кодек должен воспроизводиться браузером (H.264/AAC, VP9/Opus). Файл пишется чанками в `LESSON_VIDEO_STORAGE_PATH/<uuid4hex><ext>`, создаётся `Asset` (mime, size, SHA-256). Событие `lesson.video_uploaded`. Ответ `{id, mime_type, size_bytes, checksum}`. Видео используют в блоке `video_file` через `asset_id`.
+
+**`GET /lessons/videos/{asset_id}/playback`** — доступ как у `GET /lessons/images/{asset_id}`, но по блокам `video_file`; иначе `404`. Ответ `{url, expires_at}`: `url` = `/api/v1/lessons/videos/{id}/stream?token=…`, токен подписан JWT-секретом, привязан к asset и живёт `LESSON_VIDEO_TICKET_TTL_MINUTES` (240). Нужен потому, что `<video>` не умеет слать `Authorization`.
+
+**`GET /lessons/videos/{asset_id}/stream?token=`** — без `Authorization`, авторизуется токеном (нет / невалиден / истёк / от другого asset → `401`). Один диапазон `Range: bytes=a-b`, `a-`, `-n` → `206` + `Content-Range`; без `Range`, несколько диапазонов или синтаксически неверный → `200` целиком; начало ≥ размера → `416` + `Content-Range: bytes */size`. Всегда `Accept-Ranges: bytes`, `Cache-Control: private, max-age=3600`.
+
 **`POST /lessons/{id}/publish`** — `lessons:publish`. Если draft'а нет и текущая версия уже published — вернуть её (идемпотентно). Иначе: draft должен иметь ≥1 блок (`EMPTY_LESSON`) и непустой title. Предыдущая published-версия → `archived` (flush до публикации новой — partial unique index). Draft → `published`, `published_at=now`, `duration_seconds = lesson.duration_seconds или оценка (§8.3)`. Урок: `status=published`, `current_version_id`, синхронизация title/description/retry_on_incorrect. Аудит + `lesson.published {version_number}`. Ответ `LessonVersionResponse {id, version_number, status, title, published_at, draft_revision, retry_on_incorrect}`.
 
 **`GET /lessons/{id}/versions`** — admin/methodist или `lessons:manage`. Список `LessonVersionResponse` по `version_number`.
@@ -652,7 +661,7 @@ admin — все сотрудники организации (опциональ
 - Идемпотентность: тот же `idempotency_key` → вернуть сохранённый результат с `duplicate: true`; если с ключом пришли другой блок/ответ → `409`.
 - Блок должен быть в версии попытки (`404`).
 - **Линейность:** новый ответ разрешён только на первый неотвеченный блок (`409 Blocks must be answered in order`). Повторный ответ на уже отвеченный блок — только при `retry_on_incorrect` версии, для вопроса с предыдущим неверным ответом (ответ заменяется на месте, `retried: true`).
-- Проверка ответа (§8.2); для невопросных блоков (text, image, video_link, definition_card) ответ — просто «просмотрено», `is_correct = null`, payload может быть `{}`.
+- Проверка ответа (§8.2); для невопросных блоков (text, image, video_link, video_file, definition_card) ответ — просто «просмотрено», `is_correct = null`, payload может быть `{}`.
 - Прогресс: `progress_percent = floor(отвечено / всего блоков * 100)`.
 - Событие `attempt.answer_submitted {block_id, block_type, is_correct, retried}`.
 Ответ `{answer_id, is_correct: bool|null, duplicate, retried}`.
@@ -747,12 +756,13 @@ admin — все сотрудники организации (опциональ
  "lesson":{"id","title","description","tags","duration_seconds","retry_on_incorrect"},
  "version":{"id","version_number","published_at"},
  "blocks":[{"id","type","position","payload"}],           // без ключей ответов
- "resources":[{"resource_id","block_id","kind":"image|external_video","url","mime_type","size_bytes",
-               "checksum_sha256","provider","offline_available","reason":"external_provider|missing|null"}],
+ "resources":[{"resource_id","block_id","kind":"image|external_video|video_file","url","mime_type","size_bytes",
+               "checksum_sha256","provider","offline_available","reason":"external_provider|missing|streaming_only|null"}],
  "limitations":[...],"json_bytes","resources_bytes","total_bytes"}
 ```
 - картинка (asset своей орг) → `offline_available: true`, `url` = `/api/v1/lessons/images/{id}`; отсутствующий asset → `false`, `reason: missing`;
 - `video_link` → `kind: external_video`, `provider` ∈ youtube/vimeo/rutube/external, `offline_available: false`;
+- `video_file` → `kind: video_file`, `url` = playback-эндпоинт, `offline_available: false`, `reason: streaming_only`;
 - `package_version` = `"v1:" + sha256(canonical_json({format, version_id, blocks, resources}))[:24]` — меняется только при изменении скачиваемого содержимого;
 - `ETag: "<package_version>"`, `Cache-Control: private, no-cache`; `If-None-Match` совпал → `304`.
 
@@ -772,6 +782,7 @@ admin — все сотрудники организации (опциональ
 |---|---|---|
 | `text` | `{content}` | непустая строка |
 | `image` | `{asset_id, alt?}` | `asset_id` — строка-UUID в каноническом виде (`INVALID_ASSET_ID`) |
+| `video_file` | `{asset_id}` | `asset_id` — строка-UUID в каноническом виде (`INVALID_ASSET_ID`); видео загружается через `POST /lessons/{id}/videos` |
 | `video_link` | `{url}` | только `https`, хост `youtube.com`, `youtu.be`, `vimeo.com`, `rutube.ru` или их поддомены (`UNSAFE_URL` / `PROVIDER_NOT_ALLOWED`) |
 | `question_single` | `{prompt, options: {key: label}, correct_option_key}` | 2..10 опций с непустыми ключом и текстом; `correct_option_key` ∈ ключи |
 | `question_multiple` | `{prompt, options, correct_option_keys: [..]}` | непустое уникальное подмножество ключей; сохраняется отсортированным + `scoring_policy: "exact_set_v1"` |
@@ -793,7 +804,7 @@ admin — все сотрудники организации (опциональ
 
 ### 8.3. Оценка длительности (при публикации, если `duration_seconds` урока не задан)
 
-`text`: длина `content` / 15 с (≈900 симв/мин); вопрос: 30 с; `definition_card`: 10 с; `image`: 5 с; `video_link`: 0. Итог `int(total)`, минимум 60.
+`text`: длина `content` / 15 с (≈900 симв/мин); вопрос: 30 с; `definition_card`: 10 с; `image`: 5 с; `video_link`, `video_file`: 0. Итог `int(total)`, минимум 60.
 
 ---
 

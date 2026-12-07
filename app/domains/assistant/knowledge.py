@@ -47,6 +47,8 @@ def render_block(block_type: str, payload: dict[str, Any], *, with_keys: bool) -
         return f"[Картинка{': ' + alt if alt else ''}]"
     if block_type == BlockType.video_link:
         return "[Внешнее видео — его содержание ассистенту недоступно]"
+    if block_type == BlockType.video_file:
+        return "[Видео — его содержание ассистенту недоступно]"
     if block_type in QUESTION_TYPES:
         lines = [f"Вопрос теста. {plain(payload.get('prompt'))}"]
         if block_type == BlockType.question_matching:
@@ -91,7 +93,9 @@ class LessonDoc:
 
     @property
     def has_text_content(self) -> bool:
-        return any(bt not in (BlockType.video_link, BlockType.image) for bt, _ in self.blocks)
+        return any(
+            bt not in (BlockType.video_link, BlockType.video_file, BlockType.image) for bt, _ in self.blocks
+        )
 
 
 def is_manager(user: CurrentUser) -> bool:

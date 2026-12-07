@@ -23,6 +23,7 @@ x-app-env: &app-env
   MIN_CLIENT_VERSION: ${MIN_CLIENT_VERSION:-}
   STATIC_DIR: ${STATIC_DIR:-}
   LESSON_IMAGE_STORAGE_PATH: /data/lesson-images
+  LESSON_VIDEO_STORAGE_PATH: /data/lesson-videos
   AI_BASE_URL: ${AI_BASE_URL:-https://api.a6api.vip/v1}
   AI_API_KEY: ${AI_API_KEY:-}
   AI_WEB_SEARCH_URL: ${AI_WEB_SEARCH_URL-http://searxng:8080/search}
@@ -156,6 +157,7 @@ services:
       - "8000:8000"
     volumes:
       - uploads:/data/lesson-images
+      - lesson_videos:/data/lesson-videos
       - ai_attachments:/data/ai-attachments
       - lesson_documents:/data/lesson-documents
       - kb_files:/data/kb-files
@@ -205,6 +207,7 @@ volumes:
   kafkadata:
   chdata:
   uploads:
+  lesson_videos:
   ai_attachments:
   lesson_documents:
   kb_files:

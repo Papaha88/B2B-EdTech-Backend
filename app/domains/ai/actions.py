@@ -77,6 +77,7 @@ BLOCK_TYPE_LABELS = {
     "text": "Текст",
     "image": "Картинка",
     "video_link": "Видео",
+    "video_file": "Видеофайл",
     "question_single": "Вопрос с одним ответом",
     "question_multiple": "Вопрос с несколькими ответами",
     "question_matching": "Вопрос на сопоставление",

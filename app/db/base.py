@@ -116,6 +116,7 @@ class BlockType(enum.StrEnum):
     text = "text"
     image = "image"
     video_link = "video_link"
+    video_file = "video_file"
     question_single = "question_single"
     question_multiple = "question_multiple"
     question_matching = "question_matching"

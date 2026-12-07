@@ -35,6 +35,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     LESSON_IMAGE_STORAGE_PATH=/data/lesson-images \
+    LESSON_VIDEO_STORAGE_PATH=/data/lesson-videos \
     AI_ATTACHMENT_STORAGE_PATH=/data/ai-attachments \
     LESSON_DOCUMENT_STORAGE_PATH=/data/lesson-documents \
     KB_FILE_STORAGE_PATH=/data/kb-files

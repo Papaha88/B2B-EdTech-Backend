@@ -5,7 +5,7 @@ import hashlib
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _INSECURE_SECRETS = {"", "change-me", "dev-secret-change-me"}
@@ -68,6 +68,9 @@ class Settings(BaseSettings):
 
     lesson_image_max_file_size_bytes: int = 5 * 1024 * 1024
     lesson_image_storage_path: str = "uploads/lesson-images"
+    lesson_video_max_file_size_bytes: int = Field(default=1024 * 1024 * 1024, ge=1, lt=2**31)
+    lesson_video_storage_path: str = "uploads/lesson-videos"
+    lesson_video_ticket_ttl_minutes: int = Field(default=240, ge=1)
 
     departments_max_depth: int = 10
     departments_max_per_org: int = 500
