@@ -103,7 +103,12 @@ async def pii_maps() -> list[PiiMap]:
     return result
 
 
-async def shift_pii_map_expiry(sql_interval: str) -> None:
+async def set_pii_map_expiry(expires_at: datetime, scope_id: str | None = None) -> None:
+    statement = "UPDATE ai_pii_maps SET expires_at = :at"
+    params: dict[str, object] = {"at": expires_at}
+    if scope_id is not None:
+        statement += " WHERE CAST(scope_id AS text) = :scope_id"
+        params["scope_id"] = scope_id
     async with get_sessionmaker()() as session:
-        await session.execute(text(f"UPDATE ai_pii_maps SET expires_at = now() + interval '{sql_interval}'"))
+        await session.execute(text(statement), params)
         await session.commit()

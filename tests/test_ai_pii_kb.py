@@ -8,10 +8,21 @@ import pytest
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
 
+from app.config import get_settings
 from app.db.session import get_sessionmaker
 from app.domains.kb import embeddings
 from app.domains.kb.indexer import drain
-from tests.ai_pii_support import IVAN, MARIA, PHONE, PHONE_DIGITS, Messages, first_label, leaked
+from tests.ai_pii_support import (
+    IVAN,
+    MARIA,
+    PHONE,
+    PHONE_DIGITS,
+    Messages,
+    first_label,
+    leaked,
+    pii_maps,
+    plaintext_in,
+)
 from tests.conftest import register
 from tests.test_ai_assistant import ask, assign, j, use
 from tests.test_kb import FakeEmbedder
@@ -70,6 +81,31 @@ async def test_ai_edit_masks_the_document_and_unmasks_the_proposal(
     proposal = json.dumps(answer["proposal"], ensure_ascii=False)
     assert IVAN.email in proposal and not NUMBERED_LABEL.search(proposal)
     assert f"Оставил только почту {IVAN.email}." in answer["content"]
+
+    rows = await pii_maps()
+    assert [(row.organization_id, row.scope_type) for row in rows] == [(org.id, "assistant_thread")]
+    assert plaintext_in(rows[0].mapping_enc, IVAN.first, IVAN.last, IVAN.email) == []
+
+
+async def test_ai_edit_fails_closed_when_masking_fails(
+    client: AsyncTestClient[Litestar], app: Litestar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "ai_pii_key", "too-short")
+    org = await register(client)
+    _, emp_h = await org.employee("emp@example.com")
+    public = await space(org, "Продукт")
+    doc = await page(org, public["id"], "Контакты")
+    await store(client, doc["id"], [paragraph(f"Куратор: {IVAN.full}, {IVAN.email}", id="b1")])
+
+    llm = use(app, j(answer="Готово.", summary="", operations=[]))
+    r = await client.post(
+        f"{API}/kb/documents/{doc['id']}/ai/messages",
+        json={"message": "Сократи контакты"},
+        headers=emp_h,
+    )
+    assert r.status_code == 503, r.text
+    assert r.json()["code"] == "PII_MASKING_UNAVAILABLE"
+    assert llm.calls == []
 
 
 async def test_kb_document_in_assistant_context_is_masked(

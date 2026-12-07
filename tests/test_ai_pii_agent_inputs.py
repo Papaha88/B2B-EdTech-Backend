@@ -53,8 +53,8 @@ async def test_documents_reach_the_provider_as_masked_text_even_for_native_pdf_m
     await run_agent(app, ScriptedLLM(inspect))
 
     content = seen["content"]
-    assert isinstance(content, list)
-    assert all(part["type"] != "file" for part in content), [part["type"] for part in content]
+    parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    assert all(part["type"] != "file" for part in parts), [part["type"] for part in parts]
     sent = dump(content)
     assert "JVBERi0" not in sent and "application/pdf;base64" not in sent
     assert leaked(sent, IVAN.email, PDF_PHONE, "ivan@example.com") == []

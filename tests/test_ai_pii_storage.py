@@ -8,7 +8,7 @@ from litestar.testing import AsyncTestClient
 from pydantic import ValidationError
 
 from app.config import Settings
-from tests.ai_pii_support import IVAN, MARIA, PiiMap, pii_maps, plaintext_in, shift_pii_map_expiry
+from tests.ai_pii_support import IVAN, MARIA, PiiMap, pii_maps, plaintext_in, set_pii_map_expiry
 from tests.conftest import register
 from tests.test_ai_agent import ScriptedLLM, run_agent, say, send, start_conversation
 from tests.test_ai_assistant import ask, j, use
@@ -63,7 +63,7 @@ async def test_using_a_dialog_extends_its_map_ttl(client: AsyncTestClient[Litest
     conv = await start_conversation(client, org.h)
     await send(client, org.h, conv["id"], f"Запомни {IVAN.email}")
     await run_agent(app, ScriptedLLM(say("Ок")))
-    await shift_pii_map_expiry("1 day")
+    await set_pii_map_expiry(datetime.now(UTC) + timedelta(days=1))
 
     await send(client, org.h, conv["id"], f"Напомни про {IVAN.email}")
     await run_agent(app, ScriptedLLM(say("Ок")))
@@ -76,6 +76,7 @@ async def test_using_a_dialog_extends_its_map_ttl(client: AsyncTestClient[Litest
 def test_off_mode_is_rejected_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("AI_PII_MODE", "mask")
+    monkeypatch.setenv("AI_PII_KEY", "")
     assert Settings(_env_file=None).environment == "production"
     monkeypatch.setenv("AI_PII_MODE", "off")
     with pytest.raises(ValidationError):
