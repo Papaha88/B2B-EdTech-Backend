@@ -287,11 +287,15 @@ async def create_assignments(
         await _assignable_lesson(session, user, lesson)
     targets = await resolve_targets(session, user, data.employee_ids, data.department_ids)
     if project_row is not None:
-        allowed = set(await session.scalars(
-            select(ProjectMember.user_id).where(ProjectMember.project_id == project_row.id)
-        ))
+        allowed = set(
+            await session.scalars(
+                select(ProjectMember.user_id).where(ProjectMember.project_id == project_row.id)
+            )
+        )
         if any(target.user.id not in allowed for target in targets):
-            raise ValidationError.single("employee_ids", "PROJECT_MEMBER_REQUIRED", "All learners must be project participants")
+            raise ValidationError.single(
+                "employee_ids", "PROJECT_MEMBER_REQUIRED", "All learners must be project participants"
+            )
         if lesson is not None and lesson.organization_id != user.organization_id:
             raise NotFoundError("Lesson not found")
         if course is not None and course.organization_id != user.organization_id:

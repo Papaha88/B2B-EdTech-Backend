@@ -112,9 +112,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     )
     assert retried.status_code == 201 and retried.json()["registration_key"]
     assert retried.json()["organization"]["id"] == pending.json()["organization"]["id"]
-    assert (
-        await client.post("/api/v1/auth/resend-verification", json={"email": email})
-    ).status_code == 200
+    assert (await client.post("/api/v1/auth/resend-verification", json={"email": email})).status_code == 200
     async with get_sessionmaker()() as session:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
@@ -125,9 +123,7 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         assert challenge is not None
         challenge.expires_at = challenge.created_at
         await session.commit()
-    expired = await client.post(
-        "/api/v1/auth/verify-email", json={"email": email, "code": "000000"}
-    )
+    expired = await client.post("/api/v1/auth/verify-email", json={"email": email, "code": "000000"})
     assert expired.status_code == 404
 
     wrong_email = "wrong-code@example.com"

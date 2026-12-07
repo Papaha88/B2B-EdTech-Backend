@@ -273,14 +273,15 @@ async def test_full_import_pages_shapes_and_repeats(
         for e in (await client.get("/api/v1/calendar/events", params=window(), headers=ah)).json()["items"]
     )
 
+    sync_started = datetime.now(UTC)
     assert await run_jobs() == 1
     request = cal.list_requests[0]
     assert request["singleEvents"] == "true" and "syncToken" not in request
     assert datetime.fromisoformat(request["timeMin"]) == pytest.approx(
-        NOW - 30 * DAY, abs=timedelta(minutes=5)
+        sync_started - 30 * DAY, abs=timedelta(minutes=5)
     )  # type: ignore[arg-type]
     assert datetime.fromisoformat(request["timeMax"]) == pytest.approx(
-        NOW + 90 * DAY, abs=timedelta(minutes=5)
+        sync_started + 90 * DAY, abs=timedelta(minutes=5)
     )  # type: ignore[arg-type]
     assert "attendees(self,responseStatus)" in request["fields"] and "email" not in request["fields"]
     # 11 events in the window, 3 per page: every page was read

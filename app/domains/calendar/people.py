@@ -108,8 +108,7 @@ async def departments(
                 )
                 .join(
                     User,
-                    (User.id == DepartmentMembership.user_id)
-                    | (User.department_id == member.c.id),
+                    (User.id == DepartmentMembership.user_id) | (User.department_id == member.c.id),
                 )
                 .where(Department.id.in_([d.id for d in found]), *_active(org_id))
                 .group_by(Department.id)

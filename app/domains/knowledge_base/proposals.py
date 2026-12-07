@@ -111,15 +111,17 @@ async def _notify_ids(session: AsyncSession, document: KBDocument, requester: uu
     ids = await spaces.effective_responsibles(session, document)
     project_id = await session.scalar(select(KBSpace.project_id).where(KBSpace.id == document.space_id))
     if project_id is not None:
-        project_responsibles = list(await session.scalars(
-            select(ProjectMember.user_id)
-            .join(Project, Project.id == ProjectMember.project_id)
-            .where(
-                ProjectMember.project_id == project_id,
-                ProjectMember.access_level == "responsible",
-                Project.archived_at.is_(None),
+        project_responsibles = list(
+            await session.scalars(
+                select(ProjectMember.user_id)
+                .join(Project, Project.id == ProjectMember.project_id)
+                .where(
+                    ProjectMember.project_id == project_id,
+                    ProjectMember.access_level == "responsible",
+                    Project.archived_at.is_(None),
+                )
             )
-        ))
+        )
         manager_id = await session.scalar(select(Project.manager_id).where(Project.id == project_id))
         ids = [*ids, *project_responsibles, manager_id]
     if not ids:

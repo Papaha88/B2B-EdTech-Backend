@@ -149,17 +149,14 @@ class DepartmentController(Controller):
                 return {
                     "department": node["department"],
                     "children": [
-                        scoped(child)
-                        for child in node["children"]
-                        if child["department"]["id"] in accessible
+                        scoped(child) for child in node["children"] if child["department"]["id"] in accessible
                     ],
                 }
 
             roots = [
                 scoped(node)
                 for department_id, node in by_id.items()
-                if department_id in accessible
-                and node["department"]["parent_id"] not in accessible
+                if department_id in accessible and node["department"]["parent_id"] not in accessible
             ]
         return msgspec.convert(roots, list[DepartmentTreeNode])
 
@@ -264,9 +261,7 @@ class DepartmentController(Controller):
             department.id
             for department in departments
             if any(department.path.startswith(path) for path in root_paths)
-            or check_permission(
-                current_user, "employees:read:department", department_path=department.path
-            )
+            or check_permission(current_user, "employees:read:department", department_path=department.path)
         }
 
     async def _authorize_department_read(
@@ -309,9 +304,7 @@ class DepartmentController(Controller):
         user_id: uuid.UUID,
     ) -> DepartmentMembershipResponse:
         await self._authorize_membership_change(db_session, current_user, department_id)
-        user, ids = await add_membership(
-            db_session, current_user.organization_id, department_id, user_id
-        )
+        user, ids = await add_membership(db_session, current_user.organization_id, department_id, user_id)
         return await self._membership_response(db_session, user, department_id, ids)
 
     @delete("/{department_id:uuid}/members/{user_id:uuid}", status_code=200)
@@ -323,9 +316,7 @@ class DepartmentController(Controller):
         user_id: uuid.UUID,
     ) -> DepartmentMembershipResponse:
         await self._authorize_membership_change(db_session, current_user, department_id)
-        user, ids = await remove_membership(
-            db_session, current_user.organization_id, department_id, user_id
-        )
+        user, ids = await remove_membership(db_session, current_user.organization_id, department_id, user_id)
         return await self._membership_response(db_session, user, department_id, ids)
 
     @get("/{department_id:uuid}/employees")

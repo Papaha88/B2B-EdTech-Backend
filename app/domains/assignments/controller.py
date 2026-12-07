@@ -150,19 +150,16 @@ class AssignmentController(Controller):
                 stmt = stmt.where(Assignment.employee_id == employee_id)
             if department_id:
                 dept = await get_department(db_session, current_user.organization_id, department_id)
-                stmt = (
-                    stmt.join(User, User.id == Assignment.employee_id)
-                    .where(
-                        User.organization_id == current_user.organization_id,
-                        User.id.in_(
-                            select(DepartmentMembership.user_id)
-                            .join(Department, Department.id == DepartmentMembership.department_id)
-                            .where(
-                                DepartmentMembership.organization_id == current_user.organization_id,
-                                Department.path.startswith(dept.path),
-                            )
-                        ),
-                    )
+                stmt = stmt.join(User, User.id == Assignment.employee_id).where(
+                    User.organization_id == current_user.organization_id,
+                    User.id.in_(
+                        select(DepartmentMembership.user_id)
+                        .join(Department, Department.id == DepartmentMembership.department_id)
+                        .where(
+                            DepartmentMembership.organization_id == current_user.organization_id,
+                            Department.path.startswith(dept.path),
+                        )
+                    ),
                 )
             if workspace_id:
                 stmt = stmt.join(Lesson, Lesson.id == Assignment.lesson_id).where(
@@ -174,7 +171,9 @@ class AssignmentController(Controller):
                 project_row = await project_service.project(db_session, current_user, project_id)
                 stmt = stmt.where(
                     Assignment.id.in_(
-                        select(ProjectLearning.assignment_id).where(ProjectLearning.project_id == project_row.id)
+                        select(ProjectLearning.assignment_id).where(
+                            ProjectLearning.project_id == project_row.id
+                        )
                     )
                 )
         elif department_id is not None:
@@ -182,19 +181,16 @@ class AssignmentController(Controller):
                 db_session, current_user, "assignments:read:department", department_id=department_id
             )
             dept = await get_department(db_session, current_user.organization_id, department_id)
-            stmt = (
-                stmt.join(User, User.id == Assignment.employee_id)
-                .where(
-                    User.organization_id == current_user.organization_id,
-                    User.id.in_(
-                        select(DepartmentMembership.user_id)
-                        .join(Department, Department.id == DepartmentMembership.department_id)
-                        .where(
-                            DepartmentMembership.organization_id == current_user.organization_id,
-                            Department.path.startswith(dept.path),
-                        )
-                    ),
-                )
+            stmt = stmt.join(User, User.id == Assignment.employee_id).where(
+                User.organization_id == current_user.organization_id,
+                User.id.in_(
+                    select(DepartmentMembership.user_id)
+                    .join(Department, Department.id == DepartmentMembership.department_id)
+                    .where(
+                        DepartmentMembership.organization_id == current_user.organization_id,
+                        Department.path.startswith(dept.path),
+                    )
+                ),
             )
         elif workspace_id is not None:
             await require_permission(db_session, current_user, "assignments:read", workspace_id=workspace_id)

@@ -72,7 +72,9 @@ async def add_membership(
     user_id: uuid.UUID,
 ) -> tuple[User, set[uuid.UUID]]:
     await lock_organization(session, organization_id)
-    user = await session.scalar(select(User).where(User.id == user_id, User.organization_id == organization_id))
+    user = await session.scalar(
+        select(User).where(User.id == user_id, User.organization_id == organization_id)
+    )
     if user is None:
         raise NotFoundError("Employee not found", code="EMPLOYEE_NOT_FOUND")
     department = await session.scalar(
@@ -121,7 +123,9 @@ async def remove_membership(
     user_id: uuid.UUID,
 ) -> tuple[User, set[uuid.UUID]]:
     await lock_organization(session, organization_id)
-    user = await session.scalar(select(User).where(User.id == user_id, User.organization_id == organization_id))
+    user = await session.scalar(
+        select(User).where(User.id == user_id, User.organization_id == organization_id)
+    )
     if user is None:
         raise NotFoundError("Employee not found", code="EMPLOYEE_NOT_FOUND")
     department = await session.scalar(

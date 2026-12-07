@@ -511,13 +511,9 @@ async def delete_department(session: AsyncSession, user: CurrentUser, dept_id: u
     await lock_tree(session, user.organization_id)
     dept = await get_department(session, user.organization_id, dept_id)
     has_children = await session.scalar(select(Department.id).where(Department.parent_id == dept.id).limit(1))
-    has_users = await session.scalar(
-        select(User.id).where(User.department_id == dept.id).limit(1)
-    )
+    has_users = await session.scalar(select(User.id).where(User.department_id == dept.id).limit(1))
     has_memberships = await session.scalar(
-        select(DepartmentMembership.user_id)
-        .where(DepartmentMembership.department_id == dept.id)
-        .limit(1)
+        select(DepartmentMembership.user_id).where(DepartmentMembership.department_id == dept.id).limit(1)
     )
     if has_children or has_users or has_memberships:
         raise _rule("DEPARTMENT_NOT_EMPTY", "Department has children or employees")

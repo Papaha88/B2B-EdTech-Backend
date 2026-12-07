@@ -65,8 +65,10 @@ async def scenario(ctx: ChatContext) -> Reply:
         event_id = uuid.UUID(payload["event_id"])
         if payload.get("project_id") is not None:
             payload["project_id"] = str(uuid.UUID(str(payload["project_id"])))
-    except (ValueError, TypeError):
-        raise ValidationError.single("message", "INVALID_MEETING_REQUEST", "Укажите встречу и проект.") from None
+    except ValueError, TypeError:
+        raise ValidationError.single(
+            "message", "INVALID_MEETING_REQUEST", "Укажите встречу и проект."
+        ) from None
     event = await meeting_for(ctx.session, ctx.user, event_id, write=True)
     job = await ready(ctx.session, event.id)
     projects = await candidates(ctx.session, ctx.user)

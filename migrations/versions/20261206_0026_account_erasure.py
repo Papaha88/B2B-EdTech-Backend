@@ -20,7 +20,9 @@ def upgrade() -> None:
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_index(
-        "ix_account_erasures_pending", "account_erasures", ["created_at"],
+        "ix_account_erasures_pending",
+        "account_erasures",
+        ["created_at"],
         postgresql_where=sa.text("completed_at IS NULL"),
     )
 

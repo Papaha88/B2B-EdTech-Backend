@@ -57,9 +57,7 @@ async def metrics_for(
         extra_member = select(DepartmentMembership.user_id).where(
             DepartmentMembership.organization_id == organization_id
         )
-        user_filter.append(
-            User.department_id.is_(None) & ~User.id.in_(extra_member)
-        )
+        user_filter.append(User.department_id.is_(None) & ~User.id.in_(extra_member))
         users = select(User.id).where(*user_filter)
     else:
         matching_department_ids = select(Department.id).where(
