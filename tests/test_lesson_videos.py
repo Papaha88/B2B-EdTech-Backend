@@ -186,7 +186,9 @@ async def test_video_file_block_requires_canonical_asset_id(client: AsyncTestCli
         assert_field_error(resp, "payload.asset_id", "INVALID_ASSET_ID")
 
 
-async def test_video_file_block_rejects_uppercase_asset_id(client: AsyncTestClient[Litestar]) -> None:
+async def test_video_file_block_accepts_uppercase_asset_id_as_lowercase(
+    client: AsyncTestClient[Litestar],
+) -> None:
     org = await register(client)
     lesson_id = await new_lesson(client, org)
     asset_id = await uploaded(client, org, lesson_id)
@@ -196,7 +198,8 @@ async def test_video_file_block_rejects_uppercase_asset_id(client: AsyncTestClie
         json={"type": "video_file", "payload": {"asset_id": asset_id.upper()}},
         headers=org.h,
     )
-    assert_field_error(resp, "payload.asset_id", "INVALID_ASSET_ID")
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["payload"] == {"asset_id": asset_id.lower()}
 
 
 async def test_playback_access_rules(client: AsyncTestClient[Litestar]) -> None:
