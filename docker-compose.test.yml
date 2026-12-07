@@ -16,6 +16,22 @@ services:
       timeout: 3s
       retries: 30
 
+  clickhouse-test:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_USER: edtech
+      CLICKHOUSE_PASSWORD: edtech
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    tmpfs:
+      - /var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   tests:
     build: { context: ., target: dev }
     environment:
@@ -31,6 +47,12 @@ services:
       AI_EMBEDDING_MODEL: ""
       LESSON_DOCUMENT_STORAGE_PATH: /tmp/lesson-documents
       KB_FILE_STORAGE_PATH: /tmp/kb-files
+      CLICKHOUSE_HOST: clickhouse-test
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_USER: edtech
+      CLICKHOUSE_PASSWORD: edtech
+      CLICKHOUSE_DATABASE: edtech_analytics_test
     command: ["pytest", "-q"]
     depends_on:
       postgres-test: { condition: service_healthy }
+      clickhouse-test: { condition: service_healthy }

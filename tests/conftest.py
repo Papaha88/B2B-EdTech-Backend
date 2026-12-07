@@ -19,6 +19,7 @@ os.environ.setdefault("AI_EMBEDDING_MODEL", "")  # tests never call a real embed
 os.environ.setdefault("LESSON_DOCUMENT_STORAGE_PATH", "/tmp/lesson-documents")
 os.environ.setdefault("LESSON_VIDEO_STORAGE_PATH", "/tmp/lesson-videos")
 os.environ.setdefault("KB_FILE_STORAGE_PATH", "/tmp/kb-files")
+os.environ.setdefault("CLICKHOUSE_DATABASE", "edtech_analytics_test")
 # tests talk to a fake Google (httpx.MockTransport), never to the real one
 os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client.apps.googleusercontent.com")
 os.environ.setdefault("GOOGLE_CLIENT_SECRET", "test-client-secret-value")
