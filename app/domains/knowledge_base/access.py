@@ -18,7 +18,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import ForbiddenError, NotFoundError
 from app.core.permissions import CurrentUser, check_permission
 from app.db.base import KBAccessLevel, KBSubjectType
-from app.db.models import Department, KBAccessRule, KBDocument, KBResponsible, KBSpace
+from app.db.models import (
+    Department,
+    KBAccessRule,
+    KBDocument,
+    KBResponsible,
+    KBSpace,
+    Project,
+    ProjectMember,
+    User,
+)
+from app.domains.access.service import custom_grants
+from app.domains.departments.memberships import department_ids
 
 SPACE_CREATE_PERMISSION = "kb:spaces:create"
 
@@ -49,12 +60,55 @@ _CODES: dict[Level, LevelCode] = {
 }
 
 
+def _can_read(permissions: set[str] | frozenset[str]) -> bool:
+    return bool({"kb.read", "kb.write"} & permissions)
+
+
 @dataclass(slots=True)
 class Principal:
     user: CurrentUser
     space_levels: dict[uuid.UUID, Level] = field(default_factory=dict)
     # (space_id, path of the document the rule is attached to, level)
     document_grants: list[tuple[uuid.UUID, str, Level]] = field(default_factory=list)
+    custom_space: dict[uuid.UUID, set[str]] = field(default_factory=dict)
+    custom_documents: list[tuple[uuid.UUID, str, frozenset[str]]] = field(default_factory=list)
+    project_managed_spaces: set[uuid.UUID] = field(default_factory=set)
+
+    def permits(self, space_id: uuid.UUID, required: Level, path: str | None = None) -> bool:
+        if self.level(space_id, path) >= required:
+            return True
+        action = {
+            Level.view: "kb.read",
+            Level.edit: "kb.write",
+            Level.approve: "kb.approve",
+            Level.manage: "kb.manage",
+        }[required]
+        if required == Level.view and _can_read(self.custom_space.get(space_id, set())):
+            return True
+        if action in self.custom_space.get(space_id, set()):
+            return True
+        return path is not None and any(
+            space == space_id
+            and path.startswith(prefix)
+            and (
+                _can_read(permissions)
+                if required == Level.view
+                else action in permissions
+            )
+            for space, prefix, permissions in self.custom_documents
+        )
+
+    def capabilities(self, space_id: uuid.UUID, path: str | None = None) -> list[str]:
+        return [
+            action
+            for required, action in (
+                (Level.view, "read"),
+                (Level.edit, "write"),
+                (Level.approve, "approve"),
+                (Level.manage, "manage"),
+            )
+            if self.permits(space_id, required, path)
+        ]
 
     @property
     def is_admin(self) -> bool:
@@ -76,7 +130,12 @@ class Principal:
     def space_ids(self) -> set[uuid.UUID]:
         """Spaces where the user sees at least one document."""
         visible = {s for s, lvl in self.space_levels.items() if lvl >= Level.view}
-        return visible | {s for s, _, lvl in self.document_grants if lvl >= Level.view}
+        return (
+            visible
+            | {s for s, _, lvl in self.document_grants if lvl >= Level.view}
+            | {s for s, permissions in self.custom_space.items() if _can_read(permissions)}
+            | {s for s, _, permissions in self.custom_documents if _can_read(permissions)}
+        )
 
     def viewable(
         self, space_column: ColumnElement[uuid.UUID], path_column: ColumnElement[str]
@@ -85,11 +144,15 @@ class Principal:
         if self.is_admin:
             return true()
         full = [s for s, lvl in self.space_levels.items() if lvl >= Level.view]
+        full.extend(s for s, permissions in self.custom_space.items() if _can_read(permissions))
         conditions: list[ColumnElement[bool]] = []
         if full:
             conditions.append(space_column.in_(full))
         for space_id, path, lvl in self.document_grants:
             if lvl >= Level.view and space_id not in full:
+                conditions.append(and_(space_column == space_id, path_column.startswith(path)))
+        for space_id, path, permissions in self.custom_documents:
+            if _can_read(permissions) and space_id not in full:
                 conditions.append(and_(space_column == space_id, path_column.startswith(path)))
         return or_(*conditions) if conditions else false()
 
@@ -101,10 +164,21 @@ class Principal:
 
 
 async def _department_ancestors(session: AsyncSession, user: CurrentUser) -> list[uuid.UUID]:
-    if user.department_id is None:
+    member = await session.scalar(
+        select(User).where(User.id == user.id, User.organization_id == user.organization_id)
+    )
+    if member is None:
         return []
-    path = await session.scalar(select(Department.path).where(Department.id == user.department_id))
-    return [uuid.UUID(p) for p in (path or "").strip("/").split("/") if p]
+    memberships = await department_ids(session, member)
+    if not memberships:
+        return []
+    paths = await session.scalars(
+        select(Department.path).where(
+            Department.id.in_(memberships), Department.organization_id == user.organization_id
+        )
+    )
+    ancestors = {uuid.UUID(part) for path in paths for part in path.strip("/").split("/") if part}
+    return sorted(ancestors)
 
 
 async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
@@ -161,6 +235,75 @@ async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
                     result.space_levels[space_id] = lvl
             else:
                 result.document_grants.append((space_id, path, lvl))
+        project_rights = await session.execute(
+            select(KBSpace.id, ProjectMember.access_level)
+            .join(Project, Project.id == KBSpace.project_id)
+            .join(ProjectMember, ProjectMember.project_id == Project.id)
+            .where(
+                KBSpace.organization_id == user.organization_id,
+                KBSpace.archived_at.is_(None),
+                Project.archived_at.is_(None),
+                ProjectMember.user_id == user.id,
+            )
+        )
+        for space_id, access_level in project_rights:
+            result.project_managed_spaces.add(space_id)
+            actions = {
+                "reader": {"kb.read"},
+                "editor": {"kb.read", "kb.write"},
+                "responsible": {"kb.read", "kb.write", "kb.approve"},
+            }[access_level]
+            result.custom_space.setdefault(space_id, set()).update(actions)
+        custom = await custom_grants(session, user)
+        if custom:
+            spaces = list(
+                await session.scalars(
+                    select(KBSpace).where(
+                        KBSpace.organization_id == user.organization_id, KBSpace.archived_at.is_(None)
+                    )
+                )
+            )
+            departments_by_id = {
+                d.id: d
+                for d in await session.scalars(
+                    select(Department).where(Department.organization_id == user.organization_id)
+                )
+            }
+            for grant in custom:
+                if grant.boundary == "kb_document":
+                    document = await session.scalar(
+                        select(KBDocument)
+                        .join(KBSpace, KBSpace.id == KBDocument.space_id)
+                        .where(
+                            KBDocument.id == grant.boundary_id,
+                            KBDocument.organization_id == user.organization_id,
+                            KBDocument.archived_at.is_(None),
+                            KBSpace.archived_at.is_(None),
+                        )
+                    )
+                    if document is not None:
+                        result.custom_documents.append((document.space_id, document.path, grant.permissions))
+                    continue
+                for space in spaces:
+                    matches_boundary = grant.boundary == "organization" or (
+                        grant.boundary == "kb_space" and space.id == grant.boundary_id
+                    )
+                    if grant.boundary == "department":
+                        root = (
+                            departments_by_id.get(grant.boundary_id)
+                            if grant.boundary_id is not None
+                            else None
+                        )
+                        target = (
+                            departments_by_id.get(space.department_id)
+                            if space.department_id is not None
+                            else None
+                        )
+                        matches_boundary = (
+                            root is not None and target is not None and target.path.startswith(root.path)
+                        )
+                    if matches_boundary:
+                        result.custom_space.setdefault(space.id, set()).update(grant.permissions)
     cache[user.id] = result
     return result
 
@@ -184,9 +327,11 @@ async def get_space(
         raise NotFoundError("Knowledge base not found")
     who = await principal(session, user)
     level = who.level(space.id)
-    if level < Level.view and space.id not in who.space_ids():
+    if not who.permits(space.id, Level.view) and space.id not in who.space_ids():
         raise NotFoundError("Knowledge base not found")
-    if required > Level.view and level < required:
+    if space.project_id is not None and required == Level.manage and space.id in who.project_managed_spaces:
+        return space, level
+    if required > Level.view and not who.permits(space.id, required):
         raise ForbiddenError("Insufficient rights in this knowledge base")
     return space, level
 
@@ -214,9 +359,10 @@ async def get_document(
     document = await session.scalar(stmt)
     if document is None:
         raise NotFoundError("Document not found")
-    level = (await principal(session, user)).document_level(document)
-    if level < Level.view:
+    who = await principal(session, user)
+    level = who.document_level(document)
+    if not who.permits(document.space_id, Level.view, document.path):
         raise NotFoundError("Document not found")
-    if level < required:
+    if not who.permits(document.space_id, required, document.path):
         raise ForbiddenError("Insufficient rights for this document")
     return document, level

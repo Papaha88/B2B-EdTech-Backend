@@ -82,7 +82,7 @@ infrastructure/ config, db engine/session, workers
 2. **JWT auth** (Litestar `JWTAuth`).
 3. **RequestId** — генерирует `uuid4` на запрос, кладёт в `scope["request_id"]` и в contextvar (подхватывается аудитом и телом ошибок).
 4. **Security headers** — `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
-5. **Rate limit** — только для `/auth/login|register|activate|organization|refresh`: `RATE_LIMIT_ATTEMPTS` (10) запросов в минуту.
+5. **Rate limit** — защита от подбора, только для эндпоинтов `/auth/*` с угадываемыми секретами (`login`, `register`, `activate`, `organization`, `verify-email` и т. п.): `RATE_LIMIT_ATTEMPTS` (10) запросов в минуту на `IP + путь`. `/auth/refresh` не ограничивается: refresh-токен подписан, подбирать нечего, а фронтенд вызывает его при каждой загрузке страницы.
 
 CORS: `CORS_ORIGINS` (через запятую), `allow_headers=*`, `expose_headers=[X-App-Version, X-Min-Client-Version, ETag]`.
 
@@ -125,7 +125,7 @@ Payload несёт только ID и технические поля (ника�
 | Цикл | Тип | Что делает |
 |---|---|---|
 | `outbox_publisher_loop` | poll PG | Outbox → Kafka (§4.3) |
-| `analytics_consumer_loop` | Kafka, group `edtech-analytics` | Батчами пишет **все** события в ClickHouse (§4.5). Ручной commit offset только после успешного insert (at-least-once); битые сообщения пропускает |
+| `analytics_consumer_loop` | Kafka, group `edtech-analytics` | Батчами пишет события в ClickHouse (§4.5), пропуская события удалённых аккаунтов. Ручной commit offset только после успешного insert (at-least-once); битые сообщения пропускает |
 | `notifications_consumer_loop` | Kafka, group `edtech-notifications` | На событие `notification.requested` сразу отправляет конкретный `EmailTask` (`payload.email_task_id`) |
 | `email_worker_loop` | poll PG | Страховочный опрос `email_tasks` со статусом `pending` (до 20 шт., `FOR UPDATE SKIP LOCKED`), экспоненциальный backoff `EMAIL_RETRY_BACKOFF_SECONDS * 2^(attempts-1)`, после `EMAIL_MAX_RETRIES` (3) → `failed` |
 | `in_app_notifications_consumer_loop` | Kafka, group `edtech-in-app-notifications` | По правилам (§4.7) создаёт строки `notifications`; на `attempt.completed` также начисляет достижения |
@@ -150,6 +150,16 @@ CREATE TABLE IF NOT EXISTS edtech_analytics.events (
 
 Это append-only read model для аналитики/BI. **Важно:** HTTP-эндпоинты аналитики сейчас считают всё по PostgreSQL (source of truth); ClickHouse только накапливает поток событий (в ответах аналитики есть поле `eventual_consistency_note`). При переписывании можно перевести тяжёлые агрегаты на ClickHouse, но контракт ответов должен остаться прежним.
 
+**Аналитика ИИ** (исключение из правила выше: считается в ClickHouse). DDL — `app/domains/analytics/clickhouse_schema.py` (`ensure_schema`, вызывается консьюмером и API при первом подключении). Поверх `events` materialized views строят типизированные таблицы:
+
+| Таблица | Источник | Ключ / движок |
+|---|---|---|
+| `ai_requests` | `ai.request_finished`, одна строка на запрос | `ReplacingMergeTree`, `ORDER BY (organization_id, toDate(occurred_at), event_id)` |
+| `ai_llm_calls` | `ai.request_finished`, `ARRAY JOIN payload.calls` — строка на вызов модели | то же + `call_index` |
+| `ai_feedback` | `ai.feedback_submitted`, последняя оценка сообщения | `ReplacingMergeTree(occurred_at)`, `ORDER BY (organization_id, message_id)` |
+
+Запросы читают с `FINAL` (доставка at-least-once). TTL нет — история KPI не удаляется, в отличие от `ai_chat_logs`. Тексты промптов и ответов в ClickHouse не попадают. При удалении аккаунта в этих таблицах `user_id` обнуляется (`ALTER … UPDATE`), счётчики сохраняются; сырые `events` удаляются как раньше.
+
 ### 4.6. Redis
 
 Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL`, зависимость `redis>=5`) и предназначен для **rate limiting и кэша**. В текущем коде клиент Redis фактически не подключён: rate limit Litestar работает на in-memory store (лимит считается отдельно в каждом процессе/реплике). **При переписывании:** использовать Redis как store для `RateLimitConfig` Litestar (общий лимит на все реплики) и, при необходимости, как кэш (например, дерево департаментов, лидерборд, справочник планов).
@@ -163,7 +173,7 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 | CSV | `csv_import.started`, `csv_import.completed` |
 | Департаменты | `department.created`, `department.updated` (rename/restore), `department.moved`, `department.archived`, `department.deleted` |
 | Курсы | `course.created`, `course.updated`, `course.deleted`, `course.assigned` |
-| Уроки | `lesson.created`, `lesson.updated` (метаданные, добавление/удаление блока), `lesson.deleted`, `lesson.published`, `lesson.image_uploaded`, `lesson.block_order_changed`, `lesson.review_submitted` |
+| Уроки | `lesson.created`, `lesson.updated` (метаданные, добавление/удаление блока), `lesson.deleted`, `lesson.published`, `lesson.image_uploaded`, `lesson.video_uploaded`, `lesson.block_order_changed`, `lesson.review_submitted` |
 | Назначения / прохождение | `assignment.created`, `assignment.revoked`, `attempt.started`, `attempt.answer_submitted`, `attempt.completed`, `achievement.earned` |
 | Прочее | `notification.requested` (создан EmailTask), `notification_template.updated`, `audit.action_recorded` (на каждую запись аудита), `subscription.viewed` |
 
@@ -328,6 +338,18 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 
 Ниже пути указаны относительно `/api/v1`. «Доступ» — кто может вызвать (сверх аутентификации).
 
+### Самоудаление аккаунта
+
+`DELETE /me` с действующим access-токеном и JSON `{"password": "текущий пароль"}` удаляет
+аккаунт вызывающего пользователя. Неверный пароль возвращает `401`. После ответа `204`
+старые access- и refresh-токены больше не действуют, а email можно зарегистрировать снова.
+
+Связанные строки PostgreSQL удаляются в той же транзакции. Воркер повторяет очистку
+аналитики ClickHouse, потоков запусков в Redis и файлов личных диалогов ИИ до успеха.
+Общие материалы организации сохраняются. Уже опубликованные сообщения Kafka остаются
+до истечения срока хранения топика. При их повторном чтении записи с UUID удалённого
+пользователя пропускаются при загрузке в ClickHouse.
+
 ### 7.0. Сводная таблица
 
 | # | Метод и путь | Доступ | Назначение |
@@ -385,6 +407,9 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 | 51 | `DELETE /lessons/{id}/blocks/{block_id}` | `lessons:manage` | удалить блок из draft |
 | 52 | `POST /lessons/{id}/images` | `lessons:manage` | загрузить картинку (multipart) |
 | 53 | `GET /lessons/images/{asset_id}` | по доступу к уроку | получить картинку |
+| 53a | `POST /lessons/{id}/videos` | `lessons:manage` | загрузить видео MP4/WebM (multipart) |
+| 53b | `GET /lessons/videos/{asset_id}/playback` | по доступу к уроку | короткоживущий URL стрима |
+| 53c | `GET /lessons/videos/{asset_id}/stream?token=` | токен из playback | байты видео, HTTP Range |
 | 54 | `POST /lessons/{id}/publish` | `lessons:publish` | опубликовать draft |
 | 55 | `GET /lessons/{id}/versions` | admin / methodist / `lessons:manage` | список версий |
 | 56 | `GET /lessons/{id}/versions/{n}` | зависит от роли | версия с блоками |
@@ -584,6 +609,12 @@ admin — все сотрудники организации (опциональ
 
 **`GET /lessons/images/{asset_id}`** — отдаёт байты. Asset своей организации. admin — любой; остальным — только если asset используется в блоке опубликованной/архивной версии опубликованного урока, и: employee — назначен этот урок; methodist — всегда; прочие — `courses:read` на workspace урока. Иначе `404`. Заголовки: `Cache-Control: private, max-age=31536000, immutable`, `ETag: "<sha256>"`, `If-None-Match` → `304`.
 
+**`POST /lessons/{id}/videos`** — `lessons:manage`. `multipart/form-data`, поле `file`. Ограничения: обязателен (`FILE_REQUIRED`), не пуст (`EMPTY_FILE`), ≤ `LESSON_VIDEO_MAX_FILE_SIZE_BYTES` (1 ГиБ, `FILE_TOO_LARGE`), формат по сигнатуре: MP4 (`ftyp`) или WebM (EBML с doctype `webm`), иначе `UNSUPPORTED_VIDEO_TYPE`. Транскодирования нет: кодек должен воспроизводиться браузером (H.264/AAC, VP9/Opus). Файл пишется чанками в `LESSON_VIDEO_STORAGE_PATH/<uuid4hex><ext>`, создаётся `Asset` (mime, size, SHA-256). Событие `lesson.video_uploaded`. Ответ `{id, mime_type, size_bytes, checksum}`. Видео используют в блоке `video_file` через `asset_id`.
+
+**`GET /lessons/videos/{asset_id}/playback`** — доступ как у `GET /lessons/images/{asset_id}`, но по блокам `video_file`; иначе `404`. Ответ `{url, expires_at}`: `url` = `/api/v1/lessons/videos/{id}/stream?token=…`, токен подписан JWT-секретом, привязан к asset и живёт `LESSON_VIDEO_TICKET_TTL_MINUTES` (240). Нужен потому, что `<video>` не умеет слать `Authorization`.
+
+**`GET /lessons/videos/{asset_id}/stream?token=`** — без `Authorization`, авторизуется токеном (нет / невалиден / истёк / от другого asset → `401`). Один диапазон `Range: bytes=a-b`, `a-`, `-n` → `206` + `Content-Range`; без `Range`, несколько диапазонов или синтаксически неверный → `200` целиком; начало ≥ размера → `416` + `Content-Range: bytes */size`. Всегда `Accept-Ranges: bytes`, `Cache-Control: private, max-age=3600`.
+
 **`POST /lessons/{id}/publish`** — `lessons:publish`. Если draft'а нет и текущая версия уже published — вернуть её (идемпотентно). Иначе: draft должен иметь ≥1 блок (`EMPTY_LESSON`) и непустой title. Предыдущая published-версия → `archived` (flush до публикации новой — partial unique index). Draft → `published`, `published_at=now`, `duration_seconds = lesson.duration_seconds или оценка (§8.3)`. Урок: `status=published`, `current_version_id`, синхронизация title/description/retry_on_incorrect. Аудит + `lesson.published {version_number}`. Ответ `LessonVersionResponse {id, version_number, status, title, published_at, draft_revision, retry_on_incorrect}`.
 
 **`GET /lessons/{id}/versions`** — admin/methodist или `lessons:manage`. Список `LessonVersionResponse` по `version_number`.
@@ -640,7 +671,7 @@ admin — все сотрудники организации (опциональ
 - Идемпотентность: тот же `idempotency_key` → вернуть сохранённый результат с `duplicate: true`; если с ключом пришли другой блок/ответ → `409`.
 - Блок должен быть в версии попытки (`404`).
 - **Линейность:** новый ответ разрешён только на первый неотвеченный блок (`409 Blocks must be answered in order`). Повторный ответ на уже отвеченный блок — только при `retry_on_incorrect` версии, для вопроса с предыдущим неверным ответом (ответ заменяется на месте, `retried: true`).
-- Проверка ответа (§8.2); для невопросных блоков (text, image, video_link, definition_card) ответ — просто «просмотрено», `is_correct = null`, payload может быть `{}`.
+- Проверка ответа (§8.2); для невопросных блоков (text, image, video_link, video_file, definition_card) ответ — просто «просмотрено», `is_correct = null`, payload может быть `{}`.
 - Прогресс: `progress_percent = floor(отвечено / всего блоков * 100)`.
 - Событие `attempt.answer_submitted {block_id, block_type, is_correct, retried}`.
 Ответ `{answer_id, is_correct: bool|null, duplicate, retried}`.
@@ -680,6 +711,24 @@ admin — все сотрудники организации (опциональ
 **`GET /analytics/departments/{department_id}`** (admin или `analytics:read:department`) → `{department_id, name, status, <метрики поддерева>, children: [{department_id, name, status, <метрики поддерева ребёнка>}], eventual_consistency_note}`.
 
 **`GET /analytics/employees/export`** (admin) → `text/csv`, `Content-Disposition: attachment; filename=employees-report.csv`. Колонки: `employee_id, employee_name, department_path, assignment_status, progress_percent, score_percent`. Строка на каждое назначение (последняя попытка), сотрудники без назначений тоже попадают одной строкой. Аудит `data.exported`.
+
+### 7.14a. Аналитика ИИ (admin, своя организация, ClickHouse)
+
+Префикс `/ai/analytics`. Общие параметры: `date_from`, `date_to` (даты включительно в сутках `AI_QUOTA_UTC_OFFSET_HOURS`; по умолчанию последние 30 дней, максимум 366; `date_from > date_to` → 422), `surface` (`chat` | `kb_edit` | `agent`). ClickHouse недоступен → 503 `ANALYTICS_UNAVAILABLE`, остальное API работает.
+
+| Роут | Ответ |
+|---|---|
+| `GET /summary` | `requests`, `model_requests`, `active_users`, `succeeded/refused/failed/timed_out/cancelled/awaiting_input`, `error_rate`, `latency_ms{avg,p50,p95,max}`, `ttft_ms{avg,p50,p95}`, `sla_threshold_ms` (`AI_RESPONSE_SLA_MS`, 7000), `within_sla_rate`, токены, `kb_answer_rate`, `feedback{positive,negative,rated,positive_rate}`, `note` |
+| `GET /timeseries?granularity=day\|hour` | `points[{bucket, requests, active_users, failed, latency_p95_ms, prompt_tokens, completion_tokens}]`, пустые бакеты заполнены нулями |
+| `GET /models` | по модели: `requests, llm_calls, tokens, latency_p50_ms, latency_p95_ms, ttft_p50_ms, error_rate` (доля вызовов со `status=error`; вызов, прерванный таймаутом запроса, записывается как `error/timeout` и учитывается, отменённый пользователем — нет) |
+| `GET /scenarios` | по `surface`/`action_type`: запросы, люди, p50/p95, доля ошибок, токены |
+| `GET /users?limit` | топ пользователей (имя и email из PostgreSQL) |
+| `GET /failures?limit&cursor` | ошибки/таймауты/отмены, новые сверху, с `calls[]` по каждому вызову; keyset-курсор |
+| `GET /export` | `text/csv` — строка на запрос; аудит `data.exported` |
+
+Время ответа и SLA считаются по успешным запросам, дошедшим до модели (`status=ok`, `llm_calls>0`); отказы guard без вызова модели идут отдельным счётчиком.
+
+**Событие `ai.request_finished`** — одно на запрос чата/`kb_edit` и на сегмент выполнения агента (до завершения, ошибки, отмены или ожидания пользователя). Payload: `request_id, surface, action_type, conversation_id, message_id, run_id, provider_type, model, status (ok|refused|error|timeout|cancelled|awaiting_input), error_kind, latency_ms, ttft_ms, queue_wait_ms, llm_calls, tool_calls, prompt_tokens, completion_tokens, is_from_kb, origin, calls[]`. Неуспешный запрос чата пишет событие в отдельной транзакции (основная откатывается). Время меряет `TracingLLMClient` (`app/domains/ai/telemetry.py`): задержка и время до первого фрагмента стрима каждого вызова. Прогрев воркера в метрики не попадает.
 
 ### 7.15. Лидерборд, достижения, подписка
 
@@ -735,12 +784,13 @@ admin — все сотрудники организации (опциональ
  "lesson":{"id","title","description","tags","duration_seconds","retry_on_incorrect"},
  "version":{"id","version_number","published_at"},
  "blocks":[{"id","type","position","payload"}],           // без ключей ответов
- "resources":[{"resource_id","block_id","kind":"image|external_video","url","mime_type","size_bytes",
-               "checksum_sha256","provider","offline_available","reason":"external_provider|missing|null"}],
+ "resources":[{"resource_id","block_id","kind":"image|external_video|video_file","url","mime_type","size_bytes",
+               "checksum_sha256","provider","offline_available","reason":"external_provider|missing|streaming_only|null"}],
  "limitations":[...],"json_bytes","resources_bytes","total_bytes"}
 ```
 - картинка (asset своей орг) → `offline_available: true`, `url` = `/api/v1/lessons/images/{id}`; отсутствующий asset → `false`, `reason: missing`;
 - `video_link` → `kind: external_video`, `provider` ∈ youtube/vimeo/rutube/external, `offline_available: false`;
+- `video_file` → `kind: video_file`, `url` = playback-эндпоинт, `offline_available: false`, `reason: streaming_only`;
 - `package_version` = `"v1:" + sha256(canonical_json({format, version_id, blocks, resources}))[:24]` — меняется только при изменении скачиваемого содержимого;
 - `ETag: "<package_version>"`, `Cache-Control: private, no-cache`; `If-None-Match` совпал → `304`.
 
@@ -760,6 +810,7 @@ admin — все сотрудники организации (опциональ
 |---|---|---|
 | `text` | `{content}` | непустая строка |
 | `image` | `{asset_id, alt?}` | `asset_id` — строка-UUID в каноническом виде (`INVALID_ASSET_ID`) |
+| `video_file` | `{asset_id}` | `asset_id` — строка-UUID в каноническом виде (`INVALID_ASSET_ID`); видео загружается через `POST /lessons/{id}/videos` |
 | `video_link` | `{url}` | только `https`, хост `youtube.com`, `youtu.be`, `vimeo.com`, `rutube.ru` или их поддомены (`UNSAFE_URL` / `PROVIDER_NOT_ALLOWED`) |
 | `question_single` | `{prompt, options: {key: label}, correct_option_key}` | 2..10 опций с непустыми ключом и текстом; `correct_option_key` ∈ ключи |
 | `question_multiple` | `{prompt, options, correct_option_keys: [..]}` | непустое уникальное подмножество ключей; сохраняется отсортированным + `scoring_policy: "exact_set_v1"` |
@@ -781,7 +832,7 @@ admin — все сотрудники организации (опциональ
 
 ### 8.3. Оценка длительности (при публикации, если `duration_seconds` урока не задан)
 
-`text`: длина `content` / 15 с (≈900 симв/мин); вопрос: 30 с; `definition_card`: 10 с; `image`: 5 с; `video_link`: 0. Итог `int(total)`, минимум 60.
+`text`: длина `content` / 15 с (≈900 симв/мин); вопрос: 30 с; `definition_card`: 10 с; `image`: 5 с; `video_link`, `video_file`: 0. Итог `int(total)`, минимум 60.
 
 ---
 

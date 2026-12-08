@@ -3,8 +3,8 @@
 Every mutating API call of the agent is recorded with how to undo it. Undo is semantic (compensating API
 calls made as the user), not a database restore: creations are deleted, updates restore the
 previous values, assignments are revoked. Operations that cannot be undone through the API (deletions,
-publishing a new version of an existing lesson, sent invitations) are marked irreversible — the agent asks
-for confirmation before deletions anyway.
+publishing a new version of an existing lesson, sent invitations) are marked irreversible; whether the agent
+asks before running them depends on the conversation's permission mode (see `modes.py`).
 """
 
 import html
@@ -62,6 +62,7 @@ class ActionSpec:
     creates: str | None = None  # entity type created (id taken from the response)
     parent: tuple[str, str] | None = None  # (entity type, path param) the action belongs to
     note: str | None = None
+    safe: bool = False
 
     @property
     def pattern(self) -> re.Pattern[str]:
@@ -77,6 +78,7 @@ BLOCK_TYPE_LABELS = {
     "text": "Текст",
     "image": "Картинка",
     "video_link": "Видео",
+    "video_file": "Видеофайл",
     "question_single": "Вопрос с одним ответом",
     "question_multiple": "Вопрос с несколькими ответами",
     "question_matching": "Вопрос на сопоставление",
@@ -492,6 +494,7 @@ SPECS: tuple[ActionSpec, ...] = (
         "/notification-templates/{template_key}/preview",
         lambda c: "Предпросмотр шаблона письма",
         lambda c: [],
+        safe=True,
     ),
     ActionSpec(
         "PATCH",
@@ -501,9 +504,15 @@ SPECS: tuple[ActionSpec, ...] = (
         snapshot="/me",
     ),
     ActionSpec(
-        "POST", "/notifications/{notification_id}/read", lambda c: "Отметка уведомления", lambda c: []
+        "POST",
+        "/notifications/{notification_id}/read",
+        lambda c: "Отметка уведомления",
+        lambda c: [],
+        safe=True,
     ),
-    ActionSpec("POST", "/notifications/read-all", lambda c: "Отметка всех уведомлений", lambda c: []),
+    ActionSpec(
+        "POST", "/notifications/read-all", lambda c: "Отметка всех уведомлений", lambda c: [], safe=True
+    ),
 )
 
 _COMPILED = [(spec, spec.pattern) for spec in SPECS]

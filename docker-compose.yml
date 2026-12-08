@@ -18,13 +18,19 @@ x-app-env: &app-env
   SMTP_PASSWORD: ${SMTP_PASSWORD:-}
   SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
   SMTP_SENDER_EMAIL: ${SMTP_SENDER_EMAIL:-no-reply@edtech.local}
-  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:5173}
   APP_VERSION: ${APP_VERSION:-dev}
   MIN_CLIENT_VERSION: ${MIN_CLIENT_VERSION:-}
   STATIC_DIR: ${STATIC_DIR:-}
   LESSON_IMAGE_STORAGE_PATH: /data/lesson-images
+  LESSON_VIDEO_STORAGE_PATH: /data/lesson-videos
   AI_BASE_URL: ${AI_BASE_URL:-https://api.a6api.vip/v1}
   AI_API_KEY: ${AI_API_KEY:-}
+  AI_WEB_SEARCH_URL: ${AI_WEB_SEARCH_URL-http://searxng:8080/search}
+  AI_WEB_TIMEOUT_SECONDS: ${AI_WEB_TIMEOUT_SECONDS:-20}
+  AI_WEB_MAX_RESPONSE_BYTES: ${AI_WEB_MAX_RESPONSE_BYTES:-5242880}
+  AI_WEB_MAX_RESULTS: ${AI_WEB_MAX_RESULTS:-5}
+  AI_WEB_PAGE_CHARS: ${AI_WEB_PAGE_CHARS:-12000}
   AI_SECRETS_KEY: ${AI_SECRETS_KEY:-}
   GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
   GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
@@ -39,6 +45,15 @@ x-app-env: &app-env
   COLLAB_INTERNAL_SECRET: ${COLLAB_INTERNAL_SECRET:-dev-collab-secret-change-me}
 
 services:
+  searxng:
+    image: searxng/searxng:latest
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-dev-searxng-secret-change-me}
+      FORCE_OWNERSHIP: "false"
+    volumes:
+      - ./config/searxng.yml:/etc/searxng/settings.yml:ro
+    restart: unless-stopped
+
   postgres:
     image: pgvector/pgvector:pg17
     environment:
@@ -119,16 +134,37 @@ services:
     restart: "no"
 
   api:
-    image: edtech-backend:latest
-    environment: *app-env
+    build: { context: ., target: "${TRANSCRIPTION_IMAGE_TARGET:-transcription-fast-api}" }
+    image: edtech-backend-api:local
+    init: true
+    environment:
+      <<: *app-env
+      HF_TOKEN: ${HF_TOKEN:-}
+      TRANSCRIPTION_DEVICE: ${TRANSCRIPTION_DEVICE:-cpu}
+      TRANSCRIPTION_ENGINE: ${TRANSCRIPTION_ENGINE:-faster-whisper}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-}
+      TRANSCRIPTION_COMPUTE_TYPE: ${TRANSCRIPTION_COMPUTE_TYPE:-}
+      TRANSCRIPTION_CPU_THREADS: ${TRANSCRIPTION_CPU_THREADS:-4}
+      TRANSCRIPTION_BATCH_SIZE: ${TRANSCRIPTION_BATCH_SIZE:-}
+      TRANSCRIPTION_LANGUAGE: ${TRANSCRIPTION_LANGUAGE:-ru}
+      TRANSCRIPTION_MODEL_CACHE_DIR: ${TRANSCRIPTION_MODEL_CACHE_DIR:-/data/transcription-models}
+      TRANSCRIPTION_MEETING_SPOOL_DIR: ${TRANSCRIPTION_MEETING_SPOOL_DIR:-/data/transcription-models/meeting-recordings}
+      TRANSCRIPTION_DIARIZATION_MODEL: ${TRANSCRIPTION_DIARIZATION_MODEL:-pyannote/speaker-diarization-community-1}
+      TRANSCRIPTION_MAX_FILE_SIZE_MB: ${TRANSCRIPTION_MAX_FILE_SIZE_MB:-200}
+      TRANSCRIPTION_MAX_DURATION_MINUTES: ${TRANSCRIPTION_MAX_DURATION_MINUTES:-180}
+      TRANSCRIPTION_MAX_CONCURRENT_JOBS: ${TRANSCRIPTION_MAX_CONCURRENT_JOBS:-1}
+      TRANSCRIPTION_TIMEOUT_SECONDS: ${TRANSCRIPTION_TIMEOUT_SECONDS:-7200}
+      TRANSCRIPTION_OFFLINE: ${TRANSCRIPTION_OFFLINE:-false}
     ports:
       - "8000:8000"
-    volumes: &app-volumes
+    volumes:
       - uploads:/data/lesson-images
+      - lesson_videos:/data/lesson-videos
       - ai_attachments:/data/ai-attachments
       - lesson_documents:/data/lesson-documents
       - kb_files:/data/kb-files
       - ./config:/app/config:ro
+      - transcription_models:/data/transcription-models
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
@@ -150,16 +186,46 @@ services:
 
   workers:
     image: edtech-backend:latest
-    environment: *app-env
+    environment:
+      <<: *app-env
+      WORKER_LOOPS_EXCLUDE: ai_agent
     command: ["python", "-m", "app.workers"]
     # the AI agent runs API calls in-process here, so it needs the same file storage and model config
-    volumes: *app-volumes
+    volumes:
+      - uploads:/data/lesson-images
+      - ai_attachments:/data/ai-attachments
+      - lesson_documents:/data/lesson-documents
+      - kb_files:/data/kb-files
+      - ./config:/app/config:ro
     healthcheck:
       disable: true
     depends_on:
       migrate: { condition: service_completed_successfully }
       kafka: { condition: service_healthy }
       clickhouse: { condition: service_healthy }
+      searxng: { condition: service_started }
+    restart: unless-stopped
+
+  # The admin AI agent queue in its own process: scale it with replicas without duplicating other loops.
+  ai-worker:
+    image: edtech-backend:latest
+    environment:
+      <<: *app-env
+      WORKER_LOOPS: ai_agent
+    command: ["python", "-m", "app.workers"]
+    volumes:
+      - uploads:/data/lesson-images
+      - ai_attachments:/data/ai-attachments
+      - lesson_documents:/data/lesson-documents
+      - kb_files:/data/kb-files
+      - ./config:/app/config:ro
+    stop_grace_period: 90s
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
+      searxng: { condition: service_started }
     restart: unless-stopped
 
 volumes:
@@ -167,6 +233,8 @@ volumes:
   kafkadata:
   chdata:
   uploads:
+  lesson_videos:
   ai_attachments:
   lesson_documents:
   kb_files:
+  transcription_models:

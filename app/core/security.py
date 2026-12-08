@@ -186,21 +186,45 @@ def create_stream_ticket(*, user_id: uuid.UUID, organization_id: uuid.UUID, run_
     )
 
 
-def decode_stream_ticket(encoded: str) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
-    """Return (organization_id, user_id, run_id) or raise NotAuthorizedException."""
+def _decode_ticket(encoded: str, token_type: str, scope_claim: str) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Return (organization_id, user_id, scope id) of a scoped ticket or raise NotAuthorizedException."""
     settings = get_settings()
     try:
         token = Token.decode(
             encoded_token=encoded, secret=settings.jwt_secret, algorithm=settings.jwt_algorithm
         )
-        if token.extras.get("token_type") != "ai_stream":
+        if token.extras.get("token_type") != token_type:
             raise NotAuthorizedException("Invalid token type")
         return (
             uuid.UUID(token.sub),
             uuid.UUID(str(token.extras["user_id"])),
-            uuid.UUID(str(token.extras["run_id"])),
+            uuid.UUID(str(token.extras[scope_claim])),
         )
     except NotAuthorizedException:
         raise
     except Exception as exc:
-        raise NotAuthorizedException("Invalid stream ticket") from exc
+        raise NotAuthorizedException("Invalid ticket") from exc
+
+
+def decode_stream_ticket(encoded: str) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Return (organization_id, user_id, run_id) or raise NotAuthorizedException."""
+    return _decode_ticket(encoded, "ai_stream", "run_id")
+
+
+# ------------------------------------------------------------------ video playback tickets
+
+
+def create_video_ticket(
+    *, user_id: uuid.UUID, organization_id: uuid.UUID, asset_id: uuid.UUID, ttl: timedelta
+) -> str:
+    """Token that only allows streaming one video asset (a <video> element cannot send headers)."""
+    return _encode(
+        str(organization_id),
+        ttl,
+        {"user_id": str(user_id), "token_type": "video_playback", "asset_id": str(asset_id)},
+    )
+
+
+def decode_video_ticket(encoded: str) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Return (organization_id, user_id, asset_id) or raise NotAuthorizedException."""
+    return _decode_ticket(encoded, "video_playback", "asset_id")

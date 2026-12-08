@@ -29,7 +29,7 @@ from app.config import Settings
 from app.core.errors import NotFoundError
 from app.core.permissions import CurrentUser, check_permission
 from app.db.base import CalendarEventStatus, CalendarEventType, UserStatus
-from app.db.models import CalendarEvent, Department, User
+from app.db.models import CalendarEvent, Department, DepartmentMembership, User
 
 
 class Visibility(enum.StrEnum):
@@ -123,10 +123,19 @@ async def viewer_of(session: AsyncSession, user: CurrentUser, owner: User | None
     """Viewer of `owner`'s calendar (None or the user themself = their own calendar)."""
     if owner is None or owner.id == user.id or user.is_admin:
         return Viewer(user=user, reads_owner_assignments=True)
-    reads = False
-    if owner.department_id is not None:
-        path = await session.scalar(select(Department.path).where(Department.id == owner.department_id))
-        reads = path is not None and check_permission(
-            user, "assignments:read:department", department_path=path
+    department_ids = await session.scalars(
+        select(Department.id)
+        .outerjoin(
+            DepartmentMembership,
+            (DepartmentMembership.department_id == Department.id)
+            & (DepartmentMembership.user_id == owner.id)
+            & (DepartmentMembership.organization_id == owner.organization_id),
         )
+        .where(
+            Department.organization_id == owner.organization_id,
+            (Department.id == owner.department_id) | DepartmentMembership.id.is_not(None),
+        )
+    )
+    paths = await session.scalars(select(Department.path).where(Department.id.in_(department_ids)))
+    reads = any(check_permission(user, "assignments:read:department", department_path=path) for path in paths)
     return Viewer(user=user, reads_owner_assignments=reads)

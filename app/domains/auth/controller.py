@@ -12,12 +12,12 @@ from litestar import Controller, Request, get, post
 from litestar.datastructures import State
 from litestar.middleware.rate_limit import RateLimitConfig
 from litestar.security.jwt import Token
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.audit import record_action
-from app.core.errors import AuthenticationError, ConflictError, NotFoundError, ValidationError
+from app.core.errors import AuthenticationError, ConflictError, NotFoundError, ValidationError, field_error
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser
 from app.core.schemas import Email, Name128, Password, Schema
@@ -27,26 +27,23 @@ from app.core.security import (
     hash_password,
     hash_token,
     linked_user_ids,
+    new_opaque_token,
+    verify_password,
 )
-from app.db.base import EmailStatus, UserStatus, utcnow
-from app.db.models import (
-    EmailTask,
-    EmailVerificationChallenge,
-    OnboardingToken,
-    Organization,
-    PendingRegistration,
-    User,
-)
+from app.db.base import EmailStatus, OrganizationStatus, UserStatus, utcnow
+from app.db.models import EmailTask, EmailVerificationChallenge, OnboardingToken, Organization, User
 from app.domains.auth.service import (
     SignIn,
     linked_accounts,
-    linked_after_password_set,
     load_active_user,
     sign_in,
+    sign_in_user,
     switch_organization,
 )
 from app.domains.notifications.email import enqueue_email
 from app.domains.organizations.service import register_organization
+
+SKIP_RATE_LIMIT_OPT = "skip_rate_limit"
 
 
 class RegisterRequest(Schema, kw_only=True):
@@ -64,22 +61,32 @@ class OrganizationBrief(Schema, kw_only=True):
 
 
 class RegisterResponse(Schema, kw_only=True):
+    organization: OrganizationBrief
     email: Email
-    registration_key: str
     verification_required: bool = True
+    registration_key: str
 
 
-class VerifyEmailRequest(Schema, kw_only=True):
+class RegistrationKeyRequest(Schema, kw_only=True):
+    registration_key: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
+
+
+class RegistrationResumeResponse(Schema, kw_only=True):
     email: Email
-    code: Annotated[str, msgspec.Meta(pattern=r"^\d{6}$")]
+    verification_required: bool = True
 
 
 class ResendVerificationRequest(Schema, kw_only=True):
     email: Email
 
 
-class ResumeRegistrationRequest(Schema, kw_only=True):
-    registration_key: Annotated[str, msgspec.Meta(min_length=32, max_length=128)]
+class ResendVerificationResponse(Schema, kw_only=True):
+    accepted: bool = True
+
+
+class VerifyEmailRequest(Schema, kw_only=True):
+    email: Email
+    code: Annotated[str, msgspec.Meta(pattern=r"^\d{6}$")]
 
 
 class VerifyEmailResponse(Schema, kw_only=True):
@@ -160,12 +167,7 @@ async def _valid_onboarding(session: AsyncSession, raw: str, *, lock: bool) -> t
     if row is None:
         raise NotFoundError(INVALID_ACTIVATION)
     token, user = row
-    if (
-        token.used_at is not None
-        or token.expires_at <= utcnow()
-        or user.status == UserStatus.blocked
-        or user.password_hash is not None
-    ):
+    if token.used_at is not None or token.expires_at <= utcnow() or user.status == UserStatus.blocked:
         raise NotFoundError(INVALID_ACTIVATION)
     return token, user
 
@@ -180,43 +182,66 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
         async def register(self, db_session: AsyncSession, data: RegisterRequest) -> RegisterResponse:
             email = data.admin_email.strip().lower()
             existing = await db_session.scalar(
-                select(User.id).where(User.email == email, User.role_code == "admin").limit(1)
+                select(User).where(User.email == email, User.role_code == "admin").limit(1)
             )
-            pending = await db_session.scalar(
-                select(PendingRegistration.id)
-                .where(
-                    PendingRegistration.email == email,
-                    PendingRegistration.expires_at > utcnow(),
+            raw_registration_key, key_hash = new_opaque_token()
+            if existing is not None:
+                if existing.status != UserStatus.pending:
+                    raise ConflictError(
+                        "An administrator with this email already exists",
+                        errors=[field_error("admin_email", "EMAIL_TAKEN")],
+                    )
+                if not await verify_password(existing.password_hash, data.admin_password):
+                    raise ConflictError(
+                        "An administrator with this email already exists",
+                        errors=[field_error("admin_email", "EMAIL_TAKEN")],
+                    )
+                for stale_key in await db_session.scalars(
+                    select(OnboardingToken).where(
+                        OnboardingToken.user_id == existing.id,
+                        OnboardingToken.used_at.is_(None),
+                    )
+                ):
+                    stale_key.used_at = utcnow()
+                db_session.add(
+                    OnboardingToken(
+                        user_id=existing.id,
+                        token_hash=key_hash,
+                        expires_at=utcnow() + timedelta(days=1),
+                    )
                 )
-                .limit(1)
-            )
-            if existing or pending:
-                raise ConflictError(
-                    "An administrator with this email already exists",
-                    errors=[{"field": "admin_email", "code": "EMAIL_TAKEN"}],
+                org = await db_session.get(Organization, existing.organization_id)
+                if org is None:
+                    raise NotFoundError("Organization not found")
+                admin = existing
+            else:
+                org, admin = await register_organization(
+                    db_session,
+                    organization_name=data.organization_name,
+                    admin_email=email,
+                    admin_password=data.admin_password,
+                    admin_first_name=data.admin_first_name,
+                    admin_last_name=data.admin_last_name,
+                    admin_status=UserStatus.pending,
                 )
-            registration_key = secrets.token_urlsafe(32)
-            registration = PendingRegistration(
-                organization_name=data.organization_name.strip(),
-                email=email,
-                registration_key=hash_token(registration_key),
-                password_hash=await hash_password(data.admin_password),
-                first_name=data.admin_first_name.strip(),
-                last_name=data.admin_last_name.strip(),
-                expires_at=utcnow() + timedelta(minutes=get_settings().email_verification_code_ttl_minutes),
-            )
-            db_session.add(registration)
-            await db_session.flush()
+                raw_registration_key, key_hash = new_opaque_token()
+                db_session.add(
+                    OnboardingToken(
+                        user_id=admin.id,
+                        token_hash=key_hash,
+                        expires_at=utcnow() + timedelta(days=1),
+                    )
+                )
             raw_code = f"{secrets.randbelow(1_000_000):06d}"
             challenge = EmailVerificationChallenge(
-                registration_id=registration.id,
+                user_id=admin.id,
                 code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
                 expires_at=utcnow() + timedelta(minutes=get_settings().email_verification_code_ttl_minutes),
             )
             stale_challenges = list(
                 await db_session.scalars(
                     select(EmailVerificationChallenge).where(
-                        EmailVerificationChallenge.registration_id == registration.id,
+                        EmailVerificationChallenge.user_id == admin.id,
                         EmailVerificationChallenge.used_at.is_(None),
                     )
                 )
@@ -226,79 +251,79 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             db_session.add(challenge)
             await enqueue_email(
                 db_session,
-                recipient=email,
+                recipient=admin.email,
                 template="email_verification",
                 values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
                 secret_values={"code": raw_code},
-                organization_id=None,
+                organization_id=org.id,
             )
-            return RegisterResponse(email=email, registration_key=registration_key)
+            return RegisterResponse(
+                organization=OrganizationBrief(id=org.id, name=org.name, slug=org.slug),
+                email=admin.email,
+                registration_key=raw_registration_key,
+            )
 
         @post("/resume-registration", status_code=200)
         async def resume_registration(
-            self, db_session: AsyncSession, data: ResumeRegistrationRequest
-        ) -> dict[str, str | bool]:
-            registration = await db_session.scalar(
-                select(PendingRegistration).where(
-                    PendingRegistration.registration_key == hash_token(data.registration_key),
-                    PendingRegistration.expires_at > utcnow(),
+            self, db_session: AsyncSession, data: RegistrationKeyRequest
+        ) -> RegistrationResumeResponse:
+            row = await db_session.execute(
+                select(User)
+                .join(OnboardingToken, OnboardingToken.user_id == User.id)
+                .where(
+                    OnboardingToken.token_hash == hash_token(data.registration_key),
+                    OnboardingToken.used_at.is_(None),
+                    OnboardingToken.expires_at > utcnow(),
+                    User.role_code == "admin",
+                    User.status == UserStatus.pending,
                 )
             )
-            if registration is None:
-                raise NotFoundError("Registration is invalid or expired")
-            return {"email": registration.email, "verification_required": True}
+            user = row.scalar_one_or_none()
+            if user is None:
+                raise NotFoundError("Pending registration not found")
+            return RegistrationResumeResponse(email=user.email)
 
-        @post("/resend-verification", status_code=202)
+        @post("/resend-verification", status_code=200)
         async def resend_verification(
             self, db_session: AsyncSession, data: ResendVerificationRequest
-        ) -> dict[str, bool]:
-            email = data.email.strip().lower()
-            registration = await db_session.scalar(
-                select(PendingRegistration)
-                .where(PendingRegistration.email == email, PendingRegistration.expires_at > utcnow())
-                .order_by(PendingRegistration.created_at.desc())
-                .limit(1)
-                .with_for_update()
-            )
-            if registration is None:
-                return {"accepted": True}
-            latest = await db_session.scalar(
-                select(EmailVerificationChallenge.created_at)
-                .where(EmailVerificationChallenge.registration_id == registration.id)
-                .order_by(EmailVerificationChallenge.created_at.desc())
+        ) -> ResendVerificationResponse:
+            user = await db_session.scalar(
+                select(User)
+                .where(
+                    User.email == data.email.strip().lower(),
+                    User.role_code == "admin",
+                    User.status == UserStatus.pending,
+                )
                 .limit(1)
             )
-            if latest is not None and latest > utcnow() - timedelta(seconds=60):
-                raise ConflictError("Please wait before requesting another verification email")
-            raw_code = f"{secrets.randbelow(1_000_000):06d}"
-            active = list(
-                await db_session.scalars(
-                    select(EmailVerificationChallenge)
-                    .where(
-                        EmailVerificationChallenge.registration_id == registration.id,
-                        EmailVerificationChallenge.used_at.is_(None),
+            if user is not None:
+                org = await db_session.get(Organization, user.organization_id)
+                if org is not None:
+                    code = f"{secrets.randbelow(1_000_000):06d}"
+                    for stale in await db_session.scalars(
+                        select(EmailVerificationChallenge).where(
+                            EmailVerificationChallenge.user_id == user.id,
+                            EmailVerificationChallenge.used_at.is_(None),
+                        )
+                    ):
+                        stale.used_at = utcnow()
+                    db_session.add(
+                        EmailVerificationChallenge(
+                            user_id=user.id,
+                            code_hash=hashlib.sha256(code.encode()).hexdigest(),
+                            expires_at=utcnow()
+                            + timedelta(minutes=get_settings().email_verification_code_ttl_minutes),
+                        )
                     )
-                    .with_for_update()
-                )
-            )
-            for challenge in active:
-                challenge.used_at = utcnow()
-            db_session.add(
-                EmailVerificationChallenge(
-                    registration_id=registration.id,
-                    code_hash=hashlib.sha256(raw_code.encode()).hexdigest(),
-                    expires_at=registration.expires_at,
-                )
-            )
-            await enqueue_email(
-                db_session,
-                recipient=email,
-                template="email_verification",
-                values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
-                secret_values={"code": raw_code},
-                organization_id=None,
-            )
-            return {"accepted": True}
+                    await enqueue_email(
+                        db_session,
+                        recipient=user.email,
+                        template="email_verification",
+                        values={"ttl_minutes": get_settings().email_verification_code_ttl_minutes},
+                        secret_values={"code": code},
+                        organization_id=org.id,
+                    )
+            return ResendVerificationResponse()
 
         @post("/verify-email", status_code=200)
         async def verify_email(
@@ -306,28 +331,31 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
         ) -> VerifyEmailResponse:
             challenge = await db_session.scalar(
                 select(EmailVerificationChallenge)
+                .join(User, User.id == EmailVerificationChallenge.user_id)
+                .join(Organization, Organization.id == User.organization_id)
                 .where(
-                    EmailVerificationChallenge.registration_id.is_not(None),
+                    User.email == data.email.strip().lower(),
+                    User.role_code == "admin",
+                    User.status == UserStatus.pending,
+                    Organization.status == OrganizationStatus.active,
                     EmailVerificationChallenge.used_at.is_(None),
                 )
-                .join(
-                    PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id
-                )
-                .where(PendingRegistration.email == data.email.strip().lower())
                 .order_by(EmailVerificationChallenge.created_at.desc())
                 .limit(1)
-                .with_for_update(of=EmailVerificationChallenge)
+                .with_for_update(of=(EmailVerificationChallenge, User))
             )
             if challenge is None:
                 raise NotFoundError("Verification code is invalid or expired")
-            registration = await db_session.scalar(
-                select(PendingRegistration)
-                .where(PendingRegistration.id == challenge.registration_id)
-                .with_for_update()
-            )
-            if registration is None or registration.expires_at <= utcnow():
+            user = await db_session.get(User, challenge.user_id)
+            if user is None:
+                raise NotFoundError("Verification code is invalid or expired")
+            org = await db_session.get(Organization, user.organization_id)
+            if org is None:
                 raise NotFoundError("Verification code is invalid or expired")
             if challenge.expires_at <= utcnow() or challenge.attempts >= 5:
+                if challenge.attempts >= 5 and challenge.used_at is None:
+                    challenge.used_at = utcnow()
+                    await db_session.flush()
                 raise NotFoundError("Verification code is invalid or expired")
             challenge.attempts += 1
             digest = hashlib.sha256(data.code.encode()).hexdigest()
@@ -338,23 +366,11 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
                 await db_session.commit()
                 raise ValidationError("Verification code is invalid")
             challenge.used_at = utcnow()
-            org, user = await register_organization(
-                db_session,
-                organization_name=registration.organization_name,
-                admin_email=registration.email,
-                admin_password=registration.password_hash,
-                admin_first_name=registration.first_name,
-                admin_last_name=registration.last_name,
-                admin_status=UserStatus.active,
-                password_is_hashed=True,
-            )
-            await db_session.execute(
-                delete(EmailVerificationChallenge).where(
-                    EmailVerificationChallenge.registration_id == registration.id
-                )
-            )
-            await db_session.delete(registration)
+            user.status = UserStatus.active
             user.last_login_at = utcnow()
+            org = await db_session.get(Organization, user.organization_id)
+            if org is None:
+                raise NotFoundError("Organization not found")
             await db_session.flush()
             record_action(
                 db_session,
@@ -418,7 +434,7 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             user.status = UserStatus.active
             user.password_hash = await hash_password(data.password)
             await db_session.flush()
-            result = await linked_after_password_set(db_session, user, data.password)
+            result = await sign_in_user(db_session, user)
             record_action(
                 db_session,
                 organization_id=user.organization_id,
@@ -446,12 +462,23 @@ def build_auth_controller(rate_limit: RateLimitConfig) -> type[Controller]:
             self, db_session: AsyncSession, data: TokenRequest
         ) -> OrganizationSlugResponse:
             _, user = await _valid_onboarding(db_session, data.token, lock=False)
+            if user.status != UserStatus.pending:
+                raise NotFoundError(INVALID_ACTIVATION)
             slug = await db_session.scalar(
                 select(Organization.slug).where(Organization.id == user.organization_id)
             )
             return OrganizationSlugResponse(organization_slug=slug or "")
 
-        @post("/refresh", status_code=200)
+        @post(
+            "/refresh",
+            status_code=200,
+            summary="Renew the token pair",
+            description=(
+                "Exchanges a valid refresh token for a new pair. Not subject to the sign-in attempt limit: "
+                "the token is signed, so there is nothing to guess, and the app calls it on every page load."
+            ),
+            opt={SKIP_RATE_LIMIT_OPT: True},
+        )
         async def refresh(self, db_session: AsyncSession, data: RefreshRequest) -> TokenPair:
             try:
                 claims = decode_token_claims(data.refresh_token, "refresh")

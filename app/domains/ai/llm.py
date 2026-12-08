@@ -1,5 +1,6 @@
 """OpenAI-compatible chat-completions client with tool calling and token streaming."""
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -8,9 +9,11 @@ from typing import Any, Literal, Protocol
 import httpx
 import openai
 from openai import AsyncOpenAI
+from openai.types.chat import ChatCompletionChunk
 
 from app.config import Settings
 from app.domains.ai.catalog import ModelSpec
+from app.domains.ai.pii.guard import require_masked
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +51,20 @@ class LLMError(Exception):
         super().__init__(message)
 
 
+class LLMEmptyResponseError(LLMError):
+    def __init__(self) -> None:
+        super().__init__("AI provider returned an empty response")
+
+
+class LLMTimeoutError(LLMError):
+    """The provider stayed silent: no first chunk (`first_token`) or a too long pause mid-response (`idle`)."""
+
+    def __init__(self, phase: Literal["first_token", "idle"], seconds: float) -> None:
+        self.phase = phase
+        self.seconds = seconds
+        super().__init__(f"AI provider sent nothing for {seconds:g}s ({phase})")
+
+
 class LLMClient(Protocol):
     async def complete(
         self,
@@ -68,7 +85,12 @@ class OpenAICompatibleClient:
         api_key: str | None = None,
         follow_redirects: bool = True,
         max_retries: int = 2,
+        first_token_timeout: float | None = None,
+        idle_timeout: float | None = None,
     ) -> None:
+        self._first_token_timeout = first_token_timeout
+        self._request_timeout = settings.ai_request_timeout_seconds
+        self._idle_timeout = idle_timeout
         self._client = AsyncOpenAI(
             api_key=api_key or settings.ai_api_key or "not-configured",
             base_url=base_url or settings.ai_base_url,
@@ -103,10 +125,13 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]],
         on_delta: OnDelta | None = None,
     ) -> LLMResult:
+        require_masked()
         try:
             if model.stream:
                 return await self._stream(model, messages, tools, on_delta)
             return await self._single(model, messages, tools, on_delta)
+        except openai.APITimeoutError as exc:
+            raise LLMTimeoutError("first_token", self._request_timeout) from exc
         except openai.APIStatusError as exc:
             raise LLMError(
                 f"AI provider returned HTTP {exc.status_code}: {str(exc.message)[:500]}",
@@ -164,63 +189,29 @@ class OpenAICompatibleClient:
         kwargs = self._kwargs(model)
         if model.stream_usage:
             kwargs["stream_options"] = {"include_usage": True}
-        stream = await self._client.chat.completions.create(
-            model=model.id,
-            messages=messages,  # type: ignore[arg-type]
-            **self._tool_kwargs(tools),
-            stream=True,
-            **kwargs,
-        )
         text: list[str] = []
         calls: dict[int, dict[str, Any]] = {}
         prompt_tokens = completion_tokens = 0
-        async for chunk in stream:
-            if chunk.usage:
-                prompt_tokens = chunk.usage.prompt_tokens or prompt_tokens
-                completion_tokens = chunk.usage.completion_tokens or completion_tokens
-            for choice in chunk.choices:
-                delta = choice.delta
-                if delta is None:
-                    continue
-                reasoning = (getattr(delta, "model_extra", None) or {}).get("reasoning_content")
-                if reasoning and on_delta is not None:
-                    await on_delta(Delta("reasoning", str(reasoning)))
-                if delta.content:
-                    text.append(delta.content)
-                    if on_delta is not None:
-                        await on_delta(Delta("text", delta.content))
-                for tc in delta.tool_calls or []:
-                    slot = calls.setdefault(
-                        tc.index, {"id": None, "name": "", "arguments": "", "announced": False}
+        loop = asyncio.get_running_loop()
+        phase: Literal["first_token", "idle"] = "first_token"
+        try:
+            async with asyncio.timeout_at(self._deadline(loop, self._first_token_timeout)) as deadline:
+                stream = await self._client.chat.completions.create(
+                    model=model.id,
+                    messages=messages,  # type: ignore[arg-type]
+                    **self._tool_kwargs(tools),
+                    stream=True,
+                    **kwargs,
+                )
+                async for chunk in stream:
+                    phase = "idle"
+                    deadline.reschedule(self._deadline(loop, self._idle_timeout))
+                    prompt_tokens, completion_tokens = await self._consume_chunk(
+                        chunk, text, calls, on_delta, prompt_tokens, completion_tokens
                     )
-                    if tc.id:
-                        slot["id"] = tc.id
-                    if tc.function is not None:
-                        if tc.function.name:
-                            slot["name"] += tc.function.name
-                        if slot["name"] and not slot["announced"]:
-                            slot["id"] = slot["id"] or f"call_{uuid.uuid4().hex[:24]}"
-                            slot["announced"] = True
-                            if on_delta is not None:
-                                await on_delta(
-                                    Delta(
-                                        "tool_call",
-                                        index=tc.index,
-                                        tool_call_id=slot["id"],
-                                        name=slot["name"],
-                                    )
-                                )
-                        if tc.function.arguments:
-                            slot["arguments"] += tc.function.arguments
-                            if on_delta is not None:
-                                await on_delta(
-                                    Delta(
-                                        "tool_arguments",
-                                        tc.function.arguments,
-                                        index=tc.index,
-                                        tool_call_id=slot["id"],
-                                    )
-                                )
+        except TimeoutError as exc:
+            seconds = self._first_token_timeout if phase == "first_token" else self._idle_timeout
+            raise LLMTimeoutError(phase, seconds or self._request_timeout) from exc
         tool_calls = [
             ToolCall(
                 id=slot["id"] or f"call_{uuid.uuid4().hex[:24]}",
@@ -232,5 +223,66 @@ class OpenAICompatibleClient:
         ]
         content = "".join(text) or None
         if content is None and not tool_calls:
-            raise LLMError("AI provider returned an empty response")
+            raise LLMEmptyResponseError()
         return LLMResult(content, tool_calls, prompt_tokens, completion_tokens)
+
+    @staticmethod
+    def _deadline(loop: asyncio.AbstractEventLoop, seconds: float | None) -> float | None:
+        return loop.time() + seconds if seconds else None
+
+    @staticmethod
+    async def _consume_chunk(
+        chunk: ChatCompletionChunk,
+        text: list[str],
+        calls: dict[int, dict[str, Any]],
+        on_delta: OnDelta | None,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> tuple[int, int]:
+        if chunk.usage:
+            prompt_tokens = chunk.usage.prompt_tokens or prompt_tokens
+            completion_tokens = chunk.usage.completion_tokens or completion_tokens
+        for choice in chunk.choices:
+            delta = choice.delta
+            if delta is None:
+                continue
+            reasoning = (getattr(delta, "model_extra", None) or {}).get("reasoning_content")
+            if reasoning and on_delta is not None:
+                await on_delta(Delta("reasoning", str(reasoning)))
+            if delta.content:
+                text.append(delta.content)
+                if on_delta is not None:
+                    await on_delta(Delta("text", delta.content))
+            for tc in delta.tool_calls or []:
+                slot = calls.setdefault(
+                    tc.index, {"id": None, "name": "", "arguments": "", "announced": False}
+                )
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function is not None:
+                    if tc.function.name:
+                        slot["name"] += tc.function.name
+                    if slot["name"] and not slot["announced"]:
+                        slot["id"] = slot["id"] or f"call_{uuid.uuid4().hex[:24]}"
+                        slot["announced"] = True
+                        if on_delta is not None:
+                            await on_delta(
+                                Delta(
+                                    "tool_call",
+                                    index=tc.index,
+                                    tool_call_id=slot["id"],
+                                    name=slot["name"],
+                                )
+                            )
+                    if tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
+                        if on_delta is not None:
+                            await on_delta(
+                                Delta(
+                                    "tool_arguments",
+                                    tc.function.arguments,
+                                    index=tc.index,
+                                    tool_call_id=slot["id"],
+                                )
+                            )
+        return prompt_tokens, completion_tokens

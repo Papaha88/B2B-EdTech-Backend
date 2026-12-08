@@ -74,6 +74,16 @@ def _items(raw: Any, field: str) -> list[dict[str, str]]:
     return items
 
 
+def _asset_id(raw_id: object) -> str:
+    try:
+        canonical = str(uuid.UUID(str(raw_id)))
+    except ValueError:
+        raise _fail("INVALID_ASSET_ID", "asset_id must be a UUID", "payload.asset_id") from None
+    if canonical != str(raw_id).lower():
+        raise _fail("INVALID_ASSET_ID", "asset_id must be a canonical UUID", "payload.asset_id")
+    return canonical
+
+
 def video_provider(url: str) -> str | None:
     host = (urlparse(url).hostname or "").lower()
     for allowed, provider in VIDEO_HOSTS.items():
@@ -94,15 +104,10 @@ def validate_block(block_type: str, payload: Any) -> tuple[BlockType, dict[str, 
         case BlockType.text:
             return kind, {"content": _rich(payload.get("content"), "content")}
         case BlockType.image:
-            raw_id = payload.get("asset_id")
-            try:
-                canonical = str(uuid.UUID(str(raw_id)))
-            except ValueError:
-                raise _fail("INVALID_ASSET_ID", "asset_id must be a UUID", "payload.asset_id") from None
-            if canonical != str(raw_id).lower():
-                raise _fail("INVALID_ASSET_ID", "asset_id must be a canonical UUID", "payload.asset_id")
             alt = _plain(payload.get("alt"), "alt", "INVALID_ALT", 500, required=False)
-            return kind, {"asset_id": canonical, "alt": alt}
+            return kind, {"asset_id": _asset_id(payload.get("asset_id")), "alt": alt}
+        case BlockType.video_file:
+            return kind, {"asset_id": _asset_id(payload.get("asset_id"))}
         case BlockType.video_link:
             url = payload.get("url")
             parsed = urlparse(url) if isinstance(url, str) else None

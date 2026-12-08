@@ -1,0 +1,11 @@
+services:
+  api:
+    build:
+      target: transcription-api
+      args:
+        TRANSCRIPTION_ACCELERATOR: cuda
+    image: edtech-backend-api:cuda
+    environment:
+      TRANSCRIPTION_DEVICE: ${TRANSCRIPTION_DEVICE:-cuda}
+      LD_LIBRARY_PATH: /opt/transcription-venv/lib/python3.13/site-packages/nvidia/cublas/lib:/opt/transcription-venv/lib/python3.13/site-packages/nvidia/cudnn/lib
+    gpus: all

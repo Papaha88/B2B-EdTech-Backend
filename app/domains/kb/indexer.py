@@ -158,7 +158,7 @@ async def _version_units(session: AsyncSession, lesson: Lesson, version: LessonV
     units = [header]
     for block in blocks:
         block_type = str(block.type.value if hasattr(block.type, "value") else block.type)
-        if block_type == "video_link":
+        if block_type in ("video_link", "video_file"):
             continue  # no transcript: the video itself is not indexed
         text = render_block(block_type, dict(block.payload), with_keys=False)
         if text:

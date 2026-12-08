@@ -29,6 +29,7 @@ class SpaceResponse(Schema, kw_only=True):
     name: str
     description: str | None
     level: LevelCode | None
+    capabilities: list[str]
     documents: int
     created_at: datetime
 
@@ -86,6 +87,7 @@ class TreeItemResponse(Schema, kw_only=True):
     kind: str
     position: int
     level: LevelCode | None
+    capabilities: list[str]
 
 
 class FileResponse(Schema, kw_only=True):
@@ -111,6 +113,7 @@ class DocumentResponse(Schema, kw_only=True):
     kind: str
     title: str
     level: LevelCode | None
+    capabilities: list[str]
     content: dict[str, object] | None
     revision: int | None
     source_file: FileResponse | None

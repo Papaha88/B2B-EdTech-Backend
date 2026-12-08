@@ -15,7 +15,7 @@ from app.config import Settings
 from app.core.errors import AppError, ValidationError, field_error
 from app.core.permissions import CurrentUser, get_active_department
 from app.db.base import DepartmentStatus, UserStatus
-from app.db.models import Department, User
+from app.db.models import Department, DepartmentMembership, User
 from app.domains.departments.service import name_paths
 
 
@@ -45,11 +45,29 @@ async def search(
     limit: int,
 ) -> list[Colleague]:
     """Active colleagues by name, surname or email; every word of the query must match something."""
-    stmt = select(User, Department.name).outerjoin(Department, Department.id == User.department_id)
+    primary_department = Department.__table__.alias("primary_department")
+    primary_name = (
+        select(primary_department.c.name)
+        .where(primary_department.c.id == User.department_id)
+        .scalar_subquery()
+    )
+    stmt = select(User, primary_name.label("department_name"))
     stmt = stmt.where(*_active(user.organization_id), User.id != user.id)
     if department_id is not None:
         dept = await get_active_department(session, user.organization_id, department_id)
-        stmt = stmt.where(Department.path.startswith(dept.path, autoescape=True))
+        subtree_ids = select(Department.id).where(
+            Department.organization_id == user.organization_id,
+            Department.path.startswith(dept.path, autoescape=True),
+        )
+        stmt = stmt.where(
+            (User.department_id.in_(subtree_ids))
+            | User.id.in_(
+                select(DepartmentMembership.user_id).where(
+                    DepartmentMembership.organization_id == user.organization_id,
+                    DepartmentMembership.department_id.in_(subtree_ids),
+                )
+            )
+        )
     for word in (query or "").split()[:5]:
         stmt = stmt.where(
             or_(
@@ -79,10 +97,20 @@ async def departments(
     counts = dict(
         (
             await session.execute(
-                select(Department.id, func.count(User.id))
+                select(Department.id, func.count(func.distinct(User.id)))
                 .select_from(Department)
                 .join(member, member.c.path.startswith(Department.path))
-                .join(User, User.department_id == member.c.id)
+                .join(
+                    DepartmentMembership,
+                    (DepartmentMembership.department_id == member.c.id)
+                    & (DepartmentMembership.organization_id == org_id),
+                    isouter=True,
+                )
+                .join(
+                    User,
+                    (User.id == DepartmentMembership.user_id)
+                    | (User.department_id == member.c.id),
+                )
                 .where(Department.id.in_([d.id for d in found]), *_active(org_id))
                 .group_by(Department.id)
             )
@@ -107,8 +135,28 @@ async def department_members(
         ) from exc
     rows = await session.scalars(
         select(User.id)
-        .join(Department, Department.id == User.department_id)
-        .where(*_active(user.organization_id), Department.path.startswith(dept.path, autoescape=True))
+        .outerjoin(DepartmentMembership, DepartmentMembership.user_id == User.id)
+        .where(
+            *_active(user.organization_id),
+            (
+                User.department_id.in_(
+                    select(Department.id).where(
+                        Department.organization_id == user.organization_id,
+                        Department.path.startswith(dept.path, autoescape=True),
+                    )
+                )
+            )
+            | (
+                (DepartmentMembership.organization_id == user.organization_id)
+                & DepartmentMembership.department_id.in_(
+                    select(Department.id).where(
+                        Department.organization_id == user.organization_id,
+                        Department.path.startswith(dept.path, autoescape=True),
+                    )
+                )
+            ),
+        )
+        .distinct()
     )
     return set(rows)
 

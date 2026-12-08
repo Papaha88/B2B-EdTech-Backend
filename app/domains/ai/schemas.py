@@ -8,7 +8,7 @@ from typing import Annotated, Any
 import msgspec
 
 from app.core.schemas import Schema
-from app.db.base import AIAttachmentKind, AIMessageRole, AIRunStatus
+from app.db.base import AIAttachmentKind, AIMessageRole, AIPermissionMode, AIRunStatus
 from app.db.models import AIAction, AIAttachment, AIMessage, AIRun
 
 
@@ -24,22 +24,52 @@ class ModelResponse(Schema):
 
 class ModelsResponse(Schema):
     default_model: str
+    default_permission_mode: AIPermissionMode
     models: list[ModelResponse]
 
 
 class ConversationCreate(Schema):
     title: Annotated[str, msgspec.Meta(max_length=255)] | None = None
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
+    permission_mode: AIPermissionMode | None = None
 
 
 class ConversationUpdate(Schema):
     title: Annotated[str, msgspec.Meta(min_length=1, max_length=255)] | None = None
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
+    permission_mode: AIPermissionMode | None = None
+
+
+class PageContext(Schema):
+    kind: Annotated[str, msgspec.Meta(min_length=1, max_length=64)]
+    lesson_id: uuid.UUID | None = None
+    project_id: uuid.UUID | None = None
+
+
+class ProjectTaskProposalItem(Schema, kw_only=True):
+    title: Annotated[str, msgspec.Meta(min_length=1, max_length=255)]
+    description: Annotated[str, msgspec.Meta(max_length=10_000)] | None = None
+    acceptance_criteria: Annotated[
+        list[Annotated[str, msgspec.Meta(min_length=1, max_length=1000)]],
+        msgspec.Meta(min_length=1, max_length=20),
+    ]
+    status: Annotated[str, msgspec.Meta(pattern=r"^(backlog|ready|in_progress|in_review|done)$")]
+    due_at: datetime | None = None
+    assignee_ids: Annotated[list[uuid.UUID], msgspec.Meta(max_length=20)] = []
+    depends_on: Annotated[list[int], msgspec.Meta(max_length=50)] = []
+
+
+class ProjectTaskProposal(Schema, kw_only=True):
+    project_id: uuid.UUID
+    tasks: Annotated[list[ProjectTaskProposalItem], msgspec.Meta(min_length=1, max_length=50)]
+    warnings: Annotated[list[Annotated[str, msgspec.Meta(max_length=500)]], msgspec.Meta(max_length=30)] = []
 
 
 class MessageJSON(Schema):
     content: Annotated[str, msgspec.Meta(max_length=20000)] = ""
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
+    permission_mode: AIPermissionMode | None = None
+    page_context: PageContext | None = None
 
 
 class AttachmentResponse(Schema):
@@ -113,6 +143,7 @@ class ConversationResponse(Schema):
     id: uuid.UUID
     title: str
     model: str
+    permission_mode: AIPermissionMode
     created_at: datetime
     updated_at: datetime
     last_run_status: AIRunStatus | None
@@ -144,6 +175,20 @@ class RunHistoryItem(RunResponse):
 class Decision(Schema):
     approve: bool
     comment: Annotated[str, msgspec.Meta(max_length=2000)] | None = None
+    permission_mode: AIPermissionMode | None = None
+
+
+class QuestionForm(Schema):
+    question: Annotated[str, msgspec.Meta(min_length=1, max_length=2000)]
+    options: Annotated[
+        list[Annotated[str, msgspec.Meta(min_length=1, max_length=300)]], msgspec.Meta(max_length=10)
+    ] = []
+
+
+class QuestionAnswer(Schema):
+    tool_call_id: str
+    option: Annotated[str, msgspec.Meta(max_length=300)] | None = None
+    text: Annotated[str, msgspec.Meta(max_length=4000)] = ""
 
 
 class RollbackItem(Schema):

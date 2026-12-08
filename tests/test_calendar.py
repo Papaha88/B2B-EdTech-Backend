@@ -122,17 +122,6 @@ async def items(
 
 # --------------------------------------------------------------------------- 03: storage
 
-
-def test_migrations_upgrade_from_pre_registration_revision(migrated_db: None) -> None:
-    """Kept first in the file: the tables are recreated before any calendar query is prepared."""
-
-    def alembic(*args: str) -> None:
-        subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=os.environ.copy())
-
-    alembic("downgrade", "0019")
-    alembic("upgrade", "head")
-
-
 async def test_four_event_types_and_database_constraints(client: AsyncTestClient[Any]) -> None:
     org = await register(client)
     emp, _ = await org.employee("anna@example.com")
@@ -765,3 +754,12 @@ async def test_month_of_a_busy_calendar_is_read_within_a_second(client: AsyncTes
         assert all(e["visibility"] == "full" for e in body["items"])
     print(f"\ncalendar month read: {', '.join(f'{t * 1000:.0f} ms' for t in timings)}")
     assert max(timings) < 1.0, timings
+
+
+def test_migration_applies_and_rolls_back(migrated_db: None) -> None:
+    """Run historical rollback coverage after all calendar API tests."""
+    def alembic(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=os.environ.copy())
+
+    alembic("downgrade", "0008")
+    alembic("upgrade", "head")

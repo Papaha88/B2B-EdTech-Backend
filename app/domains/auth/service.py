@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AuthenticationError, NotFoundError
-from app.core.security import MAX_LINKED_ACCOUNTS, verify_password
+from app.core.security import verify_password
 from app.db.base import OrganizationStatus, UserStatus, utcnow
 from app.db.models import Organization, User
 
@@ -38,60 +38,32 @@ async def load_active_user(
     )
 
 
-async def credential_accounts(session: AsyncSession, email: str, password: str) -> list[Account]:
-    """Accounts with this email in active organizations whose password matches, most recently used first."""
-    rows = (
-        await session.execute(
-            select(User, Organization)
-            .join(Organization, Organization.id == User.organization_id)
-            .where(
-                User.email == email.strip().lower(),
-                User.password_hash.is_not(None),
-                Organization.status == OrganizationStatus.active,
-            )
-            .order_by(User.last_login_at.desc().nulls_last(), Organization.name, Organization.id)
-            .limit(MAX_LINKED_ACCOUNTS)
-        )
-    ).all()
-    if not rows:
-        await verify_password(None, password)
-        return []
-    return [
-        Account(user=user, organization=org)
-        for user, org in rows
-        if await verify_password(user.password_hash, password)
-    ]
-
-
-def _active_ids(accounts: Sequence[Account]) -> tuple[uuid.UUID, ...]:
-    return tuple(a.user.id for a in accounts if a.user.status == UserStatus.active)
-
-
 async def sign_in(
     session: AsyncSession, email: str, password: str, organization_slug: str | None = None
 ) -> SignIn:
-    """Email + password sign-in; without a slug the most recently used organization wins."""
-    matches = await credential_accounts(session, email, password)
-    scope = matches
+    query = (
+        select(User)
+        .join(Organization, Organization.id == User.organization_id)
+        .where(
+            User.email == email.strip().lower(),
+            Organization.status == OrganizationStatus.active,
+        )
+    )
     if organization_slug is not None:
-        slug = organization_slug.strip().lower()
-        scope = [a for a in matches if a.organization.slug == slug]
-    if not scope:
+        query = query.where(Organization.slug == organization_slug.strip().lower())
+    user = await session.scalar(query)
+    matches = await verify_password(user.password_hash if user else None, password)
+    if user is None or not matches:
         raise AuthenticationError("Invalid credentials")
-    target = next((a.user for a in scope if a.user.status == UserStatus.active), None)
-    if target is None:
+    if user.status != UserStatus.active:
         raise AuthenticationError("Account is not active")
-    target.last_login_at = utcnow()
-    await session.flush()
-    return SignIn(user=target, linked=_active_ids(matches))
+    return await sign_in_user(session, user)
 
 
-async def linked_after_password_set(session: AsyncSession, user: User, password: str) -> SignIn:
-    """After registration/activation: link the person's other accounts that share this password."""
+async def sign_in_user(session: AsyncSession, user: User) -> SignIn:
     user.last_login_at = utcnow()
     await session.flush()
-    others = [a for a in await credential_accounts(session, user.email, password) if a.user.id != user.id]
-    return SignIn(user=user, linked=(user.id, *_active_ids(others)))
+    return SignIn(user=user, linked=(user.id,))
 
 
 async def linked_accounts(session: AsyncSession, email: str, linked: Sequence[uuid.UUID]) -> list[Account]:

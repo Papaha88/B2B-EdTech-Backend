@@ -9,6 +9,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import msgspec
@@ -25,7 +26,7 @@ from app.core.errors import ConflictError, NotFoundError, ValidationError, field
 from app.core.permissions import CurrentUser
 from app.core.schemas import Limit, Offset, Page
 from app.core.security import decode_stream_ticket, decode_token
-from app.db.base import AIMessageRole, AIRunStatus
+from app.db.base import AIMessageRole, AIPermissionMode, AIRunStatus
 from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun
 from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
@@ -43,7 +44,9 @@ from app.domains.ai.schemas import (
     MessageResponse,
     ModelResponse,
     ModelsResponse,
+    PageContext,
     PostMessageResponse,
+    QuestionAnswer,
     RollbackItem,
     RollbackResponse,
     RunDetail,
@@ -55,7 +58,7 @@ from app.domains.ai.schemas import (
     run_view,
     stream_url,
 )
-from app.domains.ai.stream import TERMINAL_EVENTS, get_event_bus
+from app.domains.ai.stream import TERMINAL_EVENTS, get_event_bus, notify_queued_safely
 from app.domains.ai.tools import ApiGateway, Principal
 
 TERMINAL_STATUSES = {AIRunStatus.completed, AIRunStatus.failed, AIRunStatus.cancelled}
@@ -120,6 +123,7 @@ async def _conversation(session: AsyncSession, c: AIConversation) -> Conversatio
         id=c.id,
         title=c.title,
         model=c.model,
+        permission_mode=c.permission_mode,
         created_at=c.created_at,
         updated_at=c.updated_at,
         last_run_status=last_status,
@@ -128,19 +132,46 @@ async def _conversation(session: AsyncSession, c: AIConversation) -> Conversatio
     )
 
 
-async def _read_message_input(
-    request: Request[Any, Any, Any],
-) -> tuple[str, str | None, list[service.Upload]]:
+@dataclass(frozen=True, slots=True)
+class MessageInput:
+    content: str
+    model: str | None
+    permission_mode: AIPermissionMode | None
+    page_context: PageContext | None
+    uploads: list[service.Upload]
+
+
+def _page_context_field(raw: object) -> PageContext | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValidationError.single(
+            "page_context", "VALIDATION_ERROR", "page_context must be a JSON text field"
+        )
+    try:
+        return msgspec.json.decode(raw, type=PageContext)
+    except (msgspec.ValidationError, msgspec.DecodeError) as exc:
+        raise ValidationError.single("page_context", "VALIDATION_ERROR", str(exc)) from None
+
+
+async def _read_message_input(request: Request[Any, Any, Any]) -> MessageInput:
     content_type = request.headers.get("content-type", "")
     if content_type.startswith("application/json"):
         try:
             data = msgspec.json.decode(await request.body(), type=MessageJSON)
         except msgspec.ValidationError as exc:
             raise ValidationError.single(None, "VALIDATION_ERROR", str(exc)) from None
-        return data.content, data.model, []
+        return MessageInput(data.content, data.model, data.permission_mode, data.page_context, [])
     form = await request.form()
     content = form.get("content") or ""
     model = form.get("model") or None
+    raw_mode = form.get("permission_mode") or None
+    try:
+        permission_mode = AIPermissionMode(raw_mode) if raw_mode is not None else None
+    except ValueError:
+        raise ValidationError.single(
+            "permission_mode", "VALIDATION_ERROR", "Unknown permission mode"
+        ) from None
     uploads: list[service.Upload] = []
     for key in ("files", "file"):
         for item in form.getall(key, []):
@@ -148,7 +179,8 @@ async def _read_message_input(
                 uploads.append(service.Upload(filename=item.filename or "file", content=await item.read()))
     if not isinstance(content, str) or (model is not None and not isinstance(model, str)):
         raise ValidationError.single("content", "VALIDATION_ERROR", "content and model must be text fields")
-    return content, model, uploads
+    page_context = _page_context_field(form.get("page_context"))
+    return MessageInput(content, model, permission_mode, page_context, uploads)
 
 
 def _principal(user: CurrentUser) -> Principal:
@@ -202,10 +234,12 @@ class AIController(Controller):
     # ------------------------------------------------------------- models
 
     @get("/models")
-    async def models(self) -> ModelsResponse:
+    async def models(self, db_session: AsyncSession, current_user: CurrentUser) -> ModelsResponse:
+        """Available models and composer defaults: the default model and the user's last permission mode."""
         catalog = get_catalog()
         return ModelsResponse(
             default_model=catalog.default_model,
+            default_permission_mode=await service.last_permission_mode(db_session, current_user),
             models=[
                 ModelResponse(
                     id=m.id,
@@ -252,7 +286,9 @@ class AIController(Controller):
     async def create_conversation(
         self, db_session: AsyncSession, current_user: CurrentUser, data: ConversationCreate
     ) -> ConversationResponse:
-        conversation = await service.create_conversation(db_session, current_user, data.title, data.model)
+        conversation = await service.create_conversation(
+            db_session, current_user, data.title, data.model, data.permission_mode
+        )
         return await _conversation(db_session, conversation)
 
     @get("/conversations/{conversation_id:uuid}")
@@ -276,11 +312,15 @@ class AIController(Controller):
         conversation_id: uuid.UUID,
         data: ConversationUpdate,
     ) -> ConversationResponse:
+        """Rename the conversation or change its model or permission mode (allowed during an active run:
+        a new mode applies from the agent's next tool call)."""
         c = await service.get_conversation(db_session, current_user, conversation_id)
         if data.title is not None:
             c.title = data.title.strip()
         if data.model is not None:
             c.model = get_catalog().get(data.model).id
+        if data.permission_mode is not None:
+            service.set_permission_mode(db_session, current_user, c, data.permission_mode)
         await db_session.flush()
         return await _conversation(db_session, c)
 
@@ -364,14 +404,25 @@ class AIController(Controller):
         conversation_id: uuid.UUID,
         request: Request[Any, Any, Any],
     ) -> PostMessageResponse:
-        """Send a request to the agent: JSON {content, model?} or multipart with `content`, `model?`, `files`.
+        """Send a request to the agent: JSON {content, model?, permission_mode?, page_context?} or multipart
+        with `content`, `model?`, `permission_mode?`, `page_context?` (JSON text), `files`.
+        `page_context` = {kind, lesson_id?} names the page the request comes from; kind `lesson_player`
+        switches the agent to tutor mode (no answers to the lesson's test questions).
         Then follow `run.stream_url` (Server-Sent Events) or poll `GET /ai/runs/{id}`."""
-        content, model, uploads = await _read_message_input(request)
+        data = await _read_message_input(request)
         message, run, attachments = await service.post_message(
-            db_session, current_user, conversation_id, content=content, uploads=uploads, model_id=model
+            db_session,
+            current_user,
+            conversation_id,
+            content=data.content,
+            uploads=data.uploads,
+            model_id=data.model,
+            permission_mode=data.permission_mode,
+            page_context=data.page_context,
         )
         await db_session.commit()
         bus = get_event_bus()
+        await notify_queued_safely(bus)
         await publish_run(bus, run, "run_status")
         await publish_messages(bus, run.id, [message])
         return PostMessageResponse(
@@ -401,12 +452,18 @@ class AIController(Controller):
     async def confirm(
         self, db_session: AsyncSession, current_user: CurrentUser, run_id: uuid.UUID, data: Decision
     ) -> RunResponse:
-        """Approve or decline the destructive action the agent is waiting on."""
-        run = await service.decide(db_session, current_user, run_id, data.approve, data.comment)
-        await db_session.commit()
-        await publish_run(
-            get_event_bus(), run, "run_status", decision="approved" if data.approve else "rejected"
+        """Approve or decline the action or plan the agent is waiting on. Approving a plan requires
+        `permission_mode` (default, accept_edits or auto) to execute it with."""
+        run, message = await service.decide(
+            db_session, current_user, run_id, data.approve, data.comment, data.permission_mode
         )
+        await db_session.commit()
+        bus = get_event_bus()
+        if run.status == AIRunStatus.queued:
+            await notify_queued_safely(bus)
+        if message is not None:
+            await publish_messages(bus, run.id, [message])
+        await publish_run(bus, run, "run_status", decision="approved" if data.approve else "rejected")
         return run_view(run)
 
     @post("/runs/{run_id:uuid}/cancel", status_code=200)
@@ -419,6 +476,21 @@ class AIController(Controller):
         await publish_messages(bus, run.id, closed)
         if run.status == AIRunStatus.cancelled:
             await publish_run(bus, run, "run_cancelled")
+        return run_view(run)
+
+    @post("/runs/{run_id:uuid}/answer", status_code=200)
+    async def answer_question(
+        self, db_session: AsyncSession, current_user: CurrentUser, run_id: uuid.UUID, data: QuestionAnswer
+    ) -> RunResponse:
+        run, message = await service.answer_question(
+            db_session, current_user, run_id, data.tool_call_id, data.option, data.text
+        )
+        await db_session.commit()
+        bus = get_event_bus()
+        if run.status == AIRunStatus.queued:
+            await notify_queued_safely(bus)
+        await publish_messages(bus, run.id, [message])
+        await publish_run(bus, run, "run_status")
         return run_view(run)
 
     @post("/runs/{run_id:uuid}/rollback", status_code=200)

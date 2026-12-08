@@ -116,6 +116,7 @@ class BlockType(enum.StrEnum):
     text = "text"
     image = "image"
     video_link = "video_link"
+    video_file = "video_file"
     question_single = "question_single"
     question_multiple = "question_multiple"
     question_matching = "question_matching"
@@ -168,6 +169,13 @@ AI_ACTIVE_RUN_STATUSES = frozenset(
 )
 
 
+class AIPermissionMode(enum.StrEnum):
+    default = "default"
+    accept_edits = "accept_edits"
+    plan = "plan"
+    auto = "auto"
+
+
 class AIMessageRole(enum.StrEnum):
     user = "user"
     assistant = "assistant"
@@ -177,6 +185,11 @@ class AIMessageRole(enum.StrEnum):
 class AIAttachmentKind(enum.StrEnum):
     image = "image"
     document = "document"
+
+
+class AIPiiScopeType(enum.StrEnum):
+    agent_conversation = "agent_conversation"
+    assistant_thread = "assistant_thread"
 
 
 class CalendarEventType(enum.StrEnum):

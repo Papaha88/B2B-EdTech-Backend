@@ -18,7 +18,7 @@ from app.db.models import (
     User,
 )
 from app.domains.knowledge_base import contents, documents, files, links, spaces
-from app.domains.knowledge_base.access import Level
+from app.domains.knowledge_base.access import Level, principal
 from app.domains.knowledge_base.schemas import (
     Crumb,
     DocumentResponse,
@@ -39,6 +39,7 @@ def space(item: spaces.SpaceItem) -> SpaceResponse:
         name=item.space.name,
         description=item.space.description,
         level=item.level.code,
+        capabilities=item.capabilities,
         documents=item.documents,
         created_at=item.space.created_at,
     )
@@ -130,6 +131,7 @@ async def document(
         kind=str(row.kind.value),
         title=row.title,
         level=level.code,
+        capabilities=(await principal(session, current_user)).capabilities(row.space_id, row.path),
         content=content,
         revision=revision,
         source_file=file(source) if source else None,
@@ -178,7 +180,9 @@ def version_detail(row: KBDocumentVersion) -> VersionDetail:
     )
 
 
-def proposal(row: KBChangeProposal, level: Level) -> ProposalResponse:
+def proposal(
+    row: KBChangeProposal, level: Level, *, can_approve: bool | None = None
+) -> ProposalResponse:
     return ProposalResponse(
         id=row.id,
         document_id=row.document_id,
@@ -193,5 +197,6 @@ def proposal(row: KBChangeProposal, level: Level) -> ProposalResponse:
         decided_at=row.decided_at,
         applied_version_id=row.applied_version_id,
         created_at=row.created_at,
-        can_apply=level >= Level.approve and row.status == KBProposalStatus.pending,
+        can_apply=(level >= Level.approve if can_approve is None else can_approve)
+        and row.status == KBProposalStatus.pending,
     )

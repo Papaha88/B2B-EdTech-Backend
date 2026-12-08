@@ -22,7 +22,7 @@ from app.db.base import (
     KBVersionReason,
     utcnow,
 )
-from app.db.models import KBAccessRule, KBChangeProposal, KBDocument
+from app.db.models import KBAccessRule, KBChangeProposal, KBDocument, KBSpace, Project, ProjectMember
 from app.domains.knowledge_base import access, collab, contents, documents, spaces, versions
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.content import markdown
@@ -109,6 +109,19 @@ async def build_operations(
 
 async def _notify_ids(session: AsyncSession, document: KBDocument, requester: uuid.UUID) -> list[str]:
     ids = await spaces.effective_responsibles(session, document)
+    project_id = await session.scalar(select(KBSpace.project_id).where(KBSpace.id == document.space_id))
+    if project_id is not None:
+        project_responsibles = list(await session.scalars(
+            select(ProjectMember.user_id)
+            .join(Project, Project.id == ProjectMember.project_id)
+            .where(
+                ProjectMember.project_id == project_id,
+                ProjectMember.access_level == "responsible",
+                Project.archived_at.is_(None),
+            )
+        ))
+        manager_id = await session.scalar(select(Project.manager_id).where(Project.id == project_id))
+        ids = [*ids, *project_responsibles, manager_id]
     if not ids:
         ids = list(
             await session.scalars(
@@ -153,8 +166,10 @@ async def create(
     )
     session.add(proposal)
     await session.flush()
-    level = (await access.principal(session, user)).document_level(document)
-    notify = [] if level >= Level.approve else await _notify_ids(session, document, user.id)
+    may_approve = (await access.principal(session, user)).permits(
+        document.space_id, Level.approve, document.path
+    )
+    notify = [] if may_approve else await _notify_ids(session, document, user.id)
     track(
         session,
         organization_id=document.organization_id,
@@ -210,7 +225,7 @@ async def apply(
     session: AsyncSession, user: CurrentUser, proposal_id: uuid.UUID, operation_ids: list[str] | None
 ) -> KBChangeProposal:
     proposal, document, level = await get(session, user, proposal_id, lock=True)
-    if level < Level.approve:
+    if not (await access.principal(session, user)).permits(document.space_id, Level.approve, document.path):
         raise ForbiddenError("Applying changes requires the approve level")
     if proposal.status != KBProposalStatus.pending:
         raise ConflictError("The proposal has already been decided", code="PROPOSAL_DECIDED")
@@ -281,8 +296,11 @@ async def apply(
 
 
 async def reject(session: AsyncSession, user: CurrentUser, proposal_id: uuid.UUID) -> KBChangeProposal:
-    proposal, _, level = await get(session, user, proposal_id, lock=True)
-    if level < Level.approve and proposal.requested_by != user.id:
+    proposal, document, level = await get(session, user, proposal_id, lock=True)
+    if (
+        not (await access.principal(session, user)).permits(document.space_id, Level.approve, document.path)
+        and proposal.requested_by != user.id
+    ):
         raise ForbiddenError("Only an approver or the author can reject a proposal")
     if proposal.status != KBProposalStatus.pending:
         raise ConflictError("The proposal has already been decided", code="PROPOSAL_DECIDED")

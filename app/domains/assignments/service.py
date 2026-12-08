@@ -22,12 +22,16 @@ from app.db.models import (
     Block,
     Course,
     Department,
+    DepartmentMembership,
     Lesson,
     LessonVersion,
     Organization,
+    ProjectLearning,
+    ProjectMember,
     User,
 )
 from app.domains.calendar import learning as calendar_learning
+from app.domains.departments.memberships import lock_organization
 from app.domains.lessons.blocks import check_answer, is_question, strip_answer_keys
 from app.domains.notifications.email import enqueue_email
 
@@ -67,6 +71,13 @@ async def resolve_targets(
 ) -> list[Target]:
     org_id = user.organization_id
     if employee_ids:
+        employee_ids = list(dict.fromkeys(employee_ids))
+        employee_organizations = set(
+            await session.scalars(select(User.organization_id).where(User.id.in_(employee_ids)))
+        )
+        if employee_organizations != {org_id}:
+            raise NotFoundError("Employee not found")
+    if employee_ids:
         unique_ids = list(dict.fromkeys(employee_ids))
         users = {
             u.id: u
@@ -96,14 +107,22 @@ async def resolve_targets(
         departments.append(dept)
     targets: dict[uuid.UUID, Target] = {}
     for dept in sorted(departments, key=lambda d: d.depth):  # deeper departments override the source
+        subtree_ids = select(Department.id).where(
+            Department.organization_id == org_id, Department.path.startswith(dept.path)
+        )
         rows = await session.scalars(
             select(User)
-            .join(Department, Department.id == User.department_id)
+            .outerjoin(DepartmentMembership, DepartmentMembership.user_id == User.id)
             .where(
                 User.organization_id == org_id,
                 User.status == UserStatus.active,
-                Department.path.startswith(dept.path),
+                (User.department_id.in_(subtree_ids))
+                | (
+                    (DepartmentMembership.organization_id == org_id)
+                    & DepartmentMembership.department_id.in_(subtree_ids)
+                ),
             )
+            .distinct()
         )
         for u in rows:
             targets[u.id] = Target(u, dept.id)
@@ -214,7 +233,9 @@ async def _create_for_lesson(
     return created
 
 
-async def create_assignments(session: AsyncSession, user: CurrentUser, data: Any) -> list[Assignment]:
+async def create_assignments(
+    session: AsyncSession, user: CurrentUser, data: Any, *, project_id: uuid.UUID | None = None
+) -> list[Assignment]:
     if (data.lesson_id is None) == (data.course_id is None):
         raise ValidationError(
             "Exactly one of lesson_id or course_id is required",
@@ -245,7 +266,12 @@ async def create_assignments(session: AsyncSession, user: CurrentUser, data: Any
                 raise NotFoundError("Course not found") from None
         workspace_id = course.workspace_id
 
-    if not user.is_admin:
+    project_row = None
+    if project_id is not None:
+        from app.domains.projects import service as project_service
+
+        project_row = await project_service.project(session, user, project_id, manage=True)
+    if not user.is_admin and project_row is None:
         if data.employee_ids:
             raise ForbiddenError("Only administrators can assign to individual employees")
         for dept_id in data.department_ids:
@@ -260,12 +286,22 @@ async def create_assignments(session: AsyncSession, user: CurrentUser, data: Any
     if lesson is not None:
         await _assignable_lesson(session, user, lesson)
     targets = await resolve_targets(session, user, data.employee_ids, data.department_ids)
+    if project_row is not None:
+        allowed = set(await session.scalars(
+            select(ProjectMember.user_id).where(ProjectMember.project_id == project_row.id)
+        ))
+        if any(target.user.id not in allowed for target in targets):
+            raise ValidationError.single("employee_ids", "PROJECT_MEMBER_REQUIRED", "All learners must be project participants")
+        if lesson is not None and lesson.organization_id != user.organization_id:
+            raise NotFoundError("Lesson not found")
+        if course is not None and course.organization_id != user.organization_id:
+            raise NotFoundError("Course not found")
     org_name = (
         await session.scalar(select(Organization.name).where(Organization.id == user.organization_id)) or ""
     )
 
     if lesson is not None:
-        return await _create_for_lesson(
+        created = await _create_for_lesson(
             session,
             user,
             lesson,
@@ -276,6 +312,10 @@ async def create_assignments(session: AsyncSession, user: CurrentUser, data: Any
             org_name=org_name,
             send_emails=True,
         )
+        if project_row is not None:
+            session.add_all([ProjectLearning(project_id=project_row.id, assignment_id=a.id) for a in created])
+            await session.flush()
+        return created
 
     assert course is not None
     lessons = list(
@@ -304,6 +344,9 @@ async def create_assignments(session: AsyncSession, user: CurrentUser, data: Any
             org_name=org_name,
             send_emails=False,
         )
+    if project_row is not None:
+        session.add_all([ProjectLearning(project_id=project_row.id, assignment_id=a.id) for a in created])
+        await session.flush()
     emit_event(
         session,
         "course.assigned",
@@ -388,6 +431,68 @@ async def revoke_assignment(session: AsyncSession, user: CurrentUser, assignment
         payload={"lesson_id": assignment.lesson_id, "employee_id": assignment.employee_id},
     )
     return assignment
+
+
+async def revoke_department_membership_assignments(
+    session: AsyncSession, employee_id: uuid.UUID, department_id: uuid.UUID
+) -> int:
+    """Revoke unfinished work issued from a department after membership removal."""
+    employee = await session.get(User, employee_id)
+    if employee is None:
+        return 0
+    await lock_organization(session, employee.organization_id)
+    assignments = list(
+        await session.scalars(
+            select(Assignment)
+            .where(
+                Assignment.employee_id == employee_id,
+                Assignment.organization_id == employee.organization_id,
+                Assignment.source_department_id == department_id,
+                Assignment.status.in_((AssignmentStatus.assigned, AssignmentStatus.in_progress)),
+            )
+            .with_for_update()
+        )
+    )
+    if not assignments:
+        return 0
+    current_user = CurrentUser(
+        id=employee_id,
+        organization_id=employee.organization_id,
+        email=employee.email,
+        first_name=employee.first_name,
+        last_name=employee.last_name,
+        role_code=employee.role_code,
+        department_id=employee.department_id,
+    )
+    for assignment in assignments:
+        old_status = assignment.status
+        await _abandon_active_attempt(session, assignment.id)
+        assignment.status = AssignmentStatus.revoked
+        await session.flush()
+        await calendar_learning.on_assignment_revoked(session, current_user, assignment, get_settings())
+        record_action(
+            session,
+            organization_id=assignment.organization_id,
+            actor_id=None,
+            action="assignment.revoked",
+            target_type="assignment",
+            target_id=assignment.id,
+            changes={"status": {"before": old_status, "after": AssignmentStatus.revoked}},
+            department_id=department_id,
+            metadata={"employee_id": employee_id, "reason": "department_membership_removed"},
+            actor_type="system",
+        )
+        emit_event(
+            session,
+            "assignment.revoked",
+            aggregate_type="assignment",
+            aggregate_id=assignment.id,
+            actor_id=None,
+            organization_id=assignment.organization_id,
+            department_id=department_id,
+            payload={"lesson_id": assignment.lesson_id, "employee_id": employee_id},
+        )
+    return len(assignments)
 
 
 # ------------------------------------------------------------------ player

@@ -1,6 +1,7 @@
 """Litestar application factory."""
 
 import logging
+from functools import partial
 from typing import Any
 
 from advanced_alchemy.extensions.litestar import (
@@ -19,6 +20,7 @@ from litestar.stores.base import Store
 from litestar.stores.memory import MemoryStore
 from litestar.stores.redis import RedisStore
 from litestar.stores.registry import StoreRegistry
+from pydantic import ValidationError as SettingsValidationError
 
 from app.config import Settings, get_settings
 from app.core import log_redaction
@@ -27,7 +29,11 @@ from app.core.errors import EXCEPTION_HANDLERS
 from app.core.middleware import DeliveryMiddleware, RequestIdMiddleware
 from app.core.permissions import CurrentUser
 from app.db.session import get_engine
+from app.domains.access.controller import AccessController
 from app.domains.ai.controller import AIController, AIStreamController
+from app.domains.ai.pii.lifespan import ner_lifespan
+from app.domains.analytics.ai_controller import AIAnalyticsController
+from app.domains.analytics.ai_store import close_clickhouse
 from app.domains.analytics.controller import AnalyticsController, DashboardController, GamificationController
 from app.domains.assignments.controller import AssignmentController, AttemptController
 from app.domains.assistant.controller import (
@@ -38,11 +44,12 @@ from app.domains.assistant.controller import (
     EscalationController,
 )
 from app.domains.audit.controller import AuditController
-from app.domains.auth.controller import SessionController, build_auth_controller
+from app.domains.auth.controller import SKIP_RATE_LIMIT_OPT, SessionController, build_auth_controller
 from app.domains.calendar.controller import CalendarController
 from app.domains.calendar.google_controller import CalendarGoogleController
 from app.domains.courses.controller import CatalogController, CourseController
 from app.domains.departments.controller import DepartmentController
+from app.domains.departments.memberships_controller import MembershipLimitsController
 from app.domains.kb.controller import KnowledgeIndexController, LessonDocumentController
 from app.domains.kb.search_controller import KnowledgeSearchController
 from app.domains.knowledge_base.ai_controller import KBAIController
@@ -50,9 +57,16 @@ from app.domains.knowledge_base.documents_controller import KBDocumentController
 from app.domains.knowledge_base.proposals_controller import KBCollabInternalController, KBProposalController
 from app.domains.knowledge_base.spaces_controller import KBSpaceController
 from app.domains.lessons.controller import LessonController
+from app.domains.lessons.video_controller import LessonVideoController
 from app.domains.notifications.controller import NotificationController, NotificationTemplateController
 from app.domains.offline.controller import OfflineController
+from app.domains.projects.controller import EmployeeProjectsController, ProjectController
 from app.domains.system.controller import SystemController
+from app.domains.transcription.config import TranscriptionSettings
+from app.domains.transcription.controller import build_transcription_controller
+from app.domains.transcription.meeting_controller import build_meeting_transcript_controller
+from app.domains.transcription.meeting_jobs import lifespan as transcription_lifespan
+from app.domains.transcription.service import TranscriptionService
 from app.domains.users.controller import EmployeeController, MeController
 from app.domains.web.static import build_static_handlers
 from app.domains.workspaces.controller import WorkspaceController
@@ -79,10 +93,16 @@ def _stores(settings: Settings) -> StoreRegistry:
 def create_app(settings: Settings | None = None) -> Litestar:
     settings = settings or get_settings()
     jwt_auth = build_jwt_auth(settings)
+    try:
+        transcription = TranscriptionService(TranscriptionSettings(), settings.kafka_bootstrap_servers)
+    except SettingsValidationError:
+        logging.getLogger(__name__).warning("Invalid transcription settings; transcription is unavailable")
+        transcription = None
 
     rate_limit = RateLimitConfig(
         rate_limit=("minute", settings.rate_limit_attempts),
         identifier_for_request=_client_identifier,
+        exclude_opt_key=SKIP_RATE_LIMIT_OPT,
         store="rate_limit",
         set_rate_limit_headers=True,
     )
@@ -91,21 +111,27 @@ def create_app(settings: Settings | None = None) -> Litestar:
         path=API_PREFIX,
         route_handlers=[
             SystemController,
+            AccessController,
             build_auth_controller(rate_limit),
             SessionController,
             MeController,
             EmployeeController,
             DepartmentController,
+            MembershipLimitsController,
+            ProjectController,
+            EmployeeProjectsController,
             WorkspaceController,
             CatalogController,
             CourseController,
             LessonController,
+            LessonVideoController,
             AssignmentController,
             AttemptController,
             OfflineController,
             DashboardController,
             AnalyticsController,
             GamificationController,
+            AIAnalyticsController,
             NotificationTemplateController,
             NotificationController,
             AuditController,
@@ -127,6 +153,8 @@ def create_app(settings: Settings | None = None) -> Litestar:
             KBCollabInternalController,
             CalendarController,
             CalendarGoogleController,
+            build_transcription_controller(transcription),
+            build_meeting_transcript_controller(transcription),
         ],
     )
 
@@ -139,6 +167,8 @@ def create_app(settings: Settings | None = None) -> Litestar:
     )
 
     return Litestar(
+        lifespan=[*([partial(transcription_lifespan, transcription)] if transcription else []), ner_lifespan],
+        on_shutdown=[close_clickhouse],
         route_handlers=[api, *build_static_handlers(settings)],
         plugins=[SQLAlchemyPlugin(config=db_config)],
         dependencies={"current_user": Provide(provide_current_user, sync_to_thread=False)},

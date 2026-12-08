@@ -12,6 +12,7 @@ import httpx
 from litestar import Litestar
 
 from app.core.security import create_token_pair
+from app.domains.ai.web import READ_URL_TOOL, SEARCH_TOOL
 
 API_PREFIX = "/api/v1"
 BLOCKED_PREFIXES = (
@@ -199,7 +200,7 @@ class ApiGateway:
                 }
                 for p in op.get("parameters", [])
             ],
-            "destructive_requires_confirmation": is_destructive(found["method"], found["path"]),
+            "destructive": is_destructive(found["method"], found["path"]),
         }
         content = op.get("requestBody", {}).get("content", {})
         if "application/json" in content:
@@ -252,11 +253,66 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "propose_project_tasks",
+            "description": (
+                "Prepare a structured project task plan from a sufficiently clear product idea or requirements. "
+                "This never writes anything: it displays the complete proposal and waits for user approval. "
+                "Use only while the request originates from a project task page. Include clear titles, actionable "
+                "descriptions, testable acceptance criteria, task status, ISO-8601 deadlines only when specified, "
+                "verified project member IDs as suggested assignees, and zero-based dependency indexes. "
+                "Do not add guessed company facts or assign people unless there is evidence in current tasks/roles."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "minLength": 1, "maxLength": 255},
+                                "description": {"type": ["string", "null"], "maxLength": 10000},
+                                "acceptance_criteria": {
+                                    "type": "array",
+                                    "items": {"type": "string", "minLength": 1, "maxLength": 1000},
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["backlog", "ready", "in_progress", "in_review", "done"],
+                                },
+                                "due_at": {"type": ["string", "null"], "format": "date-time"},
+                                "assignee_ids": {"type": "array", "items": {"type": "string"}},
+                                "depends_on": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                            },
+                            "required": [
+                                "title",
+                                "description",
+                                "acceptance_criteria",
+                                "status",
+                                "due_at",
+                                "assignee_ids",
+                                "depends_on",
+                            ],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "warnings": {"type": "array", "items": {"type": "string", "maxLength": 500}},
+                },
+                "required": ["project_id", "tasks", "warnings"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "call_api",
             "description": (
                 "Call one LMS REST API operation on behalf of the user (same permissions). "
-                "Use the API catalog from the system prompt. Returns the HTTP status and JSON body. "
-                "DELETE and .../revoke, .../archive operations pause for the user's confirmation."
+                "Use the API catalog from the system prompt. Returns the HTTP status and JSON body."
             ),
             "parameters": {
                 "type": "object",
@@ -339,3 +395,26 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
 ]
+
+TOOL_SPECS.extend([SEARCH_TOOL, READ_URL_TOOL])
+TOOL_SPECS.append(
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": "Ask a clarification using a form and wait for the user. Always allows a custom text answer.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "options": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+    }
+)

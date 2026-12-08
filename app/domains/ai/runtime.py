@@ -6,30 +6,60 @@ Everything the user should see live (tokens, tool calls, actions, statuses) is p
 run's event stream; persisted messages are published as `message` events.
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from sqlalchemy import func, select
+import msgspec
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
+from app.core.auth import load_current_user
+from app.core.errors import AppError
 from app.core.events import emit_event
-from app.db.base import AIAttachmentKind, AIMessageRole, AIRunStatus, UserStatus, utcnow
-from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun, Organization, User
+from app.db.base import (
+    AIAttachmentKind,
+    AIMessageRole,
+    AIPermissionMode,
+    AIPiiScopeType,
+    AIRunStatus,
+    UserStatus,
+    utcnow,
+)
+from app.db.models import (
+    AIAction,
+    AIAttachment,
+    AIConversation,
+    AIMessage,
+    AIRun,
+    Organization,
+    ProjectMember,
+    User,
+)
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
+from app.domains.ai import modes, tutor
 from app.domains.ai.catalog import ModelSpec, get_catalog
+from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
+from app.domains.ai.pii.client import MaskingLLMClient
+from app.domains.ai.pii.errors import PiiMaskingError
+from app.domains.ai.pii.guard import masking_enabled
+from app.domains.ai.pii.session import PiiSession
+from app.domains.ai.pii.types import PiiScope
 from app.domains.ai.prompts import build_system_prompt
-from app.domains.ai.schemas import message_view, run_view, to_builtins
+from app.domains.ai.run_telemetry import record_segment, segment_queue_wait_ms
+from app.domains.ai.schemas import ProjectTaskProposal, QuestionForm, message_view, run_view, to_builtins
 from app.domains.ai.stream import RunEventBus, publish_safely
+from app.domains.ai.telemetry import RequestTrace, TracingLLMClient
 from app.domains.ai.tools import (
     METHODS,
-    TOOL_SPECS,
     ApiGateway,
     ApiResult,
     Principal,
@@ -38,6 +68,8 @@ from app.domains.ai.tools import (
     normalize_path,
     truncate_json,
 )
+from app.domains.ai.web import WebToolInputError, execute_web_tool
+from app.domains.projects import service as project_service
 
 logger = logging.getLogger("app.ai.runtime")
 
@@ -61,8 +93,11 @@ class Snapshot:
     steps: int
     tool_calls_count: int
     pending_action: dict[str, Any] | None
+    page_context: dict[str, Any] | None
     model_id: str
     conversation_id: uuid.UUID
+    permission_mode: AIPermissionMode
+    tutor: bool
     principal: Principal | None
     user_name: str
     org_name: str
@@ -297,9 +332,26 @@ class DeltaForwarder:
 
 class RunExecutor:
     def __init__(self, deps: AgentDeps, run_id: uuid.UUID) -> None:
-        self.deps = deps
+        self.trace = RequestTrace()
+        self.deps = replace(deps, llm=TracingLLMClient(deps.llm, self.trace))
         self.run_id = run_id
         self.settings = deps.settings
+        self.queue_wait_ms: int | None = None
+        self._action: str | None = None
+        self._pii: PiiSession | None = None
+
+    def _pii_session(self, state: Snapshot) -> PiiSession:
+        """One label map per conversation, kept in memory for the whole run."""
+        assert state.principal is not None
+        if self._pii is None:
+            scope = PiiScope(
+                AIPiiScopeType.agent_conversation,
+                state.conversation_id,
+                state.principal.organization_id,
+                state.principal.user_id,
+            )
+            self._pii = PiiSession(scope, self.deps.sessionmaker, self.settings)
+        return self._pii
 
     async def _emit(self, event: str, data: dict[str, Any]) -> None:
         await publish_safely(self.deps.bus, self.run_id, event, data)
@@ -343,8 +395,11 @@ class RunExecutor:
                 steps=run.steps,
                 tool_calls_count=run.tool_calls_count,
                 pending_action=run.pending_action,
+                page_context=run.page_context,
                 model_id=run.model or (conversation.model if conversation else ""),
                 conversation_id=run.conversation_id,
+                permission_mode=conversation.permission_mode if conversation else AIPermissionMode.default,
+                tutor=tutor.is_active(run.page_context),
                 principal=principal,
                 user_name=user.full_name if user else "",
                 org_name=org_name or "",
@@ -352,11 +407,35 @@ class RunExecutor:
                 attachments=attachments,
             )
 
+    async def _heartbeat(self) -> None:
+        """Keeps a live run fresh while the model or a tool works, so it is never taken for a dead one."""
+        while True:
+            await asyncio.sleep(self.settings.ai_heartbeat_interval_seconds)
+            try:
+                async with self.deps.sessionmaker() as session, session.begin():
+                    await session.execute(
+                        update(AIRun)
+                        .where(AIRun.id == self.run_id, AIRun.status == AIRunStatus.running)
+                        .values(heartbeat_at=utcnow())
+                    )
+            except Exception:
+                logger.warning("heartbeat of AI run %s failed", self.run_id, exc_info=True)
+
     async def execute(self) -> None:
+        heartbeat = asyncio.create_task(self._heartbeat(), name=f"ai-run-heartbeat-{self.run_id}")
+        try:
+            await self._execute()
+        finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
+
+    async def _execute(self) -> None:
         try:
             async with self.deps.sessionmaker() as session:
                 run = await session.get(AIRun, self.run_id)
                 if run is not None:
+                    self.queue_wait_ms = segment_queue_wait_ms(run)
                     await publish_run(self.deps.bus, run, "run_status")
             await self._loop()
         except _Stopped:
@@ -368,9 +447,13 @@ class RunExecutor:
                         session, run.conversation_id, "cancelled by the user"
                     )
             await publish_messages(self.deps.bus, self.run_id, closed)
-        except Exception as exc:
+        except Exception:
             logger.exception("AI run %s crashed", self.run_id)
-            await self._fail(f"Internal error: {type(exc).__name__}: {exc}", "Внутренняя ошибка агента.")
+            message = "Внутренняя ошибка агента. Попробуйте ещё раз."
+            await self._fail(message, message)
+        await record_segment(
+            self.deps.sessionmaker, self.run_id, self.trace, queue_wait_ms=self.queue_wait_ms
+        )
 
     async def _fail(self, error: str, visible: str | None = None) -> None:
         added: list[AIMessage] = []
@@ -404,16 +487,99 @@ class RunExecutor:
 
             _, pending = unanswered_tool_calls(state.messages)
             if pending:
-                call = pending[0]
+                call = next((c for c in pending if c["name"] == "ask_user"), pending[0])
                 decision = None
-                if self._needs_confirmation(call):
+                if call["name"] == "propose_project_tasks":
+                    if await self._present_task_plan(state, call):
+                        return
+                    continue
+                if state.permission_mode == AIPermissionMode.plan and call["name"] == "call_api":
+                    args = _safe_args(call["arguments"])
+                    path = normalize_path(str(args.get("path", "")))
+                    method = str(args.get("method", "")).upper()
+                    if method == "POST" and path.endswith("/tasks/batch"):
+                        await self._started(
+                            call, "Создание пачки задач доступно только через подтверждение плана"
+                        )
+                        await self._save_tool_result(
+                            call,
+                            ToolOutcome(
+                                json.dumps(
+                                    {
+                                        "error": "Task batches can only be created by approving a proposed plan."
+                                    }
+                                ),
+                                True,
+                                finished={"blocked": True},
+                            ),
+                        )
+                        continue
+                if self._is_project_task_create_bypass(state, call):
+                    await self._started(call, "Создание плана требует отдельного подтверждения")
+                    await self._save_tool_result(
+                        call,
+                        ToolOutcome(
+                            json.dumps(
+                                {
+                                    "error": "Use propose_project_tasks to show and confirm the complete task plan first."
+                                }
+                            ),
+                            True,
+                        ),
+                    )
+                    continue
+                if call["name"] == "ask_user":
+                    try:
+                        form = msgspec.json.decode(call["arguments"], type=QuestionForm)
+                        if not form.question.strip() or any(not option.strip() for option in form.options):
+                            raise ValueError("Question and options must not be blank")
+                    except (ValueError, msgspec.DecodeError) as exc:
+                        await self._save_tool_result(call, ToolOutcome(json.dumps({"error": str(exc)}), True))
+                        continue
+                    async with self.deps.sessionmaker() as session, session.begin():
+                        run = await self._locked_run(session)
+                        run.status = AIRunStatus.awaiting_confirmation
+                        run.pending_action = {
+                            "kind": "question",
+                            "tool_call_id": call["id"],
+                            "question": form.question,
+                            "options": list(dict.fromkeys(form.options)),
+                        }
+                    await publish_run(
+                        self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action
+                    )
+                    return
+                if call["name"] == modes.EXIT_PLAN_TOOL_NAME:
+                    if await self._present_plan(state, call):
+                        return
+                    continue
+                prepared: journal.Prepared | None = None
+                operation = modes.operation(call)
+                if state.tutor and operation is not None and tutor.is_forbidden(*operation):
+                    await self._save_tool_result(call, await self._blocked_in_lesson(call, *operation))
+                    continue
+                if operation is not None:
+                    prepared = await self._prepare(state, call)
+                    verdict = modes.gate(state.permission_mode, prepared)
+                    if verdict == modes.Gate.block:
+                        await self._save_tool_result(call, await self._blocked(call, prepared))
+                        continue
                     action = state.pending_action or {}
                     if action.get("tool_call_id") == call["id"] and action.get("decision"):
                         decision = action
-                    else:
-                        await self._await_confirmation(state, call)
+                    elif verdict == modes.Gate.confirm:
+                        await self._await_confirmation(state, call, prepared)
                         return
-                outcome = await self._run_tool(state, call, decision)
+                self._action = None
+                try:
+                    async with asyncio.timeout(self.settings.ai_tool_timeout_seconds):
+                        outcome = await self._run_tool(state, call, decision, prepared)
+                except TimeoutError:
+                    description = self._action or call["name"]
+                    logger.warning("AI run %s: tool %s timed out", self.run_id, call["name"])
+                    message = action_timeout_message(description, self.settings.ai_tool_timeout_seconds)
+                    await self._fail(message, message)
+                    return
                 await self._save_tool_result(call, outcome)
                 continue
 
@@ -427,13 +593,32 @@ class RunExecutor:
             step = state.steps + 1
             await self._emit("step_started", {"step": step})
             forwarder = DeltaForwarder(self.deps.bus, self.run_id, step)
+            llm = MaskingLLMClient(self.deps.llm, self._pii_session(state))
             try:
-                result = await self.deps.llm.complete(
-                    model=model, messages=messages, tools=TOOL_SPECS, on_delta=forwarder
+                result = await llm.complete(
+                    model=model,
+                    messages=messages,
+                    tools=modes.tool_specs(
+                        state.permission_mode,
+                        project_tasks=bool(
+                            state.page_context and state.page_context.get("kind") == "project_tasks"
+                        ),
+                    ),
+                    on_delta=forwarder,
                 )
+            except PiiMaskingError as exc:
+                await forwarder.flush()
+                await self._fail(
+                    f"Personal data masking failed: {exc.reason}",
+                    "Запрос остановлен: не удалось защитить персональные данные перед отправкой модели. "
+                    "Попробуйте ещё раз.",
+                )
+                return
             except LLMError as exc:
                 await forwarder.flush()
-                await self._fail(str(exc), f"Не удалось получить ответ модели {model.display_name}: {exc}")
+                logger.warning("AI run %s: model %s failed: %s", self.run_id, model.id, exc)
+                message = provider_message(exc, model.display_name)
+                await self._fail(message, message)
                 return
             await forwarder.flush()
             await self._save_assistant(result)
@@ -443,29 +628,164 @@ class RunExecutor:
 
     # ------------------------------------------------------------- state transitions
 
-    def _needs_confirmation(self, call: dict[str, Any]) -> bool:
-        if not self.settings.ai_confirm_destructive or call["name"] != "call_api":
-            return False
-        try:
-            args = json.loads(call["arguments"] or "{}")
-            return is_destructive(str(args.get("method", "")), normalize_path(str(args.get("path", ""))))
-        except ValueError, ToolInputError, AttributeError:
-            return False
-
-    async def _await_confirmation(self, state: Snapshot, call: dict[str, Any]) -> None:
+    async def _prepare(self, state: Snapshot, call: dict[str, Any]) -> journal.Prepared:
         args = _safe_args(call["arguments"])
-        method = str(args.get("method", "")).upper()
-        path = normalize_path(str(args.get("path", "")))
+        upload = call["name"] == "upload_attachment"
         assert state.principal is not None
         prepared = await journal.prepare(
             self.deps.gateway,
             state.principal,
-            method,
-            path,
-            args.get("query") or {},
-            args.get("body"),
+            "POST" if upload else str(args.get("method", "")).upper(),
+            normalize_path(str(args.get("path", ""))),
+            {} if upload else args.get("query") or {},
+            None if upload else args.get("body"),
             self._request_id(state),
         )
+        attachment = state.attachments.get(str(args.get("attachment_id"))) if upload else None
+        if attachment is not None:
+            prepared.description = f"{prepared.description}: «{attachment.filename}»"
+        return prepared
+
+    @staticmethod
+    def _is_project_task_create_bypass(state: Snapshot, call: dict[str, Any]) -> bool:
+        if call.get("name") != "call_api" or not state.page_context:
+            return False
+        if state.page_context.get("kind") != "project_tasks":
+            return False
+        args = _safe_args(call.get("arguments", "{}"))
+        path = normalize_path(str(args.get("path", ""))).rstrip("/")
+        method = str(args.get("method", "")).upper()
+        return method == "POST" and path.startswith("/api/v1/projects/") and path.endswith("/tasks")
+
+    async def _blocked(self, call: dict[str, Any], prepared: journal.Prepared) -> ToolOutcome:
+        await self._started(call, prepared.description, method=prepared.method, path=prepared.path)
+        payload = {
+            "status": "blocked_by_plan_mode",
+            "detail": "Plan mode is active: nothing may be changed. Finish the plan and call exit_plan_mode.",
+        }
+        return ToolOutcome(
+            json.dumps(payload, ensure_ascii=False),
+            True,
+            finished={"description": prepared.description, "blocked": True},
+        )
+
+    async def _blocked_in_lesson(self, call: dict[str, Any], method: str, path: str) -> ToolOutcome:
+        description = "Не отвечает на вопросы теста за пользователя"
+        await self._started(call, description, method=method, path=path)
+        return ToolOutcome(
+            tutor.blocked_result(), True, finished={"description": description, "blocked": True}
+        )
+
+    async def _present_plan(self, state: Snapshot, call: dict[str, Any]) -> bool:
+        """Pause the run with the plan for approval; False when the call was answered right away."""
+        if state.permission_mode != AIPermissionMode.plan:
+            payload = {
+                "status": "not_in_plan_mode",
+                "permission_mode": state.permission_mode.value,
+                "detail": "The user has already left plan mode: carry on with the task.",
+            }
+            await self._save_tool_result(call, ToolOutcome(json.dumps(payload, ensure_ascii=False), False))
+            return False
+        plan = _safe_args(call["arguments"]).get("plan")
+        if not isinstance(plan, str) or not plan.strip():
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": "plan must not be empty"}), True)
+            )
+            return False
+        async with self.deps.sessionmaker() as session, session.begin():
+            run = await self._locked_run(session)
+            run.status = AIRunStatus.awaiting_confirmation
+            run.pending_action = {"kind": "plan", "tool_call_id": call["id"], "plan": plan.strip()}
+            _run_event(session, run, "ai.confirmation_required", {"action": "одобрение плана"})
+        await publish_run(self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action)
+        return True
+
+    def _validate_task_plan(self, tasks: list[Any]) -> None:
+        try:
+            project_service.validate_task_plan_dependencies(len(tasks), [task.depends_on for task in tasks])
+        except AppError as exc:
+            raise ValueError(exc.detail) from None
+
+    async def _present_task_plan(self, state: Snapshot, call: dict[str, Any]) -> bool:
+        if state.tutor:
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": "Task planning is unavailable in tutor mode"}), True)
+            )
+            return False
+        page = state.page_context
+        if not isinstance(page, dict) or page.get("kind") != "project_tasks":
+            await self._save_tool_result(
+                call,
+                ToolOutcome(
+                    json.dumps({"error": "Open a project task page before proposing project tasks"}), True
+                ),
+            )
+            return False
+        try:
+            proposal = msgspec.json.decode(call["arguments"], type=ProjectTaskProposal)
+            if str(proposal.project_id) != str(page.get("project_id")):
+                raise ValueError("The proposal project does not match the open project")
+            self._validate_task_plan(proposal.tasks)
+        except (msgspec.DecodeError, msgspec.ValidationError, ValueError) as exc:
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
+            )
+            return False
+        assert state.principal is not None
+        error: str | None = None
+        run: AIRun | None = None
+        async with self.deps.sessionmaker() as session, session.begin():
+            acting_user = await load_current_user(
+                session, state.principal.organization_id, state.principal.user_id
+            )
+            if acting_user is None:
+                error = "User is no longer active"
+            else:
+                try:
+                    project = await project_service.project(
+                        session, acting_user, proposal.project_id, manage=True
+                    )
+                except AppError as exc:
+                    error = str(exc)
+                else:
+                    member_ids = set(
+                        await session.scalars(
+                            select(ProjectMember.user_id).where(ProjectMember.project_id == project.id)
+                        )
+                    )
+                    if any(not set(task.assignee_ids) <= member_ids for task in proposal.tasks):
+                        error = "Suggested assignees must be project members"
+                    else:
+                        pending = {
+                            "kind": "task_plan",
+                            "tool_call_id": call["id"],
+                            "project_id": str(project.id),
+                            "project_name": project.name,
+                            "warnings": proposal.warnings,
+                            "tasks": [msgspec.to_builtins(task) for task in proposal.tasks],
+                        }
+                        run = await self._locked_run(session)
+                        run.status = AIRunStatus.awaiting_confirmation
+                        run.pending_action = pending
+                        _run_event(
+                            session,
+                            run,
+                            "ai.confirmation_required",
+                            {"action": "создание плана задач проекта"},
+                        )
+        if error:
+            await self._save_tool_result(
+                call, ToolOutcome(json.dumps({"error": error}, ensure_ascii=False), True)
+            )
+            return False
+        assert run is not None
+        await publish_run(self.deps.bus, run, "awaiting_confirmation", pending_action=run.pending_action)
+        return True
+
+    async def _await_confirmation(
+        self, state: Snapshot, call: dict[str, Any], prepared: journal.Prepared
+    ) -> None:
+        args = _safe_args(call["arguments"])
         run: AIRun | None = None
         async with self.deps.sessionmaker() as session, session.begin():
             run = await self._locked_run(session)
@@ -473,10 +793,10 @@ class RunExecutor:
             run.pending_action = {
                 "tool_call_id": call["id"],
                 "tool": call["name"],
-                "method": method,
-                "path": path,
-                "query": args.get("query") or {},
-                "body": args.get("body"),
+                "method": prepared.method,
+                "path": prepared.path,
+                "query": prepared.query,
+                "body": prepared.body,
                 "description": prepared.description,
                 "intent": _intent(args),
                 "reversible": bool(prepared.reversible_hint),
@@ -571,7 +891,11 @@ class RunExecutor:
     # ------------------------------------------------------------- tools
 
     async def _run_tool(
-        self, state: Snapshot, call: dict[str, Any], decision: dict[str, Any] | None
+        self,
+        state: Snapshot,
+        call: dict[str, Any],
+        decision: dict[str, Any] | None,
+        prepared: journal.Prepared | None,
     ) -> ToolOutcome:
         limit = self.settings.ai_tool_result_max_chars
         try:
@@ -584,7 +908,7 @@ class RunExecutor:
         try:
             match call["name"]:
                 case "call_api":
-                    return await self._call_api(state, call, args, decision, limit)
+                    return await self._call_api(state, call, args, decision, prepared, limit)
                 case "describe_api_operation":
                     method = str(args.get("method", "")).upper()
                     path = normalize_path(str(args.get("path", "")))
@@ -594,14 +918,29 @@ class RunExecutor:
                 case "read_attachment":
                     return await self._read_attachment(state, call, args)
                 case "upload_attachment":
-                    return await self._upload_attachment(state, call, args, limit)
+                    return await self._upload_attachment(state, call, args, decision, prepared, limit)
+                case "web_search" | "read_url":
+                    label = "Ищет в интернете" if call["name"] == "web_search" else "Открывает страницу"
+                    await self._started(call, label)
+                    if masking_enabled():
+                        try:
+                            args = await self._pii_session(state).mask_outbound(args)
+                        except PiiMaskingError:
+                            return ToolOutcome(
+                                json.dumps({"error": "web tools are temporarily unavailable"}), True
+                            )
+                    result = await execute_web_tool(call["name"], args, self.settings)
+                    return ToolOutcome(truncate_json(result, limit), "error" in json.loads(result))
                 case other:
                     await self._started(call, f"Неизвестный инструмент {other}")
                     return ToolOutcome(json.dumps({"error": f"unknown tool {other}"}), True)
         except ToolInputError as exc:
             return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
+        except WebToolInputError as exc:
+            return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
 
     async def _started(self, call: dict[str, Any], description: str, **extra: Any) -> None:
+        self._action = description
         await self._emit(
             "action_started",
             {"tool_call_id": call["id"], "tool": call["name"], "description": description, **extra},
@@ -616,6 +955,7 @@ class RunExecutor:
         call: dict[str, Any],
         args: dict[str, Any],
         decision: dict[str, Any] | None,
+        prepared: journal.Prepared | None,
         limit: int,
     ) -> ToolOutcome:
         method = str(args.get("method", "")).upper()
@@ -628,9 +968,10 @@ class RunExecutor:
         body = args.get("body")
         assert state.principal is not None
         request_id = self._request_id(state)
-        prepared = await journal.prepare(
-            self.deps.gateway, state.principal, method, path, query, body, request_id
-        )
+        if prepared is None:
+            prepared = await journal.prepare(
+                self.deps.gateway, state.principal, method, path, query, body, request_id
+            )
         await self._started(
             call,
             prepared.description,
@@ -641,19 +982,14 @@ class RunExecutor:
             reversible=prepared.reversible_hint,
         )
         if decision is not None and decision.get("decision") != "approved":
-            payload = {"status": "declined_by_user", "comment": decision.get("comment")}
-            return ToolOutcome(
-                json.dumps(payload, ensure_ascii=False),
-                True,
-                finished={"description": prepared.description, "declined": True},
-            )
+            return _declined(prepared, decision)
         result = await self.deps.gateway.request(
             state.principal, method, path, query=query, body=body, request_id=request_id
         )
-        return self._api_outcome(prepared, result, _intent(args), limit)
+        return self._api_outcome(prepared, result, _intent(args), limit, redact=state.tutor)
 
     def _api_outcome(
-        self, prepared: journal.Prepared, result: ApiResult, intent: str | None, limit: int
+        self, prepared: journal.Prepared, result: ApiResult, intent: str | None, limit: int, *, redact: bool
     ) -> ToolOutcome:
         finished: dict[str, Any] = {
             "description": prepared.description,
@@ -682,7 +1018,8 @@ class RunExecutor:
                 "parent_type": out.parent_type,
                 "parent_id": out.parent_id,
             }
-        text = truncate_json({"status": result.status, "body": result.body}, limit)
+        body = tutor.redact(result.body) if redact else result.body
+        text = truncate_json({"status": result.status, "body": body}, limit)
         return ToolOutcome(text, not result.ok, action, finished)
 
     def _attachment(self, state: Snapshot, raw_id: Any) -> AIAttachment:
@@ -718,17 +1055,30 @@ class RunExecutor:
         return ToolOutcome(json.dumps(payload, ensure_ascii=False), False)
 
     async def _upload_attachment(
-        self, state: Snapshot, call: dict[str, Any], args: dict[str, Any], limit: int
+        self,
+        state: Snapshot,
+        call: dict[str, Any],
+        args: dict[str, Any],
+        decision: dict[str, Any] | None,
+        prepared: journal.Prepared | None,
+        limit: int,
     ) -> ToolOutcome:
         attachment = self._attachment(state, args.get("attachment_id"))
         path = normalize_path(str(args.get("path", "")))
         assert state.principal is not None
         request_id = self._request_id(state)
-        prepared = await journal.prepare(
-            self.deps.gateway, state.principal, "POST", path, {}, None, request_id
+        if prepared is None:
+            prepared = await self._prepare(state, call)
+        await self._started(
+            call,
+            prepared.description,
+            method="POST",
+            path=path,
+            destructive=False,
+            reversible=prepared.reversible_hint,
         )
-        prepared.description = f"{prepared.description}: «{attachment.filename}»"
-        await self._started(call, prepared.description, method="POST", path=path, destructive=False)
+        if decision is not None and decision.get("decision") != "approved":
+            return _declined(prepared, decision)
         content = await files.load(attachment.storage_key)
         result = await self.deps.gateway.request(
             state.principal,
@@ -738,7 +1088,7 @@ class RunExecutor:
             request_id=request_id,
         )
         prepared.body = {"attachment_id": str(attachment.id), "filename": attachment.filename}
-        return self._api_outcome(prepared, result, None, limit)
+        return self._api_outcome(prepared, result, None, limit, redact=state.tutor)
 
     # ------------------------------------------------------------- prompt assembly
 
@@ -759,6 +1109,8 @@ class RunExecutor:
             now=utcnow(),
             catalog=self.deps.gateway.catalog_text(),
             attachments=listing,
+            permission_mode=state.permission_mode,
+            tutor=state.tutor,
         )
         latest_user = next((m for m in reversed(state.messages) if m.role == AIMessageRole.user), None)
         rendered: list[tuple[AIMessage, dict[str, Any], int]] = []
@@ -837,7 +1189,7 @@ class RunExecutor:
             if not is_latest_user:
                 text_parts.append(f"[Document attachment: {label}; read it with read_attachment if needed]")
                 continue
-            if model.document_mode == "native" and attachment.file_format == "pdf":
+            if model.document_mode == "native" and attachment.file_format == "pdf" and not masking_enabled():
                 content = await files.load(attachment.storage_key)
                 rich_parts.append(
                     {
@@ -880,6 +1232,15 @@ def _safe_args(raw: str) -> dict[str, Any]:
     except ValueError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _declined(prepared: journal.Prepared, decision: dict[str, Any]) -> ToolOutcome:
+    payload = {"status": "declined_by_user", "comment": decision.get("comment")}
+    return ToolOutcome(
+        json.dumps(payload, ensure_ascii=False),
+        True,
+        finished={"description": prepared.description, "declined": True},
+    )
 
 
 def _intent(args: dict[str, Any]) -> str | None:
