@@ -9,7 +9,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.execute("UPDATE plans SET ai_requests_per_day = NULL, ai_custom_provider = CASE WHEN code = 'free' THEN true ELSE ai_custom_provider END")
+    op.execute(
+        "UPDATE plans SET ai_requests_per_day = NULL, ai_custom_provider = CASE WHEN code = 'free' THEN true ELSE ai_custom_provider END"
+    )
     op.alter_column("plans", "ai_requests_per_day", server_default=None)
 
 

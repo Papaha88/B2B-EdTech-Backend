@@ -10,7 +10,6 @@ from litestar.testing import AsyncTestClient
 
 from app.config import get_settings
 from app.db.models import OutboxEvent
-from app.db.session import get_sessionmaker
 from app.domains.ai.catalog import ModelSpec
 from app.domains.ai.llm import Delta, LLMError, LLMResult
 from app.domains.assistant import guard
