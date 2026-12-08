@@ -44,7 +44,7 @@ from app.db.models import (
 )
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
-from app.domains.ai import memory, modes, tutor
+from app.domains.ai import memory, modes, rule_context, tutor
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
@@ -341,6 +341,7 @@ class RunExecutor:
         self._action: str | None = None
         self._pii: PiiSession | None = None
         self._memory: str | None = None
+        self._memory_key: tuple[uuid.UUID, ...] | None = None
 
     def _pii_session(self, state: Snapshot) -> PiiSession:
         """One label map per conversation, kept in memory for the whole run."""
@@ -560,6 +561,10 @@ class RunExecutor:
                 operation = modes.operation(call)
                 if state.tutor and operation is not None and tutor.is_forbidden(*operation):
                     await self._save_tool_result(call, await self._blocked_in_lesson(call, *operation))
+                    continue
+                held = await self._held_for_rules(state, call)
+                if held is not None:
+                    await self._save_tool_result(call, held)
                     continue
                 if operation is not None:
                     prepared = await self._prepare(state, call)
@@ -1199,16 +1204,46 @@ class RunExecutor:
         return out
 
     async def _memory_section(self, state: Snapshot) -> str:
-        """Rules and skills of the user's knowledge bases, read once per run with the user's rights."""
-        if self._memory is None:
-            assert state.principal is not None
-            async with self.deps.sessionmaker() as session:
-                user = await load_current_user(
-                    session, state.principal.organization_id, state.principal.user_id
-                )
-                found = await memory.scopes(session, user, state.kb_space_id) if user else []
-            self._memory = memory.render(found)
+        """Rules and skills of the user's knowledge bases, with the user's rights.
+
+        Read once per run and again whenever the agent starts working with another knowledge base.
+        """
+        assert state.principal is not None
+        async with self.deps.sessionmaker() as session:
+            user = await load_current_user(session, state.principal.organization_id, state.principal.user_id)
+            if user is None:
+                return ""
+            touched = tuple(await rule_context.touched_spaces(session, user, state.messages))
+            if self._memory is None or self._memory_key != touched:
+                found = await memory.scopes(session, user, state.kb_space_id, touched)
+                self._memory = memory.render(found)
+                self._memory_key = touched
         return self._memory
+
+    async def _held_for_rules(self, state: Snapshot, call: dict[str, Any]) -> ToolOutcome | None:
+        """A changing call into a knowledge base whose rules the model has not seen yet is not executed."""
+        assert state.principal is not None
+        async with self.deps.sessionmaker() as session:
+            user = await load_current_user(session, state.principal.organization_id, state.principal.user_id)
+            if user is None:
+                return None
+            unseen = await rule_context.unseen_rules(session, user, state.kb_space_id, state.messages, call)
+        if not unseen:
+            return None
+        description = "Сначала учитывает правила ИИ пространства"
+        await self._started(call, description)
+        payload = {
+            "status": "not_executed_rules_not_reviewed",
+            "detail": "Nothing was changed. These knowledge bases have AI rules you have not seen yet; they are "
+            "now in your system prompt. Check them: repeat the call only if the rules allow it, otherwise "
+            "do not, and tell the user why.",
+            "knowledge_bases": [{"space_id": str(s.space_id), "name": s.label} for s in unseen],
+        }
+        return ToolOutcome(
+            json.dumps(payload, ensure_ascii=False),
+            True,
+            finished={"description": description, "blocked": True},
+        )
 
     async def _render(
         self, message: AIMessage, is_latest_user: bool, state: Snapshot, model: ModelSpec
