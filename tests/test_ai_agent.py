@@ -138,16 +138,28 @@ async def test_models_catalog_is_configurable(
     assert not by_id["glm-5.3"]["supports_images"]
 
     custom = tmp_path / "models.toml"
-    custom.write_text('default_model = "glm-5.3"\n[[models]]\nid = "glm-5.3"\nsupports_images = true\n')
-    monkeypatch.setattr(get_settings(), "ai_models_file", str(custom))
+    custom.write_text(
+        'default_model = "custom-vision"\n[[models]]\nid = "custom-vision"\nsupports_images = true\n'
+    )
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ai_models_file", str(custom))
+    monkeypatch.setattr(settings, "ai_max_files_per_message", 3)
+    monkeypatch.setattr(settings, "ai_attachment_max_bytes", 1024)
+    monkeypatch.setattr(settings, "ai_message_max_bytes", 2048)
     r = (await client.get("/api/v1/ai/models", headers=org.h)).json()
+    attachments = r.pop("attachments")
+    assert {".jpeg", ".webp"} <= set(attachments["image_extensions"])
+    assert {".pdf", ".markdown", ".htm"} <= set(attachments["document_extensions"])
+    assert attachments["max_files"] == 3
+    assert attachments["max_file_size_bytes"] == 1024
+    assert attachments["max_total_size_bytes"] == 2048
     assert r == {
-        "default_model": "glm-5.3",
+        "default_model": "custom-vision",
         "default_permission_mode": "default",
         "models": [
             {
-                "id": "glm-5.3",
-                "name": "glm-5.3",
+                "id": "custom-vision",
+                "name": "custom-vision",
                 "supports_images": True,
                 "supports_documents": False,
                 "document_mode": "text",
@@ -157,7 +169,7 @@ async def test_models_catalog_is_configurable(
         ],
     }
     conv = await start_conversation(client, org.h)
-    assert conv["model"] == "glm-5.3"
+    assert conv["model"] == "custom-vision"
     bad = await client.post("/api/v1/ai/conversations", json={"model": "gpt-6-luna"}, headers=org.h)
     assert bad.status_code == 422 and bad.json()["errors"][0]["code"] == "UNKNOWN_MODEL"
 

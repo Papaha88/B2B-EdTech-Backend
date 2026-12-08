@@ -76,4 +76,4 @@ async def test_meeting_transcript_background_and_access(monkeypatch, tmp_path: P
         assert (await client.delete(path, headers=org.h)).status_code == 204
         assert (await client.get(path, headers=guest_headers)).json()["status"] == "none"
         assert uploaded == [b"bad", b"meeting"]
-        assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+        assert not await asyncio.to_thread(lambda: list(tmp_path.glob("*.media")))

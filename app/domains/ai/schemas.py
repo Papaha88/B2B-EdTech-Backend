@@ -22,10 +22,19 @@ class ModelResponse(Schema):
     is_default: bool
 
 
+class AttachmentCapabilities(Schema):
+    image_extensions: list[str]
+    document_extensions: list[str]
+    max_files: int
+    max_file_size_bytes: int
+    max_total_size_bytes: int
+
+
 class ModelsResponse(Schema):
     default_model: str
     default_permission_mode: AIPermissionMode
     models: list[ModelResponse]
+    attachments: AttachmentCapabilities
 
 
 class ConversationCreate(Schema):

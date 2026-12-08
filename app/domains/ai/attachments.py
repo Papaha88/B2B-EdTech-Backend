@@ -17,7 +17,7 @@ from defusedxml import ElementTree
 
 from app.config import get_settings
 from app.core.errors import ValidationError, field_error
-from app.domains.lessons.service import sniff_image
+from app.domains.lessons.service import IMAGE_SIGNATURES, sniff_image
 
 MAX_UNZIPPED_BYTES = 80 * 1024 * 1024
 MAX_PDF_PAGES = 500
@@ -47,6 +47,9 @@ MIME_BY_FORMAT = {
     "txt": "text/plain",
     "csv": "text/csv",
 }
+
+IMAGE_EXTENSIONS = sorted({ext for _, _, ext in IMAGE_SIGNATURES} | {".jpeg", ".webp"})
+DOCUMENT_EXTENSIONS = sorted(TEXT_EXTENSIONS | {f".{fmt}" for fmt in MIME_BY_FORMAT})
 
 
 @dataclass(frozen=True, slots=True)

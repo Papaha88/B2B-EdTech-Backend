@@ -21,6 +21,7 @@ from litestar.response import ServerSentEvent, ServerSentEventMessage
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.core.auth import load_current_user
 from app.core.errors import ConflictError, NotFoundError, ValidationError, field_error
 from app.core.permissions import CurrentUser
@@ -35,6 +36,7 @@ from app.domains.ai.catalog import get_catalog
 from app.domains.ai.runtime import publish_messages, publish_run
 from app.domains.ai.schemas import (
     ActionResponse,
+    AttachmentCapabilities,
     ConversationCreate,
     ConversationDetail,
     ConversationResponse,
@@ -235,11 +237,19 @@ class AIController(Controller):
 
     @get("/models")
     async def models(self, db_session: AsyncSession, current_user: CurrentUser) -> ModelsResponse:
-        """Available models and composer defaults: the default model and the user's last permission mode."""
+        """Available models, supported attachments and composer defaults."""
         catalog = get_catalog()
+        settings = get_settings()
         return ModelsResponse(
             default_model=catalog.default_model,
             default_permission_mode=await service.last_permission_mode(db_session, current_user),
+            attachments=AttachmentCapabilities(
+                image_extensions=files.IMAGE_EXTENSIONS,
+                document_extensions=files.DOCUMENT_EXTENSIONS,
+                max_files=settings.ai_max_files_per_message,
+                max_file_size_bytes=settings.ai_attachment_max_bytes,
+                max_total_size_bytes=settings.ai_message_max_bytes,
+            ),
             models=[
                 ModelResponse(
                     id=m.id,

@@ -32,6 +32,7 @@ class SpaceResponse(Schema, kw_only=True):
     capabilities: list[str]
     documents: int
     created_at: datetime
+    project_id: uuid.UUID | None = None
 
 
 class RuleIn(Schema, kw_only=True):
