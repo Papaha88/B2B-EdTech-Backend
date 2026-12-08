@@ -26,7 +26,9 @@ def upgrade() -> None:
     if "workspace_invitations" in tables:
         invitation_columns = {column["name"] for column in inspector.get_columns("workspace_invitations")}
         if "registration_key" not in invitation_columns:
-            op.add_column("workspace_invitations", sa.Column("registration_key", sa.String(length=64), nullable=True))
+            op.add_column(
+                "workspace_invitations", sa.Column("registration_key", sa.String(length=64), nullable=True)
+            )
         indexes = {index["name"] for index in sa.inspect(bind).get_indexes("workspace_invitations")}
         if "ix_workspace_invitations_registration_key" not in indexes:
             op.create_index(
