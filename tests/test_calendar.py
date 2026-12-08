@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -12,12 +13,13 @@ from zoneinfo import ZoneInfo
 import pytest
 from litestar.testing import AsyncTestClient
 from sqlalchemy import delete, insert, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.core.permissions import CurrentUser
 from app.db.models import Assignment, CalendarEvent, CalendarEventAttendee, Lesson, User
-from app.db.session import get_sessionmaker
+from app.db.session import get_engine, get_sessionmaker
 from app.domains.calendar import access, timeutil
 from tests.conftest import Org, register
 
@@ -757,11 +759,28 @@ async def test_month_of_a_busy_calendar_is_read_within_a_second(client: AsyncTes
     assert max(timings) < 1.0, timings
 
 
-def test_migration_applies_and_rolls_back(migrated_db: None) -> None:
-    """Run historical rollback coverage after all calendar API tests."""
+@pytest.fixture
+async def migration_database_url() -> AsyncIterator[str]:
+    database = f"edtech_migrations_{uuid.uuid4().hex}"
+    url = make_url(get_settings().database_url).set(database=database)
+    async with get_engine().connect() as connection:
+        connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
+        await connection.exec_driver_sql(f'CREATE DATABASE "{database}"')
+        try:
+            yield url.render_as_string(hide_password=False)
+        finally:
+            await connection.exec_driver_sql(f'DROP DATABASE "{database}"')
+
+
+def test_migration_applies_and_rolls_back(migration_database_url: str) -> None:
+    env = {**os.environ, "DATABASE_URL": migration_database_url}
 
     def alembic(*args: str) -> None:
-        subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=os.environ.copy())
+        subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=env)
 
+    # Check calendar rollback before applying the irreversible registration repair in 0021.
+    alembic("upgrade", "0016")
     alembic("downgrade", "0008")
+    alembic("upgrade", "head")
+    alembic("downgrade", "0021")
     alembic("upgrade", "head")

@@ -32,7 +32,18 @@ from app.domains.ai.llm import Delta, LLMResult, ToolCall
 from app.domains.kb.indexer import drain
 from tests.ai_worker_process import Client
 from tests.conftest import Org, register
-from tests.test_ai_agent import PNG, ScriptedLLM, api, call, run_agent, say, send, start_conversation, tools
+from tests.test_ai_agent import (
+    PNG,
+    VISION_MODEL,
+    ScriptedLLM,
+    api,
+    call,
+    run_agent,
+    say,
+    send,
+    start_conversation,
+    tools,
+)
 from tests.test_kb_agent_memory import rules_page, rules_with_text, space_id_of
 from tests.test_knowledge_base import API, collab_secret, page, paragraph, space, store
 
@@ -264,7 +275,7 @@ async def test_attachment_upload_into_a_space_with_unseen_rules_runs_only_after_
     company = await space(org, "Компания")
     doc = await page(org, company["id"], "Регламент")
     await rules_with_text(client, org.h, company["id"], "SPACE-RULE не показывай uuid.")
-    conversation = await start_conversation(client, org.h, permission_mode="auto")
+    conversation = await start_conversation(client, org.h, model=VISION_MODEL, permission_mode="auto")
     posted = await client.post(
         f"{API}/ai/conversations/{conversation['id']}/messages",
         data={"content": "Вставь картинку на страницу"},

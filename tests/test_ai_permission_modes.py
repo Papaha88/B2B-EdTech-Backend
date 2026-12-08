@@ -12,6 +12,7 @@ from app.domains.ai.llm import LLMResult, ToolCall
 from tests.conftest import Org, register
 from tests.test_ai_agent import (
     PNG,
+    VISION_MODEL,
     ScriptedLLM,
     api,
     call,
@@ -86,8 +87,8 @@ OPS: dict[str, tuple[str, Callable[[World], ToolCall]]] = {
     "department_create": ("edit", lambda w: api("POST", "/departments", body={"name": "New department"})),
     "lesson_create": ("edit", lambda w: api("POST", "/lessons", body={"title": "New lesson"})),
     "role_create": (
-        "edit",
-        lambda w: api("POST", "/access/roles", body={"name": "New role", "permissions": []}),
+        "irreversible",  # Role creation has no agent rollback action.
+        lambda w: api("POST", "/access/roles", body={"name": "New role", "permissions": ["kb.write"]}),
     ),
     "role_assign": (
         "edit",
@@ -374,7 +375,7 @@ UPLOAD_EXPECTED: dict[str, Outcome] = {
 async def test_upload_attachment_is_a_mutation(client: AsyncTestClient[Any], app: Any, mode: str) -> None:
     org = await register(client)
     lesson = (await client.post("/api/v1/lessons", json={"title": "Draft"}, headers=org.h)).json()
-    conv = await start_conversation(client, org.h, permission_mode=mode)
+    conv = await start_conversation(client, org.h, model=VISION_MODEL, permission_mode=mode)
     posted = await client.post(
         f"/api/v1/ai/conversations/{conv['id']}/messages",
         data={"content": "Вставь картинку в урок"},

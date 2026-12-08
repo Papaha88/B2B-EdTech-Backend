@@ -14,7 +14,11 @@ from app.domains.assistant.scenarios import BASE_SYSTEM
 
 class ActionPolicyTests(unittest.TestCase):
     def test_action_summaries_use_labels_without_internal_ids(self) -> None:
-        for field, label in (("title", "Охрана труда"), ("name", "Отдел продаж"), ("email", "user@example.com")):
+        for field, label in (
+            ("title", "Охрана труда"),
+            ("name", "Отдел продаж"),
+            ("email", "user@example.com"),
+        ):
             with self.subTest(field=field):
                 body = {"id": "internal-id", field: label}
                 self.assertEqual(_summary(ApiResult(201, body, "application/json")), label)

@@ -27,7 +27,7 @@ from app.db.models import (
 )
 from app.db.session import get_sessionmaker
 from app.domains.ai.attachments import detect, extract_text_sync
-from app.domains.ai.catalog import ModelSpec
+from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.llm import Delta, LLMError, LLMResult, ToolCall
 from app.domains.ai.runtime import AgentDeps, execute_run
 from app.domains.ai.stream import get_event_bus
@@ -36,6 +36,7 @@ from app.workers.ai import claim_next_run
 from tests.conftest import events, register
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+VISION_MODEL = "gpt-6.1-sol"
 
 Step = LLMResult | Callable[[list[dict[str, Any]]], LLMResult]
 
@@ -172,7 +173,7 @@ async def test_models_catalog_is_configurable(
     }
     conv = await start_conversation(client, org.h)
     assert conv["model"] == "custom-vision"
-    bad = await client.post("/api/v1/ai/conversations", json={"model": "gpt-6-luna"}, headers=org.h)
+    bad = await client.post("/api/v1/ai/conversations", json={"model": VISION_MODEL}, headers=org.h)
     assert bad.status_code == 422 and bad.json()["errors"][0]["code"] == "UNKNOWN_MODEL"
 
 
@@ -183,7 +184,7 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
     sales = await org.department("Sales")
     emp, _ = await org.employee("seller@example.com", department_id=sales["id"])
     conv = await start_conversation(client, org.h, permission_mode="auto")
-    assert conv["model"] == "gpt-6-luna" and conv["title"] == "Новый диалог"
+    assert conv["model"] == get_catalog().default_model and conv["title"] == "Новый диалог"
 
     posted = await send(
         client, org.h, conv["id"], "Сделай курс по продажам с одним уроком и назначь отделу Sales"
@@ -681,7 +682,7 @@ async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
         org.h,
         conv["id"],
         "Сделай урок по документам и вставь картинку",
-        model="gpt-6-luna",
+        model=VISION_MODEL,
         files=[
             ("files", ("pic.png", PNG, "image/png")),
             ("files", ("rules.docx", DOCX, "application/octet-stream")),
@@ -694,7 +695,7 @@ async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
     assert attachments["pic.png"]["kind"] == "image" and attachments["rules.docx"]["file_format"] == "docx"
     assert (await client.get(f"/api/v1/ai/conversations/{conv['id']}", headers=org.h)).json()[
         "model"
-    ] == "gpt-6-luna"
+    ] == VISION_MODEL
     download = await client.get(attachments["rules.docx"]["url"], headers=org.h)
     assert download.status_code == 200 and download.content == DOCX
     assert (
