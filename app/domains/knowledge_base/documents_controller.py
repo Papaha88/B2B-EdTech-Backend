@@ -315,7 +315,8 @@ class KBDocumentController(Controller):
         request: Request[CurrentUser, Token, State],
     ) -> ProposalResponse:
         """Operations target top-level blocks by the ids from GET .../markdown; new content is Markdown.
-        Nothing changes until someone with the approve level applies the proposal."""
+        With `apply: true` a caller with the approve level gets the proposal applied in the same request;
+        otherwise nothing changes until someone with the approve level applies it."""
         document, level = await access.get_document(db_session, current_user, document_id)
         can_approve = (await access.principal(db_session, current_user)).permits(
             document.space_id, Level.approve, document.path
@@ -330,6 +331,8 @@ class KBDocumentController(Controller):
             author_type="ai" if by_agent else "user",
             source="ai_agent" if by_agent else "user",
         )
+        if data.apply and can_approve:
+            proposal = await proposals.apply(db_session, current_user, proposal.id, None)
         return views.proposal(proposal, level, can_approve=can_approve)
 
     @get(

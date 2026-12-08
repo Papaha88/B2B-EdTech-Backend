@@ -211,6 +211,7 @@ class ProposalOperationIn(Schema, kw_only=True):
 class ProposalCreate(Schema, kw_only=True):
     summary: Annotated[str, msgspec.Meta(max_length=500)] = ""
     operations: Annotated[list[ProposalOperationIn], msgspec.Meta(min_length=1, max_length=50)]
+    apply: bool = False
 
 
 class PageMarkdownResponse(Schema, kw_only=True):
