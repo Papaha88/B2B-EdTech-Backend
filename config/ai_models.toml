@@ -17,11 +17,18 @@
 #   stream_usage        true (default) -> ask for token usage in the stream (stream_options.include_usage);
 #                       set false if the provider rejects stream_options
 
-default_model = "gpt-6-luna"
+default_model = "gpt-6.1-sol"
 
 [[models]]
-id = "gpt-6-luna"
-name = "GPT-6 Luna"
+id = "gpt-6.1-sol"
+name = "GPT-6.1 Sol"
+supports_images = true
+supports_documents = true
+document_mode = "text"
+
+[[models]]
+id = "glm-5.3-flash"
+name = "GLM-5.3 Flash"
 supports_images = true
 supports_documents = true
 document_mode = "text"
