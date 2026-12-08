@@ -1,5 +1,7 @@
 """Transcribe an uploaded recording and publish notes in the selected knowledge base."""
 
+import logging
+import time
 import uuid
 from pathlib import Path
 
@@ -19,18 +21,21 @@ from app.db.models import KBSpace, ProjectRecording
 from app.db.session import get_sessionmaker
 from app.domains.assistant import service as assistant
 from app.domains.assistant.controller import get_assistant_llm
-from app.domains.assistant.scenarios import AIProviderError, ChatContext, Reply
+from app.domains.assistant.scenarios import AIProviderError, ChatContext, GuardRefusal, Reply
 from app.domains.knowledge_base import access, documents, special_spaces
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.content import markdown
+from app.domains.knowledge_base.content.schema import Node, doc_from_blocks
 from app.domains.transcription.config import MIB
 from app.domains.transcription.meeting_jobs import ACTIVE, recording_path, remove_recording
 from app.domains.transcription.meeting_notes import summarize_recording
 from app.domains.transcription.service import TranscriptionService
 
+logger = logging.getLogger(__name__)
 PROJECT_SPOOL = "project-recordings"
 ACTION = "project_recording_notes"
 NO_STORE = {"Cache-Control": "no-store"}
+SUMMARY_UNAVAILABLE = "SUMMARY_UNAVAILABLE"
 
 
 class ProjectRecordingOut(Schema):
@@ -187,15 +192,47 @@ async def complete_project(app: Litestar, job_id: uuid.UUID, token: uuid.UUID, t
     return True
 
 
+def _transcript_doc(transcript: str) -> Node:
+    blocks: list[Node] = []
+    for turn in transcript.strip().split("\n\n"):
+        lines: list[Node] = []
+        for line in turn.splitlines():
+            if lines:
+                lines.append({"type": "hardBreak"})
+            lines.append({"type": "text", "text": line})
+        blocks.append({"type": "paragraph", "content": lines})
+    return doc_from_blocks(blocks)
+
+
 async def project_notes(ctx: ChatContext) -> Reply:
     inputs = ctx.session.info.get(ACTION)
     if inputs is None:
         raise ForbiddenError("This scenario requires a queued recording")
     job, token, transcript = inputs
     space, _ = await access.get_space(ctx.session, ctx.user, job.space_id, Level.edit)
-    text = await summarize_recording(
-        ctx, f"База знаний: {space.name}\nФайл: {job.filename}\n<transcript>\n{transcript}\n</transcript>"
-    )
+    ctx.deadline = time.monotonic() + ctx.settings.ai_request_timeout_seconds
+    try:
+        text = await summarize_recording(
+            ctx, f"База знаний: {space.name}\nФайл: {job.filename}\n<transcript>\n{transcript}\n</transcript>"
+        )
+    except (AIProviderError, GuardRefusal) as exc:
+        logger.warning(
+            "Recording summary unavailable: job_id=%s error=%s status=%s",
+            job.id,
+            type(exc).__name__,
+            getattr(exc, "status_code", None),
+        )
+        doc = _transcript_doc(transcript)
+        title_prefix = "Расшифровка"
+        outcome = "ИИ не смог составить конспект. Расшифровка сохранена в вашем личном пространстве."
+        origin = "system"
+        error_code = SUMMARY_UNAVAILABLE
+    else:
+        doc = markdown.parse(text)
+        title_prefix = "Конспект"
+        outcome = "Конспект сохранён в базе знаний."
+        origin = "generated"
+        error_code = None
     # Lock only for publication. Losing the lease must not create a second page.
     locked = await ctx.session.scalar(
         select(ProjectRecording)
@@ -214,22 +251,26 @@ async def project_notes(ctx: ChatContext) -> Reply:
         raise ForbiddenError("The uploader no longer has access")
     access.forget(ctx.session)
     space, _ = await access.get_space(ctx.session, user, locked.space_id, Level.edit)
+    if error_code == SUMMARY_UNAVAILABLE:
+        # A transcript can contain details omitted from the shared summary.
+        space = await special_spaces.personal_space(ctx.session, user)
     document = await documents.create(
         ctx.session,
         user,
         space,
         parent_id=None,
-        title=f"Конспект: {Path(locked.filename).stem}",
-        doc=markdown.parse(text),
+        title=f"{title_prefix}: {Path(locked.filename).stem}",
+        doc=doc,
         event_payload={"project_recording_id": str(locked.id)},
     )
     locked.document_id = document.id
     locked.status = "ready"
+    locked.error_code = error_code
     locked.lease_until = None
     locked.lease_token = None
     return Reply(
-        text="Конспект сохранён в базе знаний.",
-        origin="generated",
+        text=outcome,
+        origin=origin,
         suggestion={"document_id": str(document.id), "space_id": str(space.id)},
     )
 
