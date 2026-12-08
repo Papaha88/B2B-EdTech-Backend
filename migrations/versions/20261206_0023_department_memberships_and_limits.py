@@ -39,7 +39,9 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["department_id"], ["departments.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("user_id", "department_id", name="uq_department_memberships_user_id_department_id"),
+        sa.UniqueConstraint(
+            "user_id", "department_id", name="uq_department_memberships_user_id_department_id"
+        ),
     )
     op.create_index(
         "ix_department_memberships_org_user",
@@ -51,10 +53,17 @@ def upgrade() -> None:
         "department_memberships",
         ["organization_id", "department_id"],
     )
-    rows = op.get_bind().execute(sa.text(
-        "SELECT u.organization_id, u.id AS user_id, u.department_id FROM users u "
-        "JOIN departments d ON d.id = u.department_id AND d.organization_id = u.organization_id"
-    )).mappings().all()
+    rows = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT u.organization_id, u.id AS user_id, u.department_id FROM users u "
+                "JOIN departments d ON d.id = u.department_id AND d.organization_id = u.organization_id"
+            )
+        )
+        .mappings()
+        .all()
+    )
     for user in rows:
         op.get_bind().execute(
             sa.text(

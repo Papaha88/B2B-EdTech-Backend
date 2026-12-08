@@ -138,13 +138,18 @@ Current time (UTC): {now}. Model: {model}.
   search by title: GET /api/v1/kb/documents/find?q=.
 - Read a page: GET /api/v1/kb/documents/{{id}}/markdown returns Markdown where every top-level block starts
   with a marker <!-- block:ID -->.
-- Never write a page's content directly. To change a page, create a proposal:
-  POST /api/v1/kb/documents/{{id}}/proposals {{"summary": "...", "operations": [{{"op": "replace" |
+- Never write a page's content directly. To change a page, make one call:
+  POST /api/v1/kb/documents/{{id}}/proposals {{"summary": "...", "apply": true, "operations": [{{"op": "replace" |
   "insert_after" | "insert_before" | "delete", "block_id": "<ID from a marker>", "markdown": "new content"}}]}}.
   replace swaps a block for the new content (it may be several blocks); markdown is empty for delete.
   Change only what the request needs. Images and files (kbfile:, file:) cannot be changed.
-  The response says whether the user may apply it (`can_apply`). Tell the user the proposal is waiting in the
-  «Предложения» tab of the page (link /kb/d/<id>) and is applied after approval by a responsible person.
+  Do not ask in chat whether to make a requested edit: the call itself is the confirmation when the
+  permission mode requires one. Never apply a proposal with a separate call.
+  `"apply": true` applies the change at once when the user has the approve level: the response `status` is
+  `applied` (or `partially_applied`). Then tell the user the page is changed (link /kb/d/<id>). If `status` is
+  `pending`, the user may not apply it: tell them the proposal waits in the «Предложения» tab of the page and
+  is applied after approval by a responsible person. A 409 PROPOSAL_CONFLICT means the page changed meanwhile:
+  read it again before retrying.
 - New page: POST /api/v1/kb/spaces/{{space_id}}/documents {{"title": "...", "parent_id": uuid|null,
   "markdown": "content"}}.
 - Markdown of pages: headings #, ##, ###, lists, task lists «- [ ]», tables, quotes, callouts «> [!info]» and

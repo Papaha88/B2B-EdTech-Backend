@@ -149,9 +149,7 @@ class MeController(Controller):
         return await to_me_response(db_session, current_user, user)
 
     @delete("/")
-    async def delete_me(
-        self, db_session: AsyncSession, current_user: CurrentUser, data: MeDelete
-    ) -> None:
+    async def delete_me(self, db_session: AsyncSession, current_user: CurrentUser, data: MeDelete) -> None:
         await erasure.erase_account(db_session, current_user, data.password)
 
     @get("/reviews")
@@ -219,18 +217,14 @@ class EmployeeController(Controller):
                     Department.head_user_id == current_user.id,
                 )
             )
-            in_headed_scope = any(
-                department.path.startswith(root_path) for root_path in headed_roots
-            )
+            in_headed_scope = any(department.path.startswith(root_path) for root_path in headed_roots)
             if not in_headed_scope:
                 await require_permission(
                     db_session, current_user, "employees:read:department", department_id=department_id
                 )
         stmt = select(User).where(User.organization_id == current_user.organization_id)
         if department_id is not None:
-            dept = department or await get_department(
-                db_session, current_user.organization_id, department_id
-            )
+            dept = department or await get_department(db_session, current_user.organization_id, department_id)
             subtree_ids = select(Department.id).where(
                 Department.organization_id == current_user.organization_id,
                 Department.path.startswith(dept.path),
@@ -300,9 +294,7 @@ class EmployeeController(Controller):
                 )
             )
             can_read_as_head = any(
-                department.path.startswith(path)
-                for department in member_departments
-                for path in headed_paths
+                department.path.startswith(path) for department in member_departments for path in headed_paths
             )
             can_read_by_permission = any(
                 check_permission(current_user, "employees:read:department", department_path=path)

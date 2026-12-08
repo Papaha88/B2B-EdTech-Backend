@@ -481,6 +481,17 @@ SPECS: tuple[ActionSpec, ...] = (
         None,
     ),
     ActionSpec("POST", "/workspaces/invitations/accept", lambda c: "Принятие приглашения в workspace", None),
+    # knowledge base
+    ActionSpec(
+        "POST",
+        "/kb/documents/{document_id}/proposals",
+        lambda c: (
+            ("Правка страницы базы знаний" if c.b("apply") else "Предложение правки страницы базы знаний")
+            + (f": {_q(c.b('summary'))}" if c.b("summary") else "")
+        ),
+        None,
+        note="откат — через историю версий страницы",
+    ),
     # misc
     ActionSpec(
         "PUT",

@@ -29,9 +29,7 @@ class MembershipLimitsController(Controller):
     guards = [admin_guard]
 
     @get("/")
-    async def get_limits(
-        self, db_session: AsyncSession, current_user: CurrentUser
-    ) -> MembershipLimits:
+    async def get_limits(self, db_session: AsyncSession, current_user: CurrentUser) -> MembershipLimits:
         organization = await db_session.scalar(
             select(Organization).where(Organization.id == current_user.organization_id)
         )
@@ -56,7 +54,9 @@ class MembershipLimitsController(Controller):
         }
         for key, value in changes.items():
             if value is not None and (type(value) is not int or value < 1):
-                raise ValidationError.single(key, "INVALID_MEMBERSHIP_LIMIT", "Limit must be a positive integer or null")
+                raise ValidationError.single(
+                    key, "INVALID_MEMBERSHIP_LIMIT", "Limit must be a positive integer or null"
+                )
         organization = await lock_organization(db_session, current_user.organization_id)
         for key, value in changes.items():
             setattr(organization, key, value)
@@ -65,4 +65,3 @@ class MembershipLimitsController(Controller):
             max_departments_per_employee=organization.max_departments_per_employee,
             max_projects_per_employee=organization.max_projects_per_employee,
         )
-

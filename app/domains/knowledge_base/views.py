@@ -180,9 +180,7 @@ def version_detail(row: KBDocumentVersion) -> VersionDetail:
     )
 
 
-def proposal(
-    row: KBChangeProposal, level: Level, *, can_approve: bool | None = None
-) -> ProposalResponse:
+def proposal(row: KBChangeProposal, level: Level, *, can_approve: bool | None = None) -> ProposalResponse:
     return ProposalResponse(
         id=row.id,
         document_id=row.document_id,

@@ -61,13 +61,9 @@ async def test_membership_cap_and_settings(client: AsyncTestClient[Any]) -> None
     }
 
     assert (
-        await client.post(
-            f"/api/v1/departments/{second['id']}/members/{employee['id']}", headers=org.h
-        )
+        await client.post(f"/api/v1/departments/{second['id']}/members/{employee['id']}", headers=org.h)
     ).status_code == 201
-    rejected = await client.post(
-        f"/api/v1/departments/{third['id']}/members/{employee['id']}", headers=org.h
-    )
+    rejected = await client.post(f"/api/v1/departments/{third['id']}/members/{employee['id']}", headers=org.h)
     assert rejected.status_code == 409 and rejected.json()["code"] == "MEMBERSHIP_LIMIT_REACHED"
 
     invalid = await client.patch(settings_url, json={"max_projects_per_employee": 0}, headers=org.h)
@@ -134,7 +130,5 @@ async def test_membership_changes_require_admin_or_department_head(
     )
     assert denied.status_code == 403
     assert (
-        await client.post(
-            f"/api/v1/departments/{department_id}/members/{member['id']}", headers=org.h
-        )
+        await client.post(f"/api/v1/departments/{department_id}/members/{member['id']}", headers=org.h)
     ).status_code == 201

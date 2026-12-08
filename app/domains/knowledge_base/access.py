@@ -90,11 +90,7 @@ class Principal:
         return path is not None and any(
             space == space_id
             and path.startswith(prefix)
-            and (
-                _can_read(permissions)
-                if required == Level.view
-                else action in permissions
-            )
+            and (_can_read(permissions) if required == Level.view else action in permissions)
             for space, prefix, permissions in self.custom_documents
         )
 

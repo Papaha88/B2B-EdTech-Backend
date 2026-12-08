@@ -427,9 +427,7 @@ async def test_assignments_use_all_department_memberships(client: AsyncTestClien
     for department in (primary, secondary):
         listed = await client.get(f"/api/v1/assignments?department_id={department['id']}", headers=org.h)
         assert listed.status_code == 200
-        assert {item["lesson_id"] for item in listed.json()["items"]} == {
-            lesson["id"], another_lesson["id"]
-        }
+        assert {item["lesson_id"] for item in listed.json()["items"]} == {lesson["id"], another_lesson["id"]}
     assert (await client.get("/api/v1/assignments", headers=eh)).json()["total"] == 2
 
 

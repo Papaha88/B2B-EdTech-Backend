@@ -1,4 +1,4 @@
-"""Store dependencies and acceptance criteria on project tasks (0032)."""
+"""Store dependencies and acceptance criteria on project tasks (0033)."""
 
 import sqlalchemy as sa
 from alembic import op

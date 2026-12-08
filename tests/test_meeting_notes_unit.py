@@ -36,7 +36,9 @@ class MeetingNotesTests(unittest.IsolatedAsyncioTestCase):
             reply = await notes.scenario(self.ctx)
             self.assertEqual(reply.suggestion, {"project_id": str(self.project.id)})
         with (
-            patch.object(notes, "chat", AsyncMock(return_value=json.dumps({"project_id": str(uuid.uuid4())}))),
+            patch.object(
+                notes, "chat", AsyncMock(return_value=json.dumps({"project_id": str(uuid.uuid4())}))
+            ),
             self.assertRaises(AIProviderError),
         ):
             await notes.scenario(self.ctx)

@@ -21,7 +21,9 @@ async def test_custom_role_grants_are_tenant_bound_and_apply_to_kb(
     assert role.status_code == 201, role.text
 
     space = await client.post(
-        "/api/v1/kb/spaces", headers=owner.h, json={"name": "Private department KB", "visibility": "restricted"}
+        "/api/v1/kb/spaces",
+        headers=owner.h,
+        json={"name": "Private department KB", "visibility": "restricted"},
     )
     assert space.status_code == 201, space.text
     space_id = space.json()["id"]
@@ -85,9 +87,7 @@ async def test_custom_role_grants_are_tenant_bound_and_apply_to_kb(
         )
     ).status_code == 403
 
-    revoked = await client.delete(
-        f"/api/v1/access/bindings/{binding.json()['id']}", headers=owner.h
-    )
+    revoked = await client.delete(f"/api/v1/access/bindings/{binding.json()['id']}", headers=owner.h)
     assert revoked.status_code == 204
     assert (
         await client.get(f"/api/v1/kb/documents/{document_id}", headers=employee_headers)
@@ -113,17 +113,22 @@ async def test_inherited_role_revocation_preserves_independent_direct_grant(
     employee, headers = await org.employee("inherited@example.com", department_id=department["id"])
     space_id = department["knowledge_space_id"]
     role = await client.post(
-        "/api/v1/access/roles", headers=org.h,
+        "/api/v1/access/roles",
+        headers=org.h,
         json={"name": "Department writer", "permissions": ["kb.write"]},
     )
     assert role.status_code == 201
     role_id = role.json()["id"]
     for subject_type, subject_id in (("department", department["id"]), ("user", employee["id"])):
         binding = await client.post(
-            "/api/v1/access/bindings", headers=org.h,
+            "/api/v1/access/bindings",
+            headers=org.h,
             json={
-                "role_id": role_id, "subject_type": subject_type, "subject_id": subject_id,
-                "boundary": "department", "boundary_id": department["id"],
+                "role_id": role_id,
+                "subject_type": subject_type,
+                "subject_id": subject_id,
+                "boundary": "department",
+                "boundary_id": department["id"],
             },
         )
         assert binding.status_code == 201, binding.text

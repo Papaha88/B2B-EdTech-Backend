@@ -122,6 +122,7 @@ async def items(
 
 # --------------------------------------------------------------------------- 03: storage
 
+
 async def test_four_event_types_and_database_constraints(client: AsyncTestClient[Any]) -> None:
     org = await register(client)
     emp, _ = await org.employee("anna@example.com")
@@ -758,6 +759,7 @@ async def test_month_of_a_busy_calendar_is_read_within_a_second(client: AsyncTes
 
 def test_migration_applies_and_rolls_back(migrated_db: None) -> None:
     """Run historical rollback coverage after all calendar API tests."""
+
     def alembic(*args: str) -> None:
         subprocess.run([sys.executable, "-m", "alembic", *args], check=True, env=os.environ.copy())
 

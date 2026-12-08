@@ -55,3 +55,6 @@ target-version = "py314"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC"]
 ignore = ["B008", "E501"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]
