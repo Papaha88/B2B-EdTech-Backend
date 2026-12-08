@@ -1,7 +1,7 @@
 """Organization-owned custom roles and scoped bindings.
 
 Revision ID: 0022
-Revises: 0021
+Revises: 0021b
 """
 
 import sqlalchemy as sa
@@ -9,7 +9,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "0022"
-down_revision = "0021"
+down_revision = "0021b"
 branch_labels = None
 depends_on = None
 
