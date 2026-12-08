@@ -42,6 +42,7 @@ def space(item: spaces.SpaceItem) -> SpaceResponse:
         capabilities=item.capabilities,
         documents=item.documents,
         created_at=item.space.created_at,
+        project_id=item.space.project_id,
     )
 
 

@@ -66,6 +66,7 @@ from app.domains.transcription.config import TranscriptionSettings
 from app.domains.transcription.controller import build_transcription_controller
 from app.domains.transcription.meeting_controller import build_meeting_transcript_controller
 from app.domains.transcription.meeting_jobs import lifespan as transcription_lifespan
+from app.domains.transcription.project_recordings import build_project_recording_controller
 from app.domains.transcription.service import TranscriptionService
 from app.domains.users.controller import EmployeeController, MeController
 from app.domains.web.static import build_static_handlers
@@ -155,6 +156,7 @@ def create_app(settings: Settings | None = None) -> Litestar:
             CalendarGoogleController,
             build_transcription_controller(transcription),
             build_meeting_transcript_controller(transcription),
+            build_project_recording_controller(transcription),
         ],
     )
 

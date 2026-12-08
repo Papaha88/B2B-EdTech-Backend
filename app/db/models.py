@@ -1188,6 +1188,28 @@ class MeetingTranscript(UUIDPk, CreatedAt, Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
 
 
+class ProjectRecording(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_recordings"
+    __table_args__ = (
+        UniqueConstraint("space_id", "user_id"),
+        CheckConstraint("status IN ('queued', 'processing', 'ready', 'failed')", name="valid_status"),
+        Index(
+            "ix_project_recordings_pending",
+            "created_at",
+            postgresql_where=text("status IN ('queued', 'processing')"),
+        ),
+    )
+
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("kb_spaces.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    filename: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16))
+    lease_token: Mapped[uuid.UUID | None]
+    lease_until: Mapped[datetime | None]
+    document_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("kb_documents.id", ondelete="SET NULL"))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+
+
 class CalendarEventAttendee(UUIDPk, Timestamps, Base):
     """A colleague invited to an internal meeting and their answer. The organizer is not listed here."""
 
