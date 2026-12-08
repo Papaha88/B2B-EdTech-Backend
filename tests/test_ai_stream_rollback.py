@@ -65,7 +65,7 @@ async def test_live_stream_of_tokens_and_actions(client: AsyncTestClient[Any], a
     assert started["reversible"] is True and started["destructive"] is False
     finished = next(e["data"] for e in events if e["event"] == "action_finished")
     assert finished["ok"] and finished["status"] == 201 and finished["reversibility"] == "reversible"
-    assert finished["summary"].startswith("Охрана труда (id=")
+    assert finished["summary"] == "Охрана труда"
     args = "".join(e["data"]["delta"] for e in events if e["event"] == "tool_call_arguments_delta")
     assert json.loads(args)["path"] == "/courses"
     text = "".join(e["data"]["text"] for e in events if e["event"] == "text_delta")

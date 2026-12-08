@@ -245,7 +245,7 @@ def _summary(result: ApiResult) -> str | None:
                 f": «{hint}»" if hint else ""
             )
         label = body.get("title") or body.get("name") or body.get("email")
-        return f"{label} (id={body.get('id')})" if label and body.get("id") else label or None
+        return label or None
     if isinstance(body, list):
         return f"{len(body)} шт."
     return None

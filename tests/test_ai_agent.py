@@ -131,10 +131,11 @@ async def test_models_catalog_is_configurable(
 ) -> None:
     org = await register(client)
     r = (await client.get("/api/v1/ai/models", headers=org.h)).json()
-    assert r["default_model"] == "gpt-6-luna"
+    assert r["default_model"] == "glm-5.3"
     by_id = {m["id"]: m for m in r["models"]}
-    assert set(by_id) == {"gpt-6-luna", "glm-5.3", "deepseek-v4.1-flash-1017"}
-    assert by_id["gpt-6-luna"]["supports_images"] and by_id["gpt-6-luna"]["is_default"]
+    assert set(by_id) == {"gpt-6.1-sol", "glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash-1017"}
+    assert by_id["gpt-6.1-sol"]["supports_images"]
+    assert by_id["glm-5.3"]["is_default"]
     assert not by_id["glm-5.3"]["supports_images"]
 
     custom = tmp_path / "models.toml"

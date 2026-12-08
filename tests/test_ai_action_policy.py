@@ -7,10 +7,20 @@ from app.domains.ai.actions import Prepared, match, read_description
 from app.domains.ai.catalog import ModelSpec
 from app.domains.ai.modes import Gate, gate, operation
 from app.domains.ai.prompts import IDENTITY_POLICY, build_system_prompt
+from app.domains.ai.runtime import _summary
+from app.domains.ai.tools import ApiResult
 from app.domains.assistant.scenarios import BASE_SYSTEM
 
 
 class ActionPolicyTests(unittest.TestCase):
+    def test_action_summaries_use_labels_without_internal_ids(self) -> None:
+        for field, label in (("title", "Охрана труда"), ("name", "Отдел продаж"), ("email", "user@example.com")):
+            with self.subTest(field=field):
+                body = {"id": "internal-id", field: label}
+                self.assertEqual(_summary(ApiResult(201, body, "application/json")), label)
+                self.assertEqual(body["id"], "internal-id")
+        self.assertIsNone(_summary(ApiResult(201, {"id": "internal-id"}, "application/json")))
+
     def test_analytics_export_reaches_the_gate_in_every_mode(self) -> None:
         for path in ("/analytics/employees/export", "/api/v1/analytics/employees/export/"):
             with self.subTest(path=path):
