@@ -227,8 +227,6 @@ async def post_message(
         raise ValidationError.single(
             "content", "REQUIRED_FIELD_MISSING", "Message text or files are required"
         )
-    if len(content) > 20_000:
-        raise ValidationError.single("content", "TOO_LONG", "Message is too long")
     if page_context is not None and page_context.kind == "project_tasks":
         if page_context.project_id is None:
             raise ValidationError.single(

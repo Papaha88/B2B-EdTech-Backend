@@ -71,7 +71,7 @@ class PlanAI:
     custom_allowed: bool
 
 
-FREE_FALLBACK = PlanAI("free", Limit(per_day=10, per_employee=False), custom_allowed=False)
+FREE_FALLBACK = PlanAI("free", Limit(per_day=None, per_employee=False), custom_allowed=False)
 
 
 async def plan_ai(session: AsyncSession, organization_id: uuid.UUID) -> PlanAI:
