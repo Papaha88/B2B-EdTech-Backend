@@ -162,6 +162,18 @@ RULES: dict[str, Rule] = {
         "Сотрудник просит помощи по уроку «{lesson_title}»",
     ),
     "ai.run_failed": Rule("ai_run_failed", actor, "ИИ-агент не смог выполнить запрос", "{error}"),
+    "kb.personal_space.exported": Rule(
+        "kb_personal_space_exported",
+        payload_employee("owner_id"),
+        "Личное пространство выгружено",
+        "Администратор выгрузил копию вашего личного пространства. Причина: {reason}",
+    ),
+    "kb.agent_memory.updated": Rule(
+        "kb_agent_memory_updated",
+        payload_users("notify_ids"),
+        "ИИ обновил правила или навыки",
+        "ИИ дополнил «{document_title}» по итогам диалогов. Изменение можно откатить в истории версий.",
+    ),
     "kb.proposal.created": Rule(
         "kb_proposal_created",
         payload_users("notify_ids"),

@@ -46,6 +46,16 @@ unsupported permissions must not be assignable until their domain adapters exist
 - Department: direct membership and subtree permissions are different concepts. Multiple
   memberships must not duplicate employees, assignment recipients or notifications.
 - Knowledge-base space: contains that space's documents, not other spaces.
+- Department knowledge-base space: members of the department and of its sub-departments view it;
+  writing still needs a rule, a responsible role or a custom grant. A project manager has the rights
+  of a project responsible in the project space.
+- Personal knowledge-base space: one per employee, its owner is the only source of rights. Admin
+  rights, rules, responsible people, project membership and custom roles never reach another person's
+  personal space; access management on it is rejected (409 `PERSONAL_SPACE`). The only administrator
+  path is the audited Markdown export (`POST /kb/personal/export`, reason required, owner notified),
+  which the AI agent cannot call. Pages leave a personal space only by transfer into a shared space.
+- Organization knowledge-base space: holds organization-wide agent rules and skills; every member
+  views it, administrators write it.
 - Knowledge-base document: subtree inheritance follows current document ancestry;
   moving a document must re-evaluate access.
 - Project: an independent tenant-owned resource with its own membership and KB space;

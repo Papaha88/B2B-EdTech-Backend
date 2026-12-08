@@ -20,7 +20,10 @@ async def test_project_members_access_and_management_are_separate(client: AsyncT
     pid, sid = project["id"], project["knowledge_space_id"]
     assert project["responsible_user_id"] == manager["id"]
     assert (await client.get(f"/api/v1/projects/{pid}", headers=oh)).status_code == 404
-    assert (await client.get(f"/api/v1/kb/spaces/{sid}", headers=mh)).status_code == 404
+    manager_view = await client.get(f"/api/v1/kb/spaces/{sid}", headers=mh)
+    assert manager_view.status_code == 200, manager_view.text
+    assert set(manager_view.json()["capabilities"]) >= {"read", "write", "approve"}
+    assert (await client.get(f"/api/v1/kb/spaces/{sid}", headers=oh)).status_code == 404
     added = await client.put(f"/api/v1/projects/{pid}/members/{reader['id']}", headers=mh, json={})
     assert added.status_code == 200, added.text
     assert added.json()["access_level"] == "reader"

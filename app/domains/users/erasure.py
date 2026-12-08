@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import AuthenticationError
 from app.core.permissions import CurrentUser
 from app.core.security import verify_password
+from app.db.base import KBSpaceKind
 from app.db.models import (
     AccountErasure,
     AIAttachment,
@@ -15,6 +16,9 @@ from app.db.models import (
     AuditRecord,
     EmailTask,
     KBAccessRule,
+    KBDocument,
+    KBFile,
+    KBSpace,
     OutboxEvent,
     User,
 )
@@ -43,13 +47,25 @@ async def erase_account(session: AsyncSession, current: CurrentUser, password: s
         .where(AIConversation.user_id == user.id)
     )
     run_ids = await session.scalars(select(AIRun.id).where(AIRun.user_id == user.id))
+    personal_spaces = select(KBSpace.id).where(
+        KBSpace.kind == KBSpaceKind.personal, KBSpace.owner_user_id == user.id
+    )
+    kb_file_keys = list(
+        await session.scalars(
+            select(KBFile.storage_key)
+            .join(KBDocument, KBDocument.id == KBFile.document_id)
+            .where(KBDocument.space_id.in_(personal_spaces))
+        )
+    )
     session.add(
         AccountErasure(
             id=user.id,
             attachment_keys=list(attachment_keys),
+            kb_file_keys=kb_file_keys,
             run_ids=[str(run_id) for run_id in run_ids],
         )
     )
+    await session.execute(delete(KBSpace).where(KBSpace.id.in_(personal_spaces)))
     await session.execute(delete(EmailTask).where(EmailTask.recipient_email == user.email))
     await session.execute(delete(AIUsageDaily).where(AIUsageDaily.subject_id == user.id))
     await session.execute(

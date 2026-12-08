@@ -139,6 +139,19 @@ class Settings(BaseSettings):
     # every AI request is blocked (fail-closed).
     ai_pii_key: str = ""
     ai_pii_map_ttl_days: int = 30
+    # Background self-update of agent rules and skills from finished agent dialogs (worker loop `agent_memory`).
+    ai_memory_enabled: bool = True
+    ai_memory_model: str = ""
+    ai_memory_idle_seconds: int = 600
+    ai_memory_poll_seconds: float = 60.0
+    ai_memory_batch_runs: int = 20
+    ai_memory_dialog_chars: int = 8000
+    ai_memory_input_chars: int = 60_000
+    ai_memory_rules_max_chars: int = 4000
+    ai_memory_shared_min_users: int = 2
+    ai_memory_org_min_spaces: int = 3
+    ai_memory_org_interval_seconds: int = 86_400
+    ai_memory_window_days: int = 7
     ai_pii_ner_processes: int = 1
     ai_pii_ner_timeout_seconds: float = 5.0
     # first model load in a cold (or CPU-starved) worker process; not counted against request timeouts

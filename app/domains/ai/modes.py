@@ -96,6 +96,6 @@ def tool_specs(mode: AIPermissionMode, *, project_tasks: bool = False) -> list[d
                 function["parameters"]["properties"]["method"]["enum"] = ["GET"]
     if mode != AIPermissionMode.plan:
         return specs
-    return [s for s in specs if s["function"]["name"] != "upload_attachment"] + [
-        copy.deepcopy(EXIT_PLAN_TOOL)
-    ]
+    return [
+        s for s in specs if s["function"]["name"] not in ("upload_attachment", "propose_memory_update")
+    ] + [copy.deepcopy(EXIT_PLAN_TOOL)]

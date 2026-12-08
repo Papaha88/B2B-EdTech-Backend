@@ -15,15 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from app.core.permissions import CurrentUser
 from app.db.base import (
+    EDITABLE_DOCUMENT_KINDS,
     KBAccessLevel,
-    KBDocumentKind,
     KBProposalStatus,
     KBSubjectType,
     KBVersionReason,
     utcnow,
 )
 from app.db.models import KBAccessRule, KBChangeProposal, KBDocument, KBSpace, Project, ProjectMember
-from app.domains.knowledge_base import access, collab, contents, documents, spaces, versions
+from app.domains.knowledge_base import access, collab, contents, documents, spaces, special_spaces, versions
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.content import markdown
 from app.domains.knowledge_base.content.schema import Node, block_id, doc_from_blocks, top_blocks
@@ -149,7 +149,7 @@ async def create(
     source: str,
     chat_message_id: uuid.UUID | None = None,
 ) -> KBChangeProposal:
-    if document.kind != KBDocumentKind.page:
+    if document.kind not in EDITABLE_DOCUMENT_KINDS:
         raise ConflictError("Only pages can be changed", code="NOT_A_PAGE")
     operations, revision = await build_operations(session, document, drafts)
     proposal = KBChangeProposal(
@@ -188,6 +188,7 @@ async def create(
             "operations": len(operations),
             "notify_ids": notify,
         },
+        private=await special_spaces.is_personal(session, document.space_id),
     )
     return proposal
 

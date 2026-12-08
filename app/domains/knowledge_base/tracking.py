@@ -10,6 +10,8 @@ from app.core.events import emit_event
 
 type Payload = dict[str, str | int | bool | None | list[str] | uuid.UUID]
 
+_PRIVATE_KEYS = frozenset({"title", "name", "summary", "filename", "document_title"})
+
 
 def track(
     session: AsyncSession,
@@ -23,7 +25,12 @@ def track(
     changes: Payload | None = None,
     actor_type: Literal["user", "system"] = "user",
     audit: bool = True,
+    private: bool = False,
 ) -> None:
+    """`private` marks a change inside a personal space: titles never leave it through audit or events."""
+    if private:
+        changes = None
+        payload = {k: v for k, v in payload.items() if k not in _PRIVATE_KEYS}
     if audit:
         record_action(
             session,

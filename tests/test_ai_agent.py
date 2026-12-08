@@ -235,7 +235,7 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
     # system prompt carries the API catalog and the agent never sees its own /ai API
     system = llm.requests[0]["messages"][0]["content"]
     assert "POST /api/v1/lessons/{lesson_id}/blocks" in system and "/api/v1/ai/" not in system
-    assert llm.requests[0]["tools"] == [
+    assert set(llm.requests[0]["tools"]) == {
         "call_api",
         "describe_api_operation",
         "read_attachment",
@@ -243,7 +243,9 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
         "web_search",
         "read_url",
         "ask_user",
-    ]
+        "load_skill",
+        "propose_memory_update",
+    }
     assert llm.requests[1]["messages"][-1]["role"] == "tool"
 
     run = (await client.get(f"/api/v1/ai/runs/{run_id}", headers=org.h)).json()

@@ -9,9 +9,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core.errors import ConflictError, ValidationError
 from app.core.permissions import CurrentUser
-from app.db.base import KBDocumentKind, KBFileRole, KBVersionReason, utcnow
+from app.db.base import (
+    AGENT_DOCUMENT_KINDS,
+    CONTENT_DOCUMENT_KINDS,
+    KBDocumentKind,
+    KBFileRole,
+    KBSpaceKind,
+    KBVersionReason,
+    utcnow,
+)
 from app.db.models import KBChunk, KBDocument, KBSpace
-from app.domains.knowledge_base import access, contents, files
+from app.domains.knowledge_base import access, contents, files, special_spaces
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.content.schema import Node, empty_doc
 from app.domains.knowledge_base.tracking import track
@@ -22,7 +30,7 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-async def _parent(
+async def parent_for_create(
     session: AsyncSession, user: CurrentUser, space: KBSpace, parent_id: uuid.UUID | None
 ) -> KBDocument | None:
     if parent_id is None:
@@ -36,7 +44,7 @@ async def _parent(
     return parent
 
 
-async def _next_position(session: AsyncSession, space_id: uuid.UUID, parent_id: uuid.UUID | None) -> int:
+async def next_position(session: AsyncSession, space_id: uuid.UUID, parent_id: uuid.UUID | None) -> int:
     current = await session.scalar(
         select(func.max(KBDocument.position)).where(
             KBDocument.space_id == space_id,
@@ -58,8 +66,13 @@ async def create(
     doc: Node | None = None,
     reason: KBVersionReason | None = None,
     event_payload: dict[str, str] | None = None,
+    summary: str | None = None,
 ) -> KBDocument:
-    parent = await _parent(session, user, space, parent_id)
+    if space.kind == KBSpaceKind.organization and kind not in AGENT_DOCUMENT_KINDS:
+        raise special_spaces.conflict(
+            "The organization space holds only agent rules and skills", "SYSTEM_SPACE"
+        )
+    parent = await parent_for_create(session, user, space, parent_id)
     document_id = uuid.uuid4()
     document = KBDocument(
         id=document_id,
@@ -68,15 +81,16 @@ async def create(
         parent_id=parent.id if parent else None,
         path=f"{parent.path if parent else '/'}{document_id}/",
         depth=parent.depth + 1 if parent else 0,
-        position=await _next_position(session, space.id, parent.id if parent else None),
+        position=await next_position(session, space.id, parent.id if parent else None),
         kind=kind,
         title=title.strip()[:255] or "Без названия",
+        summary=summary,
         created_by=user.id,
         updated_by=user.id,
     )
     session.add(document)
     await session.flush()
-    if kind == KBDocumentKind.page:
+    if kind != KBDocumentKind.file:
         await contents.set_content(session, document, doc or empty_doc(), actor_id=user.id, reason=reason)
     track(
         session,
@@ -93,6 +107,7 @@ async def create(
             **(event_payload or {}),
         },
         changes={"title": document.title},
+        private=space.kind == KBSpaceKind.personal,
     )
     return document
 
@@ -116,6 +131,7 @@ async def tree(session: AsyncSession, user: CurrentUser, space: KBSpace) -> list
         .where(
             KBDocument.space_id == space.id,
             KBDocument.archived_at.is_(None),
+            KBDocument.kind.in_(CONTENT_DOCUMENT_KINDS),
             who.viewable(KBDocument.space_id, KBDocument.path),
         )
         .order_by(KBDocument.depth, KBDocument.position, KBDocument.created_at)
@@ -136,11 +152,21 @@ async def tree(session: AsyncSession, user: CurrentUser, space: KBSpace) -> list
     ]
 
 
-async def rename(session: AsyncSession, user: CurrentUser, document: KBDocument, title: str) -> None:
+async def rename(
+    session: AsyncSession,
+    user: CurrentUser,
+    document: KBDocument,
+    title: str | None,
+    summary: str | None = None,
+) -> None:
     before = document.title
-    document.title = title.strip()[:255] or before
+    if title is not None:
+        document.title = title.strip()[:255] or before
     document.updated_by = user.id
-    if document.title == before:
+    summary_changed = summary is not None and document.kind == KBDocumentKind.agent_skill
+    if summary_changed:
+        document.summary = summary.strip() or None
+    if document.title == before and not summary_changed:
         return
     await session.flush()
     track(
@@ -152,6 +178,7 @@ async def rename(session: AsyncSession, user: CurrentUser, document: KBDocument,
         target_id=document.id,
         payload={"document_id": document.id, "space_id": document.space_id},
         changes={"title": {"before": before, "after": document.title}},
+        private=await special_spaces.is_personal(session, document.space_id),
     )
 
 
@@ -164,7 +191,7 @@ async def move(
     position: int | None,
 ) -> None:
     space, _ = await access.get_space(session, user, document.space_id)
-    parent = await _parent(session, user, space, parent_id)
+    parent = await parent_for_create(session, user, space, parent_id)
     if parent is not None and parent.path.startswith(document.path):
         raise ConflictError("A document cannot be moved into itself", code="MOVE_INTO_SELF")
     old_path = document.path
@@ -245,6 +272,7 @@ async def archive(session: AsyncSession, user: CurrentUser, document: KBDocument
         target_id=document.id,
         payload={"document_id": document.id, "space_id": document.space_id, "archived": len(ids)},
         changes={"title": document.title},
+        private=await special_spaces.is_personal(session, document.space_id),
     )
     return len(ids)
 
@@ -316,6 +344,7 @@ async def find_by_title(
             KBDocument.organization_id == user.organization_id,
             KBDocument.archived_at.is_(None),
             KBSpace.archived_at.is_(None),
+            KBDocument.kind.in_(CONTENT_DOCUMENT_KINDS),
             who.viewable(KBDocument.space_id, KBDocument.path),
         )
     )

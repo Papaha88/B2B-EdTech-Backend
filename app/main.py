@@ -52,8 +52,10 @@ from app.domains.departments.controller import DepartmentController
 from app.domains.departments.memberships_controller import MembershipLimitsController
 from app.domains.kb.controller import KnowledgeIndexController, LessonDocumentController
 from app.domains.kb.search_controller import KnowledgeSearchController
+from app.domains.knowledge_base.agent_controller import KBAgentController
 from app.domains.knowledge_base.ai_controller import KBAIController
 from app.domains.knowledge_base.documents_controller import KBDocumentController, KBLookupController
+from app.domains.knowledge_base.personal_controller import KBPersonalController
 from app.domains.knowledge_base.proposals_controller import KBCollabInternalController, KBProposalController
 from app.domains.knowledge_base.spaces_controller import KBSpaceController
 from app.domains.lessons.controller import LessonController
@@ -149,6 +151,8 @@ def create_app(settings: Settings | None = None) -> Litestar:
             KBSpaceController,
             KBDocumentController,
             KBLookupController,
+            KBPersonalController,
+            KBAgentController,
             KBProposalController,
             KBAIController,
             KBCollabInternalController,

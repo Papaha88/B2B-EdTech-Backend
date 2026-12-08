@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ValidationError
 from app.core.permissions import CurrentUser
-from app.db.base import KBDocumentKind, KBFileRole
+from app.db.base import EDITABLE_DOCUMENT_KINDS, KBDocumentKind, KBFileRole
 from app.domains.ai.tools import AGENT_HEADER
 from app.domains.kb import search as kb_search
 from app.domains.knowledge_base import (
@@ -23,6 +23,7 @@ from app.domains.knowledge_base import (
     links,
     proposals,
     spaces,
+    transfer,
     versions,
     views,
 )
@@ -36,6 +37,7 @@ from app.domains.knowledge_base.schemas import (
     ConvertResponse,
     DocumentMove,
     DocumentResponse,
+    DocumentTransfer,
     DocumentUpdate,
     FileResponse,
     FoundDocument,
@@ -78,7 +80,26 @@ class KBDocumentController(Controller):
         data: DocumentUpdate,
     ) -> DocumentResponse:
         document, level = await access.get_document(db_session, current_user, document_id, Level.edit)
-        await documents.rename(db_session, current_user, document, data.title)
+        await documents.rename(db_session, current_user, document, data.title, data.summary)
+        return await views.document(db_session, current_user, document, level)
+
+    @post(
+        "/{document_id:uuid}/transfer",
+        status_code=200,
+        summary="Transfer a page with its subpages from the personal space into a shared knowledge base",
+    )
+    async def transfer_document(
+        self,
+        db_session: AsyncSession,
+        current_user: CurrentUser,
+        document_id: uuid.UUID,
+        data: DocumentTransfer,
+    ) -> DocumentResponse:
+        document, _ = await access.get_document(db_session, current_user, document_id, Level.edit, lock=True)
+        await transfer.to_shared(
+            db_session, current_user, document, space_id=data.space_id, parent_id=data.parent_id
+        )
+        document, level = await access.get_document(db_session, current_user, document_id)
         return await views.document(db_session, current_user, document, level)
 
     @post("/{document_id:uuid}/move", status_code=200, summary="Move a document in the tree (edit)")
@@ -343,7 +364,7 @@ class KBDocumentController(Controller):
     ) -> PageMarkdownResponse:
         """Every top-level block starts with `<!-- block:ID -->`; the ids are what proposals refer to."""
         document, _ = await access.get_document(db_session, current_user, document_id)
-        if document.kind != KBDocumentKind.page:
+        if document.kind not in EDITABLE_DOCUMENT_KINDS:
             raise ValidationError.single("document_id", "NOT_A_PAGE", "The document is a file, not a page")
         stored = await contents.get_content(db_session, document.id)
         return PageMarkdownResponse(
@@ -366,7 +387,7 @@ class KBDocumentController(Controller):
             read_only=not (await access.principal(db_session, current_user)).permits(
                 document.space_id, Level.edit, document.path
             )
-            or document.kind != "page",
+            or document.kind == KBDocumentKind.file,
             user=CollabUser(
                 id=current_user.id, name=f"{current_user.first_name} {current_user.last_name}".strip()
             ),

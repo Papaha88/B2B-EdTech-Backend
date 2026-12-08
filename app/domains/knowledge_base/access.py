@@ -3,8 +3,13 @@
 Levels: view < edit < approve < manage. Rules (`kb_access_rules`) only add rights: the effective level of a
 document is the maximum over the rules of its space and of its ancestors (a document rule covers the
 subtree), matched by everyone / user / role / department (a department rule covers its sub-departments).
-A responsible person (`kb_responsibles`) has at least `approve` in their scope. Admins have `manage`
-everywhere. A document the user may not view is indistinguishable from a missing one (404).
+A responsible person (`kb_responsibles`) has at least `approve` in their scope. A member of a department (and of its
+sub-departments) views the department's space; a project manager has the rights of a project responsible. Admins have `manage`
+everywhere except personal spaces. A document the user may not view is indistinguishable from a missing one (404).
+
+A personal space has exactly one source of rights: its owner (`manage`). Admin rights, rules, responsible people,
+project membership and custom roles never reach another user's personal space. The organization space holds
+organization-wide agent rules and skills: every member views it, admins manage it.
 """
 
 import uuid
@@ -12,12 +17,12 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Literal
 
-from sqlalchemy import ColumnElement, and_, false, or_, select, true
+from sqlalchemy import ColumnElement, and_, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ForbiddenError, NotFoundError
 from app.core.permissions import CurrentUser, check_permission
-from app.db.base import KBAccessLevel, KBSubjectType
+from app.db.base import KBAccessLevel, KBSpaceKind, KBSubjectType
 from app.db.models import (
     Department,
     KBAccessRule,
@@ -73,8 +78,13 @@ class Principal:
     custom_space: dict[uuid.UUID, set[str]] = field(default_factory=dict)
     custom_documents: list[tuple[uuid.UUID, str, frozenset[str]]] = field(default_factory=list)
     project_managed_spaces: set[uuid.UUID] = field(default_factory=set)
+    personal_space_id: uuid.UUID | None = None
+    organization_space_id: uuid.UUID | None = None
+    foreign_personal: frozenset[uuid.UUID] = frozenset()
 
     def permits(self, space_id: uuid.UUID, required: Level, path: str | None = None) -> bool:
+        if space_id in self.foreign_personal:
+            return False
         if self.level(space_id, path) >= required:
             return True
         action = {
@@ -111,7 +121,9 @@ class Principal:
         return self.user.is_admin
 
     def level(self, space_id: uuid.UUID, path: str | None = None) -> Level:
-        if self.is_admin:
+        if space_id in self.foreign_personal:
+            return Level.none
+        if self.is_admin or space_id == self.personal_space_id:
             return Level.manage
         best = self.space_levels.get(space_id, Level.none)
         if path is not None:
@@ -126,20 +138,24 @@ class Principal:
     def space_ids(self) -> set[uuid.UUID]:
         """Spaces where the user sees at least one document."""
         visible = {s for s, lvl in self.space_levels.items() if lvl >= Level.view}
+        own = {s for s in (self.personal_space_id, self.organization_space_id) if s is not None}
         return (
             visible
+            | own
             | {s for s, _, lvl in self.document_grants if lvl >= Level.view}
             | {s for s, permissions in self.custom_space.items() if _can_read(permissions)}
             | {s for s, _, permissions in self.custom_documents if _can_read(permissions)}
-        )
+        ) - self.foreign_personal
 
     def viewable(
         self, space_column: ColumnElement[uuid.UUID], path_column: ColumnElement[str]
     ) -> ColumnElement[bool]:
         """SQL condition: the row's document is viewable (applied inside queries, never after them)."""
+        hidden = self._foreign_personal_condition(space_column)
         if self.is_admin:
-            return true()
+            return hidden
         full = [s for s, lvl in self.space_levels.items() if lvl >= Level.view]
+        full.extend(s for s in (self.personal_space_id, self.organization_space_id) if s is not None)
         full.extend(s for s, permissions in self.custom_space.items() if _can_read(permissions))
         conditions: list[ColumnElement[bool]] = []
         if full:
@@ -150,7 +166,16 @@ class Principal:
         for space_id, path, permissions in self.custom_documents:
             if _can_read(permissions) and space_id not in full:
                 conditions.append(and_(space_column == space_id, path_column.startswith(path)))
-        return or_(*conditions) if conditions else false()
+        return and_(or_(*conditions), hidden) if conditions else false()
+
+    def _foreign_personal_condition(self, space_column: ColumnElement[uuid.UUID]) -> ColumnElement[bool]:
+        return space_column.not_in(
+            select(KBSpace.id).where(
+                KBSpace.organization_id == self.user.organization_id,
+                KBSpace.kind == KBSpaceKind.personal,
+                KBSpace.owner_user_id != self.user.id,
+            )
+        )
 
     @property
     def can_create_spaces(self) -> bool:
@@ -159,7 +184,7 @@ class Principal:
         )
 
 
-async def _department_ancestors(session: AsyncSession, user: CurrentUser) -> list[uuid.UUID]:
+async def department_ancestors(session: AsyncSession, user: CurrentUser) -> list[uuid.UUID]:
     member = await session.scalar(
         select(User).where(User.id == user.id, User.organization_id == user.organization_id)
     )
@@ -184,8 +209,26 @@ async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
     if cached is not None:
         return cached
     result = Principal(user=user)
+    special = await session.execute(
+        select(KBSpace.id, KBSpace.kind, KBSpace.owner_user_id).where(
+            KBSpace.organization_id == user.organization_id,
+            KBSpace.kind != KBSpaceKind.shared,
+            KBSpace.archived_at.is_(None),
+        )
+    )
+    foreign: set[uuid.UUID] = set()
+    for space_id, kind, owner_id in special:
+        if kind == KBSpaceKind.organization:
+            result.organization_space_id = space_id
+        elif owner_id == user.id:
+            result.personal_space_id = space_id
+        else:
+            foreign.add(space_id)
+    result.foreign_personal = frozenset(foreign)
+    if result.organization_space_id is not None and not user.is_admin:
+        result.space_levels[result.organization_space_id] = Level.view
     if not user.is_admin:
-        departments = await _department_ancestors(session, user)
+        departments = await department_ancestors(session, user)
         matches = [
             KBAccessRule.subject_type == KBSubjectType.all,
             and_(KBAccessRule.subject_type == KBSubjectType.user, KBAccessRule.subject_id == user.id),
@@ -208,6 +251,7 @@ async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
             .where(
                 KBAccessRule.organization_id == user.organization_id,
                 KBSpace.archived_at.is_(None),
+                KBSpace.kind == KBSpaceKind.shared,
                 or_(*matches),
             )
         )
@@ -219,12 +263,22 @@ async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
                 KBResponsible.organization_id == user.organization_id,
                 KBResponsible.user_id == user.id,
                 KBSpace.archived_at.is_(None),
+                KBSpace.kind == KBSpaceKind.shared,
             )
         )
         grants: list[tuple[uuid.UUID, str | None, Level]] = [
             (space_id, path, Level.of(level)) for space_id, level, path in rules.all()
         ]
         grants.extend((space_id, path, Level.approve) for space_id, path in responsible.all())
+        if departments:
+            department_spaces = await session.scalars(
+                select(KBSpace.id).where(
+                    KBSpace.organization_id == user.organization_id,
+                    KBSpace.department_id.in_(departments),
+                    KBSpace.archived_at.is_(None),
+                )
+            )
+            grants.extend((space_id, None, Level.view) for space_id in department_spaces)
         for space_id, path, lvl in grants:
             if path is None:
                 if lvl > result.space_levels.get(space_id, Level.none):
@@ -250,12 +304,27 @@ async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
                 "responsible": {"kb.read", "kb.write", "kb.approve"},
             }[access_level]
             result.custom_space.setdefault(space_id, set()).update(actions)
+        managed = await session.scalars(
+            select(KBSpace.id)
+            .join(Project, Project.id == KBSpace.project_id)
+            .where(
+                KBSpace.organization_id == user.organization_id,
+                KBSpace.archived_at.is_(None),
+                Project.archived_at.is_(None),
+                Project.manager_id == user.id,
+            )
+        )
+        for space_id in managed:
+            result.project_managed_spaces.add(space_id)
+            result.custom_space.setdefault(space_id, set()).update({"kb.read", "kb.write", "kb.approve"})
         custom = await custom_grants(session, user)
         if custom:
             spaces = list(
                 await session.scalars(
                     select(KBSpace).where(
-                        KBSpace.organization_id == user.organization_id, KBSpace.archived_at.is_(None)
+                        KBSpace.organization_id == user.organization_id,
+                        KBSpace.archived_at.is_(None),
+                        KBSpace.kind == KBSpaceKind.shared,
                     )
                 )
             )
@@ -275,6 +344,7 @@ async def principal(session: AsyncSession, user: CurrentUser) -> Principal:
                             KBDocument.organization_id == user.organization_id,
                             KBDocument.archived_at.is_(None),
                             KBSpace.archived_at.is_(None),
+                            KBSpace.kind == KBSpaceKind.shared,
                         )
                     )
                     if document is not None:
@@ -322,6 +392,8 @@ async def get_space(
     if space is None:
         raise NotFoundError("Knowledge base not found")
     who = await principal(session, user)
+    if space.id in who.foreign_personal:
+        raise NotFoundError("Knowledge base not found")
     level = who.level(space.id)
     if not who.permits(space.id, Level.view) and space.id not in who.space_ids():
         raise NotFoundError("Knowledge base not found")
@@ -356,6 +428,8 @@ async def get_document(
     if document is None:
         raise NotFoundError("Document not found")
     who = await principal(session, user)
+    if document.space_id in who.foreign_personal:
+        raise NotFoundError("Document not found")
     level = who.document_level(document)
     if not who.permits(document.space_id, Level.view, document.path):
         raise NotFoundError("Document not found")

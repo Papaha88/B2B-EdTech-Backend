@@ -53,6 +53,9 @@ class PageContext(Schema):
     kind: Annotated[str, msgspec.Meta(min_length=1, max_length=64)]
     lesson_id: uuid.UUID | None = None
     project_id: uuid.UUID | None = None
+    kb_document_id: uuid.UUID | None = None
+    kb_space_id: uuid.UUID | None = None
+    department_id: uuid.UUID | None = None
 
 
 class ProjectTaskProposalItem(Schema, kw_only=True):

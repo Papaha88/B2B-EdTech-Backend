@@ -8,7 +8,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.db.base import KBDocumentKind
+from app.db.base import AGENT_DOCUMENT_KINDS, KBDocumentKind
 from app.db.models import KBChunk, KBDocument, KBDocumentContent, KBSpace
 from app.domains.assistant.providers import uses_custom_provider
 from app.domains.kb import embeddings
@@ -76,7 +76,7 @@ async def reindex_document(session: AsyncSession, document_id: uuid.UUID) -> int
         .where(KBDocument.id == document_id, KBDocument.archived_at.is_(None), KBSpace.archived_at.is_(None))
     )
     scope = KBChunk.kb_document_id == document_id
-    if document is None:
+    if document is None or document.kind in AGENT_DOCUMENT_KINDS:
         await session.execute(delete(KBChunk).where(scope))
         return 0
     if document.kind == KBDocumentKind.page:

@@ -15,9 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core.errors import NotFoundError, ValidationError
 from app.core.permissions import CurrentUser
-from app.db.base import KBDocumentKind
+from app.db.base import EDITABLE_DOCUMENT_KINDS
 from app.db.models import KBDocument, KBSpace
-from app.domains.knowledge_base import access, contents, proposals, views
+from app.domains.knowledge_base import access, agent_docs, contents, proposals, views
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.collab import SECRET_HEADER
 from app.domains.knowledge_base.schemas import (
@@ -63,6 +63,7 @@ class KBProposalController(Controller):
         can_approve = (await access.principal(db_session, current_user)).permits(
             document.space_id, Level.approve, document.path
         )
+        await agent_docs.discard_unused_skill(db_session, current_user, proposal)
         return views.proposal(proposal, level, can_approve=can_approve)
 
 
@@ -79,7 +80,7 @@ async def _page(session: AsyncSession, document_id: uuid.UUID) -> KBDocument:
         .join(KBSpace, KBSpace.id == KBDocument.space_id)
         .where(
             KBDocument.id == document_id,
-            KBDocument.kind == KBDocumentKind.page,
+            KBDocument.kind.in_(EDITABLE_DOCUMENT_KINDS),
             KBDocument.archived_at.is_(None),
             KBSpace.archived_at.is_(None),
         )

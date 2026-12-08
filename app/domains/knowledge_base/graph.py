@@ -13,7 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import CurrentUser
-from app.db.base import KBLinkOrigin
+from app.db.base import CONTENT_DOCUMENT_KINDS, KBLinkOrigin
 from app.db.models import KBDocument, KBLink, KBSpace
 from app.domains.knowledge_base import access
 
@@ -56,6 +56,7 @@ async def _visible(
             KBDocument.organization_id == user.organization_id,
             KBDocument.archived_at.is_(None),
             KBSpace.archived_at.is_(None),
+            KBDocument.kind.in_(CONTENT_DOCUMENT_KINDS),
             who.viewable(KBDocument.space_id, KBDocument.path),
         )
     )

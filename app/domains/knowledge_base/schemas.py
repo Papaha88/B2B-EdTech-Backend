@@ -26,6 +26,7 @@ class SpaceUpdate(Schema, kw_only=True):
 
 class SpaceResponse(Schema, kw_only=True):
     id: uuid.UUID
+    kind: Literal["shared", "personal", "organization"]
     name: str
     description: str | None
     level: LevelCode | None
@@ -72,8 +73,22 @@ class DocumentCreate(Schema, kw_only=True):
     markdown: Annotated[str, msgspec.Meta(max_length=200_000)] | None = None
 
 
+Summary = Annotated[str, msgspec.Meta(max_length=1000)]
+
+
 class DocumentUpdate(Schema, kw_only=True):
-    title: Title
+    title: Title | None = None
+    summary: Summary | None = None
+
+
+class DocumentTransfer(Schema, kw_only=True):
+    space_id: uuid.UUID
+    parent_id: uuid.UUID | None = None
+
+
+class PersonalSpaceExport(Schema, kw_only=True):
+    user_id: uuid.UUID
+    reason: Annotated[str, msgspec.Meta(min_length=3, max_length=1000)]
 
 
 class DocumentMove(Schema, kw_only=True):
@@ -113,6 +128,7 @@ class DocumentResponse(Schema, kw_only=True):
     parent_id: uuid.UUID | None
     kind: str
     title: str
+    summary: str | None
     level: LevelCode | None
     capabilities: list[str]
     content: dict[str, object] | None
@@ -286,3 +302,40 @@ class GraphResponse(Schema, kw_only=True):
     nodes: list[GraphNodeResponse]
     edges: list[GraphEdgeResponse]
     truncated: bool
+
+
+class AgentDocumentResponse(Schema, kw_only=True):
+    id: uuid.UUID
+    kind: Literal["agent_rules", "agent_skill"]
+    title: str
+    summary: str | None
+    updated_at: datetime
+    updated_by_ai: bool
+    capabilities: list[str]
+
+
+class AgentOverviewResponse(Schema, kw_only=True):
+    rules: AgentDocumentResponse | None
+    skills: list[AgentDocumentResponse]
+
+
+class SkillCreate(Schema, kw_only=True):
+    title: NonEmptyStr255
+    summary: Summary = ""
+    markdown: Annotated[str, msgspec.Meta(max_length=100_000)] | None = None
+
+
+class SkillContentResponse(Schema, kw_only=True):
+    id: uuid.UUID
+    space_id: uuid.UUID
+    title: str
+    summary: str | None
+    markdown: str
+
+
+class MemoryProposalCreate(Schema, kw_only=True):
+    target_id: uuid.UUID | None = None
+    title: Title | None = None
+    summary: Summary | None = None
+    markdown: Annotated[str, msgspec.Meta(min_length=1, max_length=100_000)]
+    reason: Annotated[str, msgspec.Meta(max_length=500)] = ""

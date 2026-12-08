@@ -160,8 +160,12 @@ async def test_space_rights_and_visibility(client: AsyncTestClient[Any]) -> None
     assert company["level"] == "manage"
 
     listed = (await client.get(f"{API}/kb/spaces", headers=emp_h)).json()
-    assert [s["name"] for s in listed] == ["Компания"]
-    assert listed[0]["level"] == "view"
+    department_spaces = {sales["knowledge_space_id"], emea["knowledge_space_id"]}
+    assert [s["name"] for s in listed if s["id"] not in department_spaces] == ["Компания"]
+    assert department_spaces <= {s["id"] for s in listed}
+    assert all(s["level"] == "view" for s in listed)
+    other_listed = (await client.get(f"{API}/kb/spaces", headers=other_h)).json()
+    assert not department_spaces & {s["id"] for s in other_listed}
     assert (await client.get(f"{API}/kb/spaces/{secret['id']}", headers=emp_h)).status_code == 404
 
     # viewers cannot create pages

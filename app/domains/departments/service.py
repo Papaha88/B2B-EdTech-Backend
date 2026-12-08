@@ -253,7 +253,7 @@ async def _create_node(
     )
     session.add(dept)
     await session.flush()
-    # No ACL rules or KBResponsible rows: department metadata must not grant content rights.
+    # No ACL rules: members view the space through their membership (knowledge_base.access).
     session.add(
         KBSpace(
             id=uuid.uuid4(),

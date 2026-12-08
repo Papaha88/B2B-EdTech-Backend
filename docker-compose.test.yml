@@ -43,6 +43,8 @@ services:
       LESSON_VIDEO_STORAGE_PATH: /tmp/lesson-videos
       RATE_LIMIT_ATTEMPTS: "1000"
       AI_API_KEY: test-key
+      AI_MEMORY_IDLE_SECONDS: "0"
+      AI_MEMORY_POLL_SECONDS: "1"
       AI_ATTACHMENT_STORAGE_PATH: /tmp/ai-attachments
       AI_EMBEDDING_MODEL: ""
       LESSON_DOCUMENT_STORAGE_PATH: /tmp/lesson-documents
