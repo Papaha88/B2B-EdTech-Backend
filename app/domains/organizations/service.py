@@ -19,7 +19,7 @@ DEFAULT_PLANS = (
     {
         "code": "free",
         "name": "Free",
-        "max_employees": 25,
+        "max_employees": 10,
         "price_monthly_usd": 0,
         "price_monthly_rub": 0,
         "ai_requests_per_day": 10,

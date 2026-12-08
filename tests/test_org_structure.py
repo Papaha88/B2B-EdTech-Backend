@@ -129,13 +129,35 @@ async def test_employee_management_and_department_path(client: AsyncTestClient[A
 
 async def test_plan_limit(client: AsyncTestClient[Any]) -> None:
     org = await register(client)
-    for i in range(24):  # admin + 24 = 25 seats on the free plan
+    for i in range(9):  # admin + 9 = 10 seats on the free plan
         await org.invite(f"u{i}@example.com")
     r = await client.post(
         "/api/v1/employees",
         json={"email": "over@example.com", "first_name": "x", "last_name": "y"},
         headers=org.h,
     )
+    assert r.status_code == 409 and r.json()["code"] == "PLAN_LIMIT_REACHED"
+
+
+async def test_free_plan_reports_ten_seats(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    r = await client.get("/api/v1/subscription", headers=org.h)
+    assert r.status_code == 200, r.text
+    assert r.json()["plan_code"] == "free" and r.json()["max_employees"] == 10
+
+
+async def test_blocked_users_free_a_seat_and_unblock_respects_the_limit(
+    client: AsyncTestClient[Any],
+) -> None:
+    org = await register(client)
+    invited = [await org.invite(f"u{i}@example.com") for i in range(9)]
+    url = f"/api/v1/employees/{invited[0]['id']}"
+    assert (await client.patch(url, json={"status": "blocked"}, headers=org.h)).status_code == 200
+
+    replacement = await org.invite("replacement@example.com")
+    assert replacement["email"] == "replacement@example.com"
+
+    r = await client.patch(url, json={"status": "active"}, headers=org.h)
     assert r.status_code == 409 and r.json()["code"] == "PLAN_LIMIT_REACHED"
 
 

@@ -307,7 +307,7 @@ Redis входит в инфраструктуру (`docker-compose`, `REDIS_URL
 | `workspaces` | `kind` ∈ {organization, cross_organization}, `name`, `owner_organization_id`, `status` ∈ {active, archived}; unique `(owner_organization_id, name)` |
 | `workspace_members` | `workspace_id`, `organization_id`, `can_read`, `can_write`, `can_assign`; unique `(workspace_id, organization_id)` |
 | `workspace_invitations` | `workspace_id`, `email`, `invited_by`, `token` (unique), `status` ∈ {pending, accepted, expired} |
-| `plans` | `code` (unique: free/starter/team), `name`, `max_employees` (25/100/500), `price_monthly_usd` (0/29/99), `is_active` |
+| `plans` | `code` (unique: free/starter/team), `name`, `max_employees` (10/100/500), `price_monthly_usd` (0/29/99), `is_active` |
 | `subscriptions` | `organization_id` (одна на орг), `plan_code`, `status` ∈ {active, past_due, cancelled}, `started_at`, `expires_at` |
 | `roles` | `code` (unique): admin, employee, methodist, department_manager, observer |
 | `users` | `organization_id`, `email` (lowercase, unique per org), `first_name`, `last_name`, `position`, `department_id` (nullable), `password_hash` (nullable), `status` ∈ {pending, active, blocked}, `role_code` |

@@ -669,7 +669,7 @@ async def test_month_of_a_busy_calendar_is_read_within_a_second(client: AsyncTes
     org = await register(client)
     emp, eh = await org.employee("anna@example.com")
     org_id, uid = uuid.UUID(org.id), uuid.UUID(emp["id"])
-    # colleagues are stored directly: the free plan of a fresh company stops at 25 employees
+    # colleagues are stored directly: the free plan of a fresh company stops at 10 employees
     people = [{"id": str(uuid.uuid4())} for _ in range(60)]
     async with get_sessionmaker()() as session:
         await session.execute(
