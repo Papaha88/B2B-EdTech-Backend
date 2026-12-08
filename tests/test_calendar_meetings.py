@@ -190,8 +190,6 @@ async def test_foreign_people_lessons_and_bad_intervals_are_rejected(client: Asy
     other = await register(client, "Globex Inc")
     eve, _ = await other.employee("eve@example.com")
     pending = await t.org.invite("pending@example.com")
-    r = await client.patch(f"/api/v1/employees/{pending['id']}", json={"status": "pending"}, headers=t.org.h)
-    assert r.status_code == 200
     blocked, _ = await t.org.employee("blocked@example.com")
     r = await client.patch(f"/api/v1/employees/{blocked['id']}", json={"status": "blocked"}, headers=t.org.h)
     assert r.status_code == 200
@@ -422,9 +420,7 @@ async def test_colleague_search_stays_inside_the_company(client: AsyncTestClient
     other = await register(client, "Globex Inc")
     await other.employee("ivanov@example.org", first_name="Иван", last_name="Иванов")
     foreign_dept = await other.department("Sales")
-    pending = await t.org.invite("pending@example.com", first_name="Пётр", last_name="Иванов")
-    r = await client.patch(f"/api/v1/employees/{pending['id']}", json={"status": "pending"}, headers=t.org.h)
-    assert r.status_code == 200
+    await t.org.invite("pending@example.com", first_name="Пётр", last_name="Иванов")  # not activated
     blocked, _ = await t.org.employee("gone@example.com", first_name="Глеб", last_name="Иванов")
     await client.patch(f"/api/v1/employees/{blocked['id']}", json={"status": "blocked"}, headers=t.org.h)
     bob = t.h["bob"]
