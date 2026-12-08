@@ -26,13 +26,13 @@ from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIR
 from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
 from app.domains.ai import memory
-from app.domains.ai.catalog import get_catalog
+from app.domains.ai.catalog import ModelSpec
 from app.domains.ai.modes import EXECUTION_MODES, EXIT_PLAN_TOOL_NAME
 from app.domains.ai.pii import store as pii_store
 from app.domains.ai.runtime import add_message, close_dangling_tool_calls
 from app.domains.ai.schemas import PageContext, ProjectTaskProposal
 from app.domains.assistant import quota
-from app.domains.assistant.providers import plan_ai
+from app.domains.assistant.providers import agent_provider
 from app.domains.projects import service as project_service
 
 DEFAULT_TITLE = "Новый диалог"
@@ -124,7 +124,8 @@ async def create_conversation(
     model: str | None,
     permission_mode: AIPermissionMode | None = None,
 ) -> AIConversation:
-    spec = get_catalog().get(model)
+    provider = await agent_provider(session, user.organization_id)
+    spec = provider.catalog.get(model)
     conversation = AIConversation(
         id=uuid.uuid4(),
         organization_id=user.organization_id,
@@ -143,10 +144,9 @@ async def _prepare_uploads(
     user: CurrentUser,
     conversation: AIConversation,
     uploads: list[Upload],
-    model_id: str,
+    model: ModelSpec,
 ) -> list[AIAttachment]:
     settings = get_settings()
-    model = get_catalog().get(model_id)
     if len(uploads) > settings.ai_max_files_per_message:
         raise ValidationError(
             "Too many files",
@@ -214,8 +214,9 @@ async def post_message(
     page_context: PageContext | None = None,
 ) -> tuple[AIMessage, AIRun, list[AIAttachment]]:
     settings = get_settings()
-    if not settings.ai_api_key:
-        raise AINotConfiguredError("Set AI_API_KEY to enable the AI agent")
+    provider = await agent_provider(session, user.organization_id)
+    if provider.row is None and not settings.ai_api_key:
+        raise AINotConfiguredError("Настройте провайдера, чтобы включить ИИ-агента")
     conversation = await get_conversation(session, user, conversation_id)
     if await active_run(session, conversation.id) is not None:
         raise ConflictError(
@@ -245,19 +246,25 @@ async def post_message(
             raise ValidationError.single(
                 "page_context", "INVALID_PAGE_CONTEXT", "Project task context cannot include a lesson"
             )
-    if model_id:
-        conversation.model = get_catalog().get(model_id).id
+    catalog = provider.catalog
+    model = (
+        catalog.get(model_id)
+        if model_id
+        else next((spec for spec in catalog.models if spec.id == conversation.model), catalog.get(None))
+    )
+    conversation.model = model.id
     if permission_mode is not None:
         set_permission_mode(session, user, conversation, permission_mode)
-    attachments = await _prepare_uploads(session, user, conversation, uploads, conversation.model)
-    if not user.is_admin:
-        await quota.reserve(get_sessionmaker(), user, (await plan_ai(session, user.organization_id)).limit)
+    attachments = await _prepare_uploads(session, user, conversation, uploads, model)
+    if provider.row is None and not user.is_admin:
+        await quota.reserve(get_sessionmaker(), user, provider.plan.limit)
     run = AIRun(
         id=uuid.uuid4(),
         conversation_id=conversation.id,
         organization_id=user.organization_id,
         user_id=user.id,
         model=conversation.model,
+        custom_provider_updated_at=provider.revision,
         status=AIRunStatus.queued,
         page_context=msgspec.to_builtins(page_context) if page_context is not None else None,
         kb_space_id=await memory.context_space_id(session, user, page_context),

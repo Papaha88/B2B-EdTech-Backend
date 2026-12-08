@@ -13,6 +13,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 import msgspec
@@ -21,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.auth import load_current_user
-from app.core.errors import AppError
+from app.core.errors import AppError, ValidationError
 from app.core.events import emit_event
 from app.db.base import (
     AIAttachmentKind,
@@ -45,9 +46,9 @@ from app.db.models import (
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
 from app.domains.ai import memory, modes, rule_context, tutor
-from app.domains.ai.catalog import ModelSpec, get_catalog
+from app.domains.ai.catalog import ModelSpec
 from app.domains.ai.errors import action_timeout_message, provider_message
-from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
+from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult, OpenAICompatibleClient
 from app.domains.ai.pii.client import MaskingLLMClient
 from app.domains.ai.pii.errors import PiiMaskingError
 from app.domains.ai.pii.guard import masking_enabled
@@ -69,6 +70,7 @@ from app.domains.ai.tools import (
     truncate_json,
 )
 from app.domains.ai.web import WebToolInputError, execute_web_tool
+from app.domains.assistant.providers import CustomEndpointError, agent_provider
 from app.domains.projects import service as project_service
 
 logger = logging.getLogger("app.ai.runtime")
@@ -104,6 +106,7 @@ class Snapshot:
     org_name: str
     messages: list[AIMessage]
     attachments: dict[str, AIAttachment]
+    custom_provider_updated_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -342,6 +345,7 @@ class RunExecutor:
         self._pii: PiiSession | None = None
         self._memory: str | None = None
         self._memory_key: tuple[uuid.UUID, ...] | None = None
+        self._custom_llm: LLMClient | None = None
 
     def _pii_session(self, state: Snapshot) -> PiiSession:
         """One label map per conversation, kept in memory for the whole run."""
@@ -409,6 +413,7 @@ class RunExecutor:
                 org_name=org_name or "",
                 messages=messages,
                 attachments=attachments,
+                custom_provider_updated_at=run.custom_provider_updated_at,
             )
 
     async def _heartbeat(self) -> None:
@@ -433,6 +438,8 @@ class RunExecutor:
             heartbeat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat
+            if isinstance(self._custom_llm, OpenAICompatibleClient):
+                await self._custom_llm.aclose()
 
     async def _execute(self) -> None:
         try:
@@ -483,10 +490,21 @@ class RunExecutor:
                     "Запрос остановлен: учётная запись пользователя неактивна.",
                 )
                 return
+            async with self.deps.sessionmaker() as session:
+                provider = await agent_provider(session, state.principal.organization_id)
+            if provider.revision != state.custom_provider_updated_at:
+                message = "Настройки провайдера ИИ изменились. Отправьте новый запрос."
+                await self._fail(message, message)
+                return
             try:
-                model = get_catalog().get(state.model_id)
-            except Exception:
-                await self._fail(f"Model {state.model_id!r} is not in the catalog", "Модель недоступна.")
+                model = provider.catalog.get(state.model_id)
+                if provider.row is not None and self._custom_llm is None:
+                    self._custom_llm = await provider.client()
+            except ValidationError:
+                await self._fail("Configured model is no longer available", "Модель недоступна.")
+                return
+            except CustomEndpointError as exc:
+                await self._fail(exc.detail, exc.detail)
                 return
 
             _, pending = unanswered_tool_calls(state.messages)
@@ -601,7 +619,8 @@ class RunExecutor:
             step = state.steps + 1
             await self._emit("step_started", {"step": step})
             forwarder = DeltaForwarder(self.deps.bus, self.run_id, step)
-            llm = MaskingLLMClient(self.deps.llm, self._pii_session(state))
+            inner = TracingLLMClient(self._custom_llm, self.trace) if self._custom_llm else self.deps.llm
+            llm = MaskingLLMClient(inner, self._pii_session(state))
             try:
                 result = await llm.complete(
                     model=model,
@@ -611,7 +630,9 @@ class RunExecutor:
                         project_tasks=bool(
                             state.page_context and state.page_context.get("kind") == "project_tasks"
                         ),
-                    ),
+                    )
+                    if model.supports_tools
+                    else [],
                     on_delta=forwarder,
                 )
             except PiiMaskingError as exc:
@@ -624,11 +645,17 @@ class RunExecutor:
                 return
             except LLMError as exc:
                 await forwarder.flush()
-                logger.warning("AI run %s: model %s failed: %s", self.run_id, model.id, exc)
+                logger.warning("AI run %s: model %s failed (HTTP %s)", self.run_id, model.id, exc.status_code)
                 message = provider_message(exc, model.display_name)
                 await self._fail(message, message)
                 return
             await forwarder.flush()
+            if not model.supports_tools:
+                result.tool_calls.clear()
+                if not result.content:
+                    message = "Модель не вернула текстовый ответ."
+                    await self._fail(message, message)
+                    return
             await self._save_assistant(result)
             if not result.tool_calls:
                 await self._complete(None)
@@ -1179,7 +1206,13 @@ class RunExecutor:
         latest_user = next((m for m in reversed(state.messages) if m.role == AIMessageRole.user), None)
         rendered: list[tuple[AIMessage, dict[str, Any], int]] = []
         for message in state.messages:
+            if not model.supports_tools and (
+                message.role == AIMessageRole.tool or (message.tool_calls and not message.content)
+            ):
+                continue
             entry, cost = await self._render(message, message is latest_user, state, model)
+            if not model.supports_tools:
+                entry.pop("tool_calls", None)
             rendered.append((message, entry, cost))
 
         # Drop whole turns (from one user message to the next) from the beginning until the history fits;

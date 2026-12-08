@@ -436,8 +436,11 @@ class ProviderSettingsOut(Schema):
     custom_allowed: bool
     provider_type: str
     is_custom_enabled: bool
+    is_agent_enabled: bool
+    agent_provider_type: str
     base_url: str | None
     model_name: str | None
+    models: list[providers.CustomModel]
     has_api_key: bool
     api_key_hint: str | None  # last characters only; the key itself is never returned
     verified_at: datetime | None
@@ -447,9 +450,11 @@ class ProviderSettingsOut(Schema):
 
 
 class ProviderSettingsIn(Schema):
-    base_url: Annotated[str, msgspec.Meta(min_length=1, max_length=500)]
-    model_name: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
-    is_custom_enabled: bool = True
+    base_url: Annotated[str, msgspec.Meta(min_length=1, max_length=500)] | None = None
+    model_name: Annotated[str, msgspec.Meta(min_length=1, max_length=128)] | None = None
+    is_custom_enabled: bool | None = None
+    is_agent_enabled: bool | None = None
+    models: Annotated[list[providers.CustomModel], msgspec.Meta(min_length=1, max_length=50)] | None = None
     # omit to keep the stored key
     api_key: Annotated[str, msgspec.Meta(min_length=1, max_length=500)] | None = None
 
@@ -517,8 +522,16 @@ class AIProviderSettingsController(Controller):
             base_url=data.base_url,
             api_key=data.api_key,
             model_name=data.model_name,
-            is_custom_enabled=data.is_custom_enabled,
+            is_custom_enabled=(
+                True
+                if data.is_custom_enabled is None and data.is_agent_enabled is None
+                else data.is_custom_enabled
+            ),
+            is_agent_enabled=data.is_agent_enabled,
+            models=data.models,
         )
+        if row is None:
+            return await _provider_settings(db_session, current_user)
         record_action(
             db_session,
             organization_id=current_user.organization_id,
@@ -526,7 +539,7 @@ class AIProviderSettingsController(Controller):
             action="ai_provider.updated",
             target_type="ai_provider_settings",
             target_id=row.id,
-            changes={"enabled": row.is_custom_enabled},
+            changes={"enabled": row.is_custom_enabled, "agent_enabled": row.is_agent_enabled},
             metadata={"base_url": row.base_url, "model_name": row.model_name},  # never the key
         )
         emit_event(
@@ -536,7 +549,7 @@ class AIProviderSettingsController(Controller):
             aggregate_id=row.id,
             actor_id=current_user.id,
             organization_id=current_user.organization_id,
-            payload={"is_custom_enabled": row.is_custom_enabled},
+            payload={"is_custom_enabled": row.is_custom_enabled, "is_agent_enabled": row.is_agent_enabled},
         )
         return await _provider_settings(db_session, current_user)
 

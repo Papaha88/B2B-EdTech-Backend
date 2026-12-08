@@ -162,6 +162,7 @@ async def test_models_catalog_is_configurable(
                 "name": "custom-vision",
                 "supports_images": True,
                 "supports_documents": False,
+                "supports_tools": True,
                 "document_mode": "text",
                 "streaming": True,
                 "is_default": True,

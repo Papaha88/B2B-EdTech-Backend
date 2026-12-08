@@ -140,9 +140,6 @@ async def _drain(running: dict[asyncio.Task[None], uuid.UUID], seconds: float) -
 async def ai_agent_worker_loop(
     sessionmaker: async_sessionmaker[AsyncSession], settings: Settings, stop: asyncio.Event
 ) -> None:
-    if not settings.ai_api_key:
-        logger.info("AI_API_KEY is not set: the AI agent worker is disabled")
-        return
     from app.main import create_app  # the agent calls the API in-process with the admin's token
     from app.workers.loops import _forever
 
@@ -155,7 +152,9 @@ async def ai_agent_worker_loop(
         last_stale_check = 0.0
         last_activity = loop.time()
         poll = min(1.0, settings.worker_poll_interval)
-        warmup: asyncio.Task[bool] = asyncio.create_task(warm_up(deps), name="ai-warm-up")
+        warmup: asyncio.Task[bool] | None = None
+        if settings.ai_api_key:
+            warmup = asyncio.create_task(warm_up(deps), name="ai-warm-up")
 
         async def step() -> float:
             nonlocal last_stale_check, last_activity, warmup
@@ -180,7 +179,13 @@ async def ai_agent_worker_loop(
                 await asyncio.wait(list(running), timeout=poll, return_when=asyncio.FIRST_COMPLETED)
                 return 0
             idle = settings.ai_warmup_idle_seconds
-            if idle and not running and warmup.done() and loop.time() - last_activity > idle:
+            if (
+                idle
+                and not running
+                and warmup is not None
+                and warmup.done()
+                and loop.time() - last_activity > idle
+            ):
                 warmup = asyncio.create_task(warm_up(deps), name="ai-warm-up")
                 last_activity = loop.time()
             await _wait_for_work(deps, poll)
@@ -189,8 +194,9 @@ async def ai_agent_worker_loop(
         try:
             await _forever("ai_agent", stop, step)
         finally:
-            warmup.cancel()
-            await asyncio.gather(warmup, return_exceptions=True)
+            if warmup is not None:
+                warmup.cancel()
+                await asyncio.gather(warmup, return_exceptions=True)
             interrupted = await _drain(running, settings.ai_worker_drain_seconds)
             if interrupted:
                 await _fail_interrupted(sessionmaker, interrupted)

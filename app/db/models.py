@@ -743,6 +743,7 @@ class AIRun(UUIDPk, CreatedAt, Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     model: Mapped[str] = mapped_column(String(128))
+    custom_provider_updated_at: Mapped[datetime | None]
     status: Mapped[AIRunStatus] = mapped_column(
         str_enum(AIRunStatus, "ai_run_status"), default=AIRunStatus.queued
     )
@@ -1010,6 +1011,8 @@ class AIProviderSettings(UUIDPk, Timestamps, Base):
     api_key_encrypted: Mapped[str | None] = mapped_column(Text)
     api_key_hint: Mapped[str | None] = mapped_column(String(16))
     is_custom_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_agent_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    models: Mapped[list[Any] | None] = mapped_column(JSONB)
     verified_at: Mapped[datetime | None]
     updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
 

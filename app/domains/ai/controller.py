@@ -32,7 +32,6 @@ from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIR
 from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
 from app.domains.ai import rollback, service
-from app.domains.ai.catalog import get_catalog
 from app.domains.ai.runtime import publish_messages, publish_run
 from app.domains.ai.schemas import (
     ActionResponse,
@@ -62,6 +61,7 @@ from app.domains.ai.schemas import (
 )
 from app.domains.ai.stream import TERMINAL_EVENTS, get_event_bus, notify_queued_safely
 from app.domains.ai.tools import ApiGateway, Principal
+from app.domains.assistant.providers import agent_provider
 
 TERMINAL_STATUSES = {AIRunStatus.completed, AIRunStatus.failed, AIRunStatus.cancelled}
 STREAM_MAX_SECONDS = 30 * 60
@@ -238,7 +238,7 @@ class AIController(Controller):
     @get("/models")
     async def models(self, db_session: AsyncSession, current_user: CurrentUser) -> ModelsResponse:
         """Available models, supported attachments and composer defaults."""
-        catalog = get_catalog()
+        catalog = (await agent_provider(db_session, current_user.organization_id)).catalog
         settings = get_settings()
         return ModelsResponse(
             default_model=catalog.default_model,
@@ -256,6 +256,7 @@ class AIController(Controller):
                     name=m.display_name,
                     supports_images=m.supports_images,
                     supports_documents=m.supports_documents,
+                    supports_tools=m.supports_tools,
                     document_mode=m.document_mode,
                     streaming=m.stream,
                     is_default=m.id == catalog.default_model,
@@ -328,7 +329,8 @@ class AIController(Controller):
         if data.title is not None:
             c.title = data.title.strip()
         if data.model is not None:
-            c.model = get_catalog().get(data.model).id
+            provider = await agent_provider(db_session, current_user.organization_id)
+            c.model = provider.catalog.get(data.model).id
         if data.permission_mode is not None:
             service.set_permission_mode(db_session, current_user, c, data.permission_mode)
         await db_session.flush()

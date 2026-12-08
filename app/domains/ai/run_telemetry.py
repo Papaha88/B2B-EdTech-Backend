@@ -53,7 +53,7 @@ async def record_segment(
                 action_type="agent",
                 conversation_id=run.conversation_id,
                 run_id=run.id,
-                provider_type="default",
+                provider_type="custom" if run.custom_provider_updated_at is not None else "default",
                 model=trace.calls[0].model if trace.calls else run.model,
                 status=status,
                 error_kind=error_kind,

@@ -17,6 +17,7 @@ class ModelResponse(Schema):
     name: str
     supports_images: bool
     supports_documents: bool
+    supports_tools: bool
     document_mode: str
     streaming: bool
     is_default: bool

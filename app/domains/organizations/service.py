@@ -24,7 +24,7 @@ DEFAULT_PLANS = (
         "price_monthly_rub": 0,
         "ai_requests_per_day": 10,
         "ai_quota_per_employee": False,
-        "ai_custom_provider": False,
+        "ai_custom_provider": True,
     },
     {
         "code": "starter",

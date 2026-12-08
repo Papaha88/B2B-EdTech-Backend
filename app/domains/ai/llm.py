@@ -87,6 +87,7 @@ class OpenAICompatibleClient:
         max_retries: int = 2,
         first_token_timeout: float | None = None,
         idle_timeout: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._first_token_timeout = first_token_timeout
         self._request_timeout = settings.ai_request_timeout_seconds
@@ -97,9 +98,15 @@ class OpenAICompatibleClient:
             timeout=settings.ai_request_timeout_seconds,
             max_retries=max_retries,
             http_client=httpx.AsyncClient(
-                follow_redirects=follow_redirects, timeout=settings.ai_request_timeout_seconds
+                follow_redirects=follow_redirects,
+                timeout=settings.ai_request_timeout_seconds,
+                transport=transport,
+                trust_env=transport is None,
             ),
         )
+
+    async def aclose(self) -> None:
+        await self._client.close()
 
     @staticmethod
     def _kwargs(model: ModelSpec) -> dict[str, Any]:

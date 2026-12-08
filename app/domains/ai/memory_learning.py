@@ -171,6 +171,7 @@ def supported(learned: Learned, people: int, minimum: int) -> Learned:
 def _pending(settings: Settings) -> list[ColumnElement[bool]]:
     return [
         AIRun.status == AIRunStatus.completed,
+        AIRun.custom_provider_updated_at.is_(None),
         AIRun.memory_analyzed_at.is_(None),
         AIRun.finished_at < utcnow() - timedelta(seconds=settings.ai_memory_idle_seconds),
     ]
@@ -208,6 +209,7 @@ async def _shared_batch(session: AsyncSession, settings: Settings) -> Batch | No
         .where(
             AIRun.kb_space_id == KBSpace.id,
             AIRun.status == AIRunStatus.completed,
+            AIRun.custom_provider_updated_at.is_(None),
             AIRun.finished_at >= since,
         )
         .correlate(KBSpace)
@@ -243,6 +245,7 @@ async def _shared_batch(session: AsyncSession, settings: Settings) -> Batch | No
                 .where(
                     AIRun.kb_space_id == space_id,
                     AIRun.status == AIRunStatus.completed,
+                    AIRun.custom_provider_updated_at.is_(None),
                     AIRun.finished_at >= since,
                 )
                 .order_by(AIRun.finished_at.desc())

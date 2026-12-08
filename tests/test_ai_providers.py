@@ -185,13 +185,13 @@ async def test_custom_provider_is_locked_on_lower_plans(
     _, eh = await org.employee("worker@example.com")
     state = (await client.get(SETTINGS_URL, headers=org.h)).json()
     assert (
-        state["custom_allowed"] is False
+        state["custom_allowed"] is True
         and state["provider_type"] == "default"
         and state["plan_code"] == "free"
     )
     assert state["quota"] == {"remaining_today": 10, "limit_today": 10}
 
-    for plan in ("free", "starter", "team"):
+    for plan in ("starter", "team"):
         await set_plan(org, plan)
         denied = await client.put(SETTINGS_URL, json=provider_body(), headers=org.h)
         assert denied.status_code == 403 and denied.json()["code"] == "PLAN_UPGRADE_REQUIRED", plan

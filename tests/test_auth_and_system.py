@@ -28,7 +28,7 @@ async def test_health_version_plans(client: AsyncTestClient[Any]) -> None:
         p["code"]: (p["ai_requests_per_day"], p["ai_quota_scope"], p["ai_custom_provider"]) for p in plans
     }
     assert limits == {
-        "free": (10, "company", False),
+        "free": (10, "company", True),
         "starter": (30, "employee", False),
         "team": (100, "employee", False),
         "business": (300, "employee", True),

@@ -17,6 +17,7 @@ class ModelSpec(msgspec.Struct, kw_only=True, frozen=True):
     name: str = ""
     supports_images: bool = False
     supports_documents: bool = False
+    supports_tools: bool = True
     document_mode: Literal["text", "native"] = "text"
     temperature: float | None = None
     max_output_tokens: int | None = None
