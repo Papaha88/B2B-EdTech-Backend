@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import pytest
 from litestar.testing import AsyncTestClient
 
 from app.domains.transcription import meeting_notes
@@ -12,7 +13,10 @@ from app.main import create_app
 from tests.conftest import register
 
 
-async def test_project_recording_creates_one_page_in_the_selected_space(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("project_space", [True, False], ids=["project", "standalone"])
+async def test_recording_creates_one_page_in_the_selected_space(
+    monkeypatch, tmp_path: Path, project_space: bool
+) -> None:
     monkeypatch.setenv("TRANSCRIPTION_PYTHON", sys.executable)
     monkeypatch.setenv("TRANSCRIPTION_MEETING_SPOOL_DIR", str(tmp_path))
     uploaded: list[bytes] = []
@@ -34,13 +38,19 @@ async def test_project_recording_creates_one_page_in_the_selected_space(monkeypa
     async with AsyncTestClient(app=create_app()) as client:
         org = await register(client)
         reader, reader_headers = await org.employee("project-recording-reader@example.com")
-        project = await client.post("/api/v1/projects", headers=org.h, json={"name": "Проект записи"})
-        assert project.status_code == 201, project.text
-        project_id, space_id = project.json()["id"], project.json()["knowledge_space_id"]
-        added = await client.put(
-            f"/api/v1/projects/{project_id}/members/{reader['id']}", headers=org.h, json={}
-        )
-        assert added.status_code == 200, added.text
+        project_id = None
+        if project_space:
+            project = await client.post("/api/v1/projects", headers=org.h, json={"name": "Проект записи"})
+            assert project.status_code == 201, project.text
+            project_id, space_id = project.json()["id"], project.json()["knowledge_space_id"]
+            added = await client.put(
+                f"/api/v1/projects/{project_id}/members/{reader['id']}", headers=org.h, json={}
+            )
+            assert added.status_code == 200, added.text
+        else:
+            created = await client.post("/api/v1/kb/spaces", headers=org.h, json={"name": "База компании"})
+            assert created.status_code == 201, created.text
+            space_id = created.json()["id"]
         base = f"/api/v1/kb/spaces/{space_id}"
         path = f"{base}/transcription"
         space = await client.get(base, headers=org.h)

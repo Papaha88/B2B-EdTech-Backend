@@ -1,4 +1,4 @@
-"""Transcribe an uploaded recording and publish notes in the selected project's knowledge base."""
+"""Transcribe an uploaded recording and publish notes in the selected knowledge base."""
 
 import uuid
 from pathlib import Path
@@ -11,11 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.auth import load_current_user
-from app.core.errors import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError
+from app.core.errors import AppError, ConflictError, ForbiddenError, ValidationError
 from app.core.permissions import CurrentUser
 from app.core.schemas import Schema
 from app.db.base import utcnow
-from app.db.models import KBSpace, Project, ProjectRecording
+from app.db.models import KBSpace, ProjectRecording
 from app.db.session import get_sessionmaker
 from app.domains.assistant import service as assistant
 from app.domains.assistant.controller import get_assistant_llm
@@ -40,19 +40,6 @@ class ProjectRecordingOut(Schema):
     filename: str | None = None
     document_id: uuid.UUID | None = None
     error_code: str | None = None
-
-
-async def project_space(session: AsyncSession, user: CurrentUser, space_id: uuid.UUID) -> KBSpace:
-    space, _ = await access.get_space(session, user, space_id, Level.edit)
-    if space.project_id is None or not await session.scalar(
-        select(Project.id).where(
-            Project.id == space.project_id,
-            Project.organization_id == user.organization_id,
-            Project.archived_at.is_(None),
-        )
-    ):
-        raise NotFoundError("Active project knowledge base not found")
-    return space
 
 
 def build_project_recording_controller(transcription: TranscriptionService | None) -> type[Controller]:
@@ -82,11 +69,11 @@ def build_project_recording_controller(transcription: TranscriptionService | Non
         path = "/kb/spaces/{space_id:uuid}/transcription"
         tags = ["Knowledge base"]
 
-        @get()
+        @get(summary="Get the status of your recording")
         async def status(
             self, db_session: AsyncSession, current_user: CurrentUser, space_id: uuid.UUID
         ) -> Response[ProjectRecordingOut]:
-            await project_space(db_session, current_user, space_id)
+            await access.get_space(db_session, current_user, space_id, Level.edit)
             job = await db_session.scalar(
                 select(ProjectRecording).where(
                     ProjectRecording.space_id == space_id, ProjectRecording.user_id == current_user.id
@@ -94,11 +81,15 @@ def build_project_recording_controller(transcription: TranscriptionService | Non
             )
             return Response(view(job), headers=NO_STORE)
 
-        @post(status_code=202, request_max_body_size=(size + 1) * MIB if size else MIB)
+        @post(
+            status_code=202,
+            request_max_body_size=(size + 1) * MIB if size else MIB,
+            summary="Upload a recording to an editable knowledge base",
+        )
         async def upload(
             self, db_session: AsyncSession, current_user: CurrentUser, space_id: uuid.UUID, request: Request
         ) -> Response[ProjectRecordingOut]:
-            await project_space(db_session, current_user, space_id)
+            await access.get_space(db_session, current_user, space_id, Level.edit)
             if not available() or transcription is None or root is None:
                 raise AppError("Transcription is unavailable", code="ML_UNAVAILABLE", status_code=503)
             form = await request.form()
@@ -197,7 +188,7 @@ async def project_notes(ctx: ChatContext) -> Reply:
     if inputs is None:
         raise ForbiddenError("This scenario requires a queued recording")
     job, token, transcript = inputs
-    space = await project_space(ctx.session, ctx.user, job.space_id)
+    space, _ = await access.get_space(ctx.session, ctx.user, job.space_id, Level.edit)
     text = await summarize_recording(
         ctx, f"База знаний: {space.name}\nФайл: {job.filename}\n<transcript>\n{transcript}\n</transcript>"
     )
@@ -218,7 +209,7 @@ async def project_notes(ctx: ChatContext) -> Reply:
     if user is None:
         raise ForbiddenError("The uploader no longer has access")
     access.forget(ctx.session)
-    space = await project_space(ctx.session, user, locked.space_id)
+    space, _ = await access.get_space(ctx.session, user, locked.space_id, Level.edit)
     document = await documents.create(
         ctx.session,
         user,
@@ -233,10 +224,10 @@ async def project_notes(ctx: ChatContext) -> Reply:
     locked.lease_until = None
     locked.lease_token = None
     return Reply(
-        text="Конспект сохранён в базе знаний проекта.",
+        text="Конспект сохранён в базе знаний.",
         origin="generated",
         suggestion={"document_id": str(document.id), "space_id": str(space.id)},
     )
 
 
-assistant.register_scenario(ACTION, project_notes, label="Конспект записи проекта", guarded=False)
+assistant.register_scenario(ACTION, project_notes, label="Конспект записи", guarded=False)
