@@ -1,11 +1,11 @@
-"""Store dependencies and acceptance criteria on project tasks (0032)."""
+"""Store dependencies and acceptance criteria on project tasks (0033)."""
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = "0032"
-down_revision = "0031"
+revision = "0033"
+down_revision = "0032"
 branch_labels = None
 depends_on = None
 
