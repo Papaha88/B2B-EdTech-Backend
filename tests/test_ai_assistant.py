@@ -125,7 +125,7 @@ async def test_qa_respects_assignments_tenants_and_hides_answer_keys(
             "block_id": None,
         }
     ]
-    assert body["quota"] == {"remaining_today": 9, "limit_today": 10} and body["action_type"] == "qa"
+    assert body["quota"] is None and body["action_type"] == "qa"
     prompt = llm.last_prompt
     assert "каска обязательна" in prompt and "Что надеть на складе?" in prompt
     assert "Секретный регламент" not in prompt  # unassigned lesson of the same company

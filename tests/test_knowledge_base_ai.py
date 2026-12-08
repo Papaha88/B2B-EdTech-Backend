@@ -126,7 +126,7 @@ async def test_ai_proposes_block_edits_for_approval(client: AsyncTestClient[Any]
     assert (
         "<!-- block:b1 -->" in llm.calls[0][-1]["content"] and "Правки не прошли проверку" in llm.last_prompt
     )
-    assert body["quota"] == {"remaining_today": 9, "limit_today": 10}
+    assert body["quota"] is None
 
     # nothing changed in the page; the admin (manage level, fallback approver) is notified
     content = (await client.get(f"{API}/kb/documents/{doc['id']}", headers=org.h)).json()

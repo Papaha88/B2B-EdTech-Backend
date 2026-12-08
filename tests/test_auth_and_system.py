@@ -24,15 +24,13 @@ async def test_health_version_plans(client: AsyncTestClient[Any]) -> None:
     assert v["api_version"] == "v1" and v["min_client_version"] is None
     plans = (await client.get("/api/v1/plans")).json()
     assert [p["code"] for p in plans] == ["free", "starter", "team", "business", "enterprise"]
-    limits = {
-        p["code"]: (p["ai_requests_per_day"], p["ai_quota_scope"], p["ai_custom_provider"]) for p in plans
-    }
-    assert limits == {
-        "free": (10, "company", False),
-        "starter": (30, "employee", False),
-        "team": (100, "employee", False),
-        "business": (300, "employee", True),
-        "enterprise": (300, "employee", True),
+    assert [p["ai_requests_per_day"] for p in plans] == [None] * 5
+    assert {p["code"]: p["ai_custom_provider"] for p in plans} == {
+        "free": False,
+        "starter": False,
+        "team": False,
+        "business": True,
+        "enterprise": True,
     }
     assert [p["price_monthly_rub"] for p in plans] == [0, 2990, 9990, 24990, None]
 

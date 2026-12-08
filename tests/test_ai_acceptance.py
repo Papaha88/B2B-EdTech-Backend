@@ -281,7 +281,7 @@ async def test_widget_capabilities_follow_role_and_page(client: AsyncTestClient[
     ).json()
     assert ids(player) == ["summary", "explain_simply", "quiz_me"] and player["role"] == "employee"
     assert player["context"]["kind"] == "lesson" and player["context"]["title"] == "Охрана труда"
-    assert player["quota"] == {"remaining_today": 10, "limit_today": 10} and player["streaming"] is False
+    assert player["quota"] is None and player["streaming"] is False
     assert player["reply_format"] == "plain_text" and player["limits"]["message_max_chars"] == 2000
 
     # a lesson the employee may not see: no title leaks, lesson actions are not offered

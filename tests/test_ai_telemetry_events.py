@@ -7,10 +7,9 @@ from collections.abc import Awaitable, Callable
 import pytest
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
-from sqlalchemy import update
 
 from app.config import get_settings
-from app.db.models import AIUsageDaily, OutboxEvent
+from app.db.models import OutboxEvent
 from app.db.session import get_sessionmaker
 from app.domains.ai.catalog import ModelSpec
 from app.domains.ai.llm import Delta, LLMError, LLMResult
@@ -244,24 +243,6 @@ async def test_custom_provider_auth_failure_is_recorded(
     assert (payload["provider_type"], payload["model"]) == ("custom", "acme-gpt")
     assert (payload["status"], payload["error_kind"]) == ("error", "provider_auth")
     assert payload["llm_calls"] == 1 and payload["calls"][0]["status"] == "error"
-
-
-async def test_quota_rejection_is_recorded(client: AsyncTestClient[Litestar], app: Litestar) -> None:
-    org = await register(client)
-    _, eh = await org.employee("worker@example.com")
-    llm = use_timed(app, PLAIN)
-    assert (await ask(client, eh, message="Первый")).status_code == 200
-    async with get_sessionmaker()() as session:
-        await session.execute(
-            update(AIUsageDaily).where(AIUsageDaily.organization_id == uuid.UUID(org.id)).values(requests=10)
-        )
-        await session.commit()
-
-    over = await ask(client, eh, message="Ещё")
-    assert over.status_code == 429 and over.json()["reason"] == "quota_exceeded"
-    payload = assert_shape(await single_new(1), org, await user_id(client, eh))
-    assert (payload["status"], payload["error_kind"]) == ("error", "quota_exceeded")
-    assert payload["llm_calls"] == 0 and payload["calls"] == [] and len(llm.models) == 1
 
 
 async def test_guard_refusals_are_recorded(client: AsyncTestClient[Litestar], app: Litestar) -> None:

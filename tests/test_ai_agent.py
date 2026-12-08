@@ -492,11 +492,10 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     foreign = await other.department("Secret")
     emp, eh = await org.employee("plain@example.com")
     assert (await client.get("/api/v1/ai/models", headers=eh)).status_code == 200
-    before = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
+    assert (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"] is None
     mine = await start_conversation(client, eh, permission_mode="auto")
     assert (await send(client, eh, mine["id"], "Создай отдел Hack")).status_code == 202
-    after = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
-    assert after == before - 1  # an employee's agent request is charged to the tariff quota
+    assert (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"] is None
     llm = ScriptedLLM(tools(api("POST", "/departments", body={"name": "Hack"})), say("Нет прав"))
     await run_agent(app, llm)
     assert "employee" in llm.requests[0]["messages"][0]["content"]
@@ -755,3 +754,36 @@ async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
 
     assert (await client.delete(f"/api/v1/ai/conversations/{conv['id']}", headers=org.h)).status_code == 204
     assert (await client.get(attachments["rules.docx"]["url"], headers=org.h)).status_code == 404
+
+
+@pytest.mark.parametrize("length", [20_001, 25_000, 100_000])
+async def test_prompt_longer_than_20k_chars_is_accepted(
+    client: AsyncTestClient[Any], app: Any, length: int
+) -> None:
+    org = await register(client)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
+    prompt = ("Составь план обучения. " * (length // 22 + 1))[:length]
+    posted = await send(client, org.h, conv["id"], prompt)
+    assert posted.status_code == 202, posted.text[:500]
+    assert posted.json()["message"]["content"] == prompt
+    llm = ScriptedLLM(say("Готово"))
+    assert len(await run_agent(app, llm)) == 1
+
+
+async def test_empty_prompt_without_files_is_still_rejected(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
+    for empty in ("", "   "):
+        rejected = await send(client, org.h, conv["id"], empty)
+        assert rejected.status_code == 422, rejected.text
+
+
+async def test_prompt_longer_than_20k_chars_is_accepted_with_files(client: AsyncTestClient[Any]) -> None:
+    org = await register(client)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
+    prompt = ("Составь план обучения. " * 1200)[:25_000]
+    posted = await send(
+        client, org.h, conv["id"], prompt, files=[("files", ("notes.txt", b"short notes", "text/plain"))]
+    )
+    assert posted.status_code == 202, posted.text[:500]
+    assert posted.json()["message"]["content"] == prompt
