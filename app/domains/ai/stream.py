@@ -19,6 +19,7 @@ logger = logging.getLogger("app.ai.stream")
 TERMINAL_EVENTS = frozenset({"run_completed", "run_failed", "run_cancelled"})
 STREAM_TTL_SECONDS = 24 * 3600
 STREAM_MAXLEN = 20_000
+QUEUE_CHANNEL = "edtech:ai:runs:queued"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,14 @@ class RunEventBus(Protocol):
         """Events after `after` (None = from the beginning); waits up to `block_ms` when there are none."""
         ...
 
+    async def notify_queued(self) -> None:
+        """Wake AI workers: a run was queued (new request, confirmation or answer)."""
+        ...
+
+    async def wait_queued(self, max_wait: float) -> bool:
+        """Wait up to `max_wait` seconds for a `notify_queued` signal; True when one arrived."""
+        ...
+
 
 class MemoryEventBus:
     """Single-process bus (tests, local runs without Redis)."""
@@ -47,6 +56,24 @@ class MemoryEventBus:
         self._events: OrderedDict[uuid.UUID, list[StreamEvent]] = OrderedDict()
         self._max_runs = max_runs
         self._changed: asyncio.Event | None = None
+        self._queued: asyncio.Event | None = None
+
+    def _queued_signal(self) -> asyncio.Event:
+        if self._queued is None:
+            self._queued = asyncio.Event()
+        return self._queued
+
+    async def notify_queued(self) -> None:
+        self._queued_signal().set()
+
+    async def wait_queued(self, max_wait: float) -> bool:
+        signal = self._queued_signal()
+        try:
+            await asyncio.wait_for(signal.wait(), timeout=max_wait)
+        except TimeoutError:
+            return False
+        signal.clear()
+        return True
 
     def _signal(self) -> asyncio.Event:
         if self._changed is None:
@@ -92,22 +119,66 @@ class RedisEventBus:
         import redis.asyncio as redis
 
         self._redis = redis.from_url(url, decode_responses=True)
+        self._queue_pubsub: redis.client.PubSub | None = None
 
     @staticmethod
-    def _key(run_id: uuid.UUID) -> str:
+    def key(run_id: uuid.UUID | str) -> str:
         return f"edtech:ai:run:{run_id}:events"
 
-    async def publish(self, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> str:
-        key = self._key(run_id)
-        event_id = await self._redis.xadd(
-            key, {"event": event, "data": _dumps(data)}, maxlen=STREAM_MAXLEN, approximate=True
+    @classmethod
+    def _erased_key(cls, run_id: uuid.UUID | str) -> str:
+        return f"{cls.key(run_id)}:erased"
+
+    async def erase(self, run_id: uuid.UUID | str) -> None:
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.set(self._erased_key(run_id), "1", ex=STREAM_TTL_SECONDS)
+            pipe.delete(self.key(run_id))
+            await pipe.execute()
+
+    async def close(self) -> None:
+        if self._queue_pubsub is not None:
+            await self._queue_pubsub.aclose()
+        await self._redis.aclose()
+
+    async def notify_queued(self) -> None:
+        await self._redis.publish(QUEUE_CHANNEL, "1")
+
+    async def wait_queued(self, max_wait: float) -> bool:
+        if self._queue_pubsub is None:
+            pubsub = self._redis.pubsub(ignore_subscribe_messages=True)
+            await pubsub.subscribe(QUEUE_CHANNEL)
+            self._queue_pubsub = pubsub
+        try:
+            message = await self._queue_pubsub.get_message(ignore_subscribe_messages=True, timeout=max_wait)
+        except Exception:
+            pubsub, self._queue_pubsub = self._queue_pubsub, None
+            await pubsub.aclose()
+            raise
+        return message is not None
+
+    async def publish(self, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> str | None:
+        # Keep the check and write atomic with erase(), including for a running agent.
+        event_id = await self._redis.eval(
+            """
+            if redis.call('EXISTS', KEYS[2]) == 1 then return nil end
+            local id = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], '*',
+                                  'event', ARGV[2], 'data', ARGV[3])
+            redis.call('EXPIRE', KEYS[1], ARGV[4])
+            return id
+            """,
+            2,
+            self.key(run_id),
+            self._erased_key(run_id),
+            STREAM_MAXLEN,
+            event,
+            _dumps(data),
+            STREAM_TTL_SECONDS,
         )
-        await self._redis.expire(key, STREAM_TTL_SECONDS)
-        return str(event_id)
+        return str(event_id) if event_id is not None else None
 
     async def read(self, run_id: uuid.UUID, after: str | None, block_ms: int | None) -> list[StreamEvent]:
         response = await self._redis.xread(
-            {self._key(run_id): after or "0-0"}, count=500, block=block_ms or None
+            {self.key(run_id): after or "0-0"}, count=500, block=block_ms or None
         )
         events: list[StreamEvent] = []
         for _key, entries in response or []:
@@ -130,6 +201,14 @@ def get_event_bus() -> RunEventBus:
         _bus = RedisEventBus(url) if url else MemoryEventBus()
         _bus_url = url
     return _bus
+
+
+async def notify_queued_safely(bus: RunEventBus) -> None:
+    """A lost wake-up only delays the run until the worker's next poll."""
+    try:
+        await bus.notify_queued()
+    except Exception as exc:
+        logger.warning("failed to wake AI workers: %s", exc)
 
 
 async def publish_safely(bus: RunEventBus, run_id: uuid.UUID, event: str, data: dict[str, Any]) -> None:

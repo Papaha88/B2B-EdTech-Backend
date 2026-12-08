@@ -7,9 +7,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import BASE_PERMISSIONS, CurrentUser
 from app.core.schemas import Page, Schema
-from app.db.base import UserStatus
-from app.db.models import User, Workspace
+from app.db.base import DepartmentStatus, UserStatus
+from app.db.models import Department, Project, ProjectMember, User, Workspace
+from app.domains.departments.memberships import department_ids
 from app.domains.departments.service import name_paths
+
+
+class DepartmentMembershipView(Schema, kw_only=True):
+    id: uuid.UUID
+    name: str
+    path: str
+    head_user_id: uuid.UUID | None
 
 
 class UserResponse(Schema, kw_only=True):
@@ -22,10 +30,42 @@ class UserResponse(Schema, kw_only=True):
     role_code: str
     department_id: uuid.UUID | None
     department_path: str | None
+    department_ids: list[uuid.UUID]
+    departments: list[DepartmentMembershipView]
+    project_ids: list[uuid.UUID]
 
 
 async def to_user_responses(session: AsyncSession, users: list[User]) -> list[UserResponse]:
+    ids_by_user = {u.id: await department_ids(session, u) for u in users}
+    all_ids = set().union(*ids_by_user.values()) if ids_by_user else set()
+    departments: dict[uuid.UUID, DepartmentMembershipView] = {}
+    if all_ids:
+        rows = await session.scalars(select(Department).where(Department.id.in_(all_ids)))
+        rows = list(rows)
+        departments = {
+            d.id: DepartmentMembershipView(
+                id=d.id,
+                name=d.name,
+                path=d.path,
+                head_user_id=d.head_user_id,
+            )
+            for d in rows
+        }
     paths = await name_paths(session, {u.department_id for u in users if u.department_id})
+    project_ids: dict[uuid.UUID, list[uuid.UUID]] = {user.id: [] for user in users}
+    if users:
+        rows = await session.execute(
+            select(ProjectMember.user_id, Project.id)
+            .join(Project, Project.id == ProjectMember.project_id)
+            .where(
+                ProjectMember.user_id.in_(project_ids),
+                Project.organization_id == users[0].organization_id,
+                Project.archived_at.is_(None),
+            )
+            .order_by(Project.name, Project.id)
+        )
+        for user_id, project_id in rows:
+            project_ids[user_id].append(project_id)
     return [
         UserResponse(
             id=u.id,
@@ -37,6 +77,9 @@ async def to_user_responses(session: AsyncSession, users: list[User]) -> list[Us
             role_code=u.role_code,
             department_id=u.department_id,
             department_path=paths.get(u.department_id) if u.department_id else None,
+            department_ids=sorted(ids_by_user[u.id], key=str),
+            departments=[departments[i] for i in sorted(ids_by_user[u.id], key=str) if i in departments],
+            project_ids=project_ids[u.id],
         )
         for u in users
     ]
@@ -63,6 +106,7 @@ class MeResponse(UserResponse, kw_only=True):
     roles: list[str]
     permissions: list[str]
     grants: list[AccessGrant]
+    headed_departments: list[DepartmentMembershipView]
 
 
 async def to_me_response(session: AsyncSession, current_user: CurrentUser, user: User) -> MeResponse:
@@ -88,12 +132,30 @@ async def to_me_response(session: AsyncSession, current_user: CurrentUser, user:
         for g in grants
     ]
     access.sort(key=lambda a: (a.role_code, a.department_path or "", a.workspace_name or ""))
+    headed_departments = [
+        DepartmentMembershipView(
+            id=department.id,
+            name=department.name,
+            path=department.path,
+            head_user_id=department.head_user_id,
+        )
+        for department in await session.scalars(
+            select(Department)
+            .where(
+                Department.organization_id == current_user.organization_id,
+                Department.head_user_id == current_user.id,
+                Department.status == DepartmentStatus.active,
+            )
+            .order_by(Department.path, Department.id)
+        )
+    ]
     profile = await to_user_response(session, user)
     return MeResponse(
         **msgspec.structs.asdict(profile),
         roles=sorted(current_user.effective_roles),
         permissions=sorted(BASE_PERMISSIONS.get(user.role_code, frozenset())),
         grants=access,
+        headed_departments=headed_departments,
     )
 
 

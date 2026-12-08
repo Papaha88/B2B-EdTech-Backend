@@ -26,6 +26,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import (
     AIAttachmentKind,
     AIMessageRole,
+    AIPermissionMode,
+    AIPiiScopeType,
     AIRunStatus,
     AssignmentStatus,
     AttemptStatus,
@@ -65,9 +67,21 @@ from app.db.base import (
 
 class Organization(UUIDPk, Timestamps, Base):
     __tablename__ = "organizations"
+    __table_args__ = (
+        CheckConstraint(
+            "max_departments_per_employee IS NULL OR max_departments_per_employee > 0",
+            name="max_departments_per_employee_positive",
+        ),
+        CheckConstraint(
+            "max_projects_per_employee IS NULL OR max_projects_per_employee > 0",
+            name="max_projects_per_employee_positive",
+        ),
+    )
 
     name: Mapped[str] = mapped_column(String(255))
     slug: Mapped[str] = mapped_column(String(64), unique=True)
+    max_departments_per_employee: Mapped[int | None] = mapped_column(Integer)
+    max_projects_per_employee: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[OrganizationStatus] = mapped_column(
         str_enum(OrganizationStatus, "organization_status"), default=OrganizationStatus.active
     )
@@ -107,7 +121,6 @@ class WorkspaceInvitation(UUIDPk, CreatedAt, Base):
         ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
     )
     email: Mapped[str] = mapped_column(String(320))
-    registration_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     organization_slug: Mapped[str | None] = mapped_column(String(64))
     can_read: Mapped[bool] = mapped_column(Boolean, default=True)
     can_write: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -185,6 +198,8 @@ class Department(UUIDPk, Timestamps, Base):
         ForeignKey("departments.id", ondelete="RESTRICT"), index=True
     )
     name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    head_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     path: Mapped[str] = mapped_column(Text)
     depth: Mapped[int] = mapped_column(Integer)
     status: Mapped[DepartmentStatus] = mapped_column(
@@ -194,7 +209,7 @@ class Department(UUIDPk, Timestamps, Base):
 
 class User(UUIDPk, Timestamps, Base):
     __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("organization_id", "email"),)
+    __table_args__ = (UniqueConstraint("email"),)
 
     organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
     email: Mapped[str] = mapped_column(String(320))
@@ -222,6 +237,30 @@ class User(UUIDPk, Timestamps, Base):
     @property
     def full_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()
+
+
+class AccountErasure(UUIDPk, CreatedAt, Base):
+    __tablename__ = "account_erasures"
+    __table_args__ = (
+        Index("ix_account_erasures_pending", "created_at", postgresql_where=text("completed_at IS NULL")),
+    )
+
+    attachment_keys: Mapped[list[str]]
+    run_ids: Mapped[list[str]]
+    completed_at: Mapped[datetime | None]
+
+
+class DepartmentMembership(UUIDPk, CreatedAt, Base):
+    __tablename__ = "department_memberships"
+    __table_args__ = (
+        UniqueConstraint("user_id", "department_id"),
+        Index("ix_department_memberships_org_user", "organization_id", "user_id"),
+        Index("ix_department_memberships_org_department", "organization_id", "department_id"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    department_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("departments.id", ondelete="CASCADE"))
 
 
 class UserRoleAssignment(UUIDPk, CreatedAt, Base):
@@ -254,32 +293,13 @@ class OnboardingToken(UUIDPk, CreatedAt, Base):
 
 class EmailVerificationChallenge(UUIDPk, CreatedAt, Base):
     __tablename__ = "email_verification_challenges"
-    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    registration_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("pending_registrations.id", ondelete="CASCADE"), index=True
-    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     code_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime]
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     used_at: Mapped[datetime | None]
 
-    user: Mapped[User | None] = relationship()
-
-
-class PendingRegistration(UUIDPk, CreatedAt, Base):
-    __tablename__ = "pending_registrations"
-    __table_args__ = (
-        Index("ix_pending_registrations_email_created", "email", "created_at"),
-        UniqueConstraint("registration_key", name="uq_pending_registrations_registration_key"),
-    )
-
-    organization_name: Mapped[str] = mapped_column(String(255))
-    email: Mapped[str] = mapped_column(String(320))
-    registration_key: Mapped[str] = mapped_column(String(64), index=True)
-    password_hash: Mapped[str] = mapped_column(String(255))
-    first_name: Mapped[str] = mapped_column(String(128))
-    last_name: Mapped[str] = mapped_column(String(128))
-    expires_at: Mapped[datetime]
+    user: Mapped[User] = relationship()
 
 
 class CsvImportJob(UUIDPk, Timestamps, Base):
@@ -407,6 +427,73 @@ class Asset(UUIDPk, CreatedAt, Base):
 
 
 # --------------------------------------------------------------------------- learning
+
+
+class Project(UUIDPk, Timestamps, Base):
+    __tablename__ = "projects"
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    manager_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    archived_at: Mapped[datetime | None]
+
+
+class ProjectMember(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_members"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id"),
+        CheckConstraint("access_level IN ('reader', 'editor', 'responsible')", name="access_level"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    access_level: Mapped[str] = mapped_column(String(16), default="reader")
+
+
+class ProjectTask(UUIDPk, Timestamps, Base):
+    __tablename__ = "project_tasks"
+    __table_args__ = (
+        CheckConstraint("status IN ('backlog', 'ready', 'in_progress', 'in_review', 'done')", name="status"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    acceptance_criteria: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    status: Mapped[str] = mapped_column(String(16), default="backlog")
+    due_at: Mapped[datetime | None]
+
+
+class ProjectTaskAssignee(UUIDPk, Base):
+    __tablename__ = "project_task_assignees"
+    __table_args__ = (UniqueConstraint("task_id", "user_id"),)
+
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+
+
+class ProjectTaskDependency(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_task_dependencies"
+    __table_args__ = (
+        UniqueConstraint("task_id", "depends_on_task_id"),
+        CheckConstraint("task_id <> depends_on_task_id", name="not_self"),
+    )
+
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True)
+    depends_on_task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("project_tasks.id", ondelete="CASCADE"), index=True
+    )
+
+
+class ProjectLearning(UUIDPk, CreatedAt, Base):
+    __tablename__ = "project_learning"
+    __table_args__ = (UniqueConstraint("project_id", "assignment_id"),)
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    assignment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assignments.id", ondelete="CASCADE"))
 
 
 class Assignment(UUIDPk, Timestamps, Base):
@@ -624,6 +711,11 @@ class AIConversation(UUIDPk, Timestamps, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(String(255))
     model: Mapped[str] = mapped_column(String(128))
+    permission_mode: Mapped[AIPermissionMode] = mapped_column(
+        str_enum(AIPermissionMode, "ai_permission_mode"),
+        default=AIPermissionMode.default,
+        server_default=AIPermissionMode.default.value,
+    )
 
 
 class AIRun(UUIDPk, CreatedAt, Base):
@@ -648,11 +740,13 @@ class AIRun(UUIDPk, CreatedAt, Base):
         str_enum(AIRunStatus, "ai_run_status"), default=AIRunStatus.queued
     )
     pending_action: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    page_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     steps: Mapped[int] = mapped_column(Integer, default=0)
     tool_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(Text)
+    queued_at: Mapped[datetime | None] = mapped_column(default=utcnow)
     started_at: Mapped[datetime | None]
     heartbeat_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
@@ -924,6 +1018,25 @@ class AIUsageDaily(UUIDPk, Timestamps, Base):
     requests: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class AIPiiMap(UUIDPk, Timestamps, Base):
+    """Encrypted label <-> value map of one AI dialog: the provider sees labels, users see values.
+
+    A cache of consistent numbering, not the source of truth (messages keep real values): a lost, expired
+    or undecryptable map only starts a new numbering.
+    """
+
+    __tablename__ = "ai_pii_maps"
+    __table_args__ = (UniqueConstraint("scope_type", "scope_id"),)
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    scope_type: Mapped[AIPiiScopeType] = mapped_column(str_enum(AIPiiScopeType, "ai_pii_scope_type"))
+    scope_id: Mapped[uuid.UUID]
+    mapping_enc: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
 class AIChatLog(UUIDPk, CreatedAt, Base):
     """One answered assistant request: texts, origin, provider, tokens, latency and the user's rating."""
 
@@ -1052,6 +1165,27 @@ class CalendarEvent(UUIDPk, Timestamps, Base):
     conference_state: Mapped[str | None] = mapped_column(String(16))
     # the createRequest id: stays the same for one request, so a repeated write gets the same conference
     conference_request_id: Mapped[str | None] = mapped_column(String(64))
+
+
+class MeetingTranscript(UUIDPk, CreatedAt, Base):
+    __tablename__ = "meeting_transcripts"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued', 'processing', 'ready', 'failed')", name="valid_status"),
+        Index(
+            "ix_meeting_transcripts_pending",
+            "created_at",
+            postgresql_where=text("status IN ('queued', 'processing')"),
+        ),
+    )
+
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("calendar_events.id", ondelete="CASCADE"), unique=True
+    )
+    status: Mapped[str] = mapped_column(String(16))
+    lease_token: Mapped[uuid.UUID | None]
+    lease_until: Mapped[datetime | None]
+    transcript: Mapped[str | None] = mapped_column(Text)
+    error_code: Mapped[str | None] = mapped_column(String(64))
 
 
 class CalendarEventAttendee(UUIDPk, Timestamps, Base):
@@ -1201,6 +1335,14 @@ class KBSpace(UUIDPk, Timestamps, Base):
     """A knowledge base: company-wide or of a project/team. Holds a tree of documents."""
 
     __tablename__ = "kb_spaces"
+
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="SET NULL"), unique=True
+    )
+
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("departments.id", ondelete="SET NULL"), unique=True
+    )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("organizations.id", ondelete="CASCADE"), index=True
@@ -1404,3 +1546,6 @@ class KBChangeProposal(UUIDPk, Timestamps, Base):
     applied_version_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("kb_document_versions.id", ondelete="SET NULL")
     )
+
+
+from app.domains.access.models import CustomRole, CustomRoleBinding  # noqa: E402, F401

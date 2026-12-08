@@ -49,6 +49,7 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "lesson.deleted",
         "lesson.published",
         "lesson.image_uploaded",
+        "lesson.video_uploaded",
         "lesson.block_order_changed",
         "lesson.review_submitted",
         "lesson.document_added",
@@ -75,6 +76,8 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "ai.chat_message",
         "ai.escalation_created",
         "ai.feedback_submitted",
+        "ai.request_finished",
+        "ai.pii_masking_blocked",
         "ai_provider.updated",
         # knowledge base
         "kb.space.created",

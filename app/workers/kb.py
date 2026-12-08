@@ -31,3 +31,17 @@ async def ai_log_cleanup_loop(
         return 3600
 
     await _forever("ai_log_cleanup", stop, step)
+
+
+async def ai_pii_map_cleanup_loop(
+    sessionmaker: async_sessionmaker[AsyncSession], settings: Settings, stop: asyncio.Event
+) -> None:
+    """Hourly: delete label maps of AI dialogs not used for AI_PII_MAP_TTL_DAYS."""
+    from app.domains.ai.pii.store import cleanup_expired
+    from app.workers.loops import _forever
+
+    async def step() -> float:
+        await cleanup_expired(sessionmaker)
+        return 3600
+
+    await _forever("ai_pii_map_cleanup", stop, step)

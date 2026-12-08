@@ -44,7 +44,7 @@ async def read_sse(
 
 async def test_live_stream_of_tokens_and_actions(client: AsyncTestClient[Any], app: Any) -> None:
     org = await register(client)
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     posted = (await send(client, org.h, conv["id"], "Создай курс")).json()
     run = posted["run"]
     assert run["stream_url"].startswith(f"/api/v1/ai/runs/{run['id']}/events?ticket=")
@@ -104,7 +104,8 @@ async def test_failed_run_streams_failure(client: AsyncTestClient[Any], app: Any
     await run_agent(app, FailingLLM())
     events = await read_sse(client, run["stream_url"])
     assert [e["event"] for e in events][-1] == "run_failed"
-    assert "502" in events[-1]["data"]["error"]
+    assert events[-1]["data"]["error"] == "Сервис ИИ временно недоступен. Попробуйте ещё раз."
+    assert "bad gateway" not in json.dumps(events, ensure_ascii=False)
     assert any(e["event"] == "text_delta" for e in events)  # partial output was streamed before the failure
 
 
@@ -112,7 +113,7 @@ async def test_rollback_of_a_whole_run(client: AsyncTestClient[Any], app: Any) -
     org = await register(client)
     sales = await org.department("Sales")
     emp, _ = await org.employee("rep@example.com", department_id=sales["id"])
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     run_id = (
         await send(client, org.h, conv["id"], "Переименуй Sales, сделай курс с уроком и назначь rep")
     ).json()["run"]["id"]
@@ -204,7 +205,7 @@ async def test_single_action_rollback_and_irreversible(client: AsyncTestClient[A
     org = await register(client)
     emp = await org.invite("bob@example.com", first_name="Bob")
     victim = await org.invite("gone@example.com")
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="accept_edits")
     run_id = (await send(client, org.h, conv["id"], "Поправь Боба и удали gone")).json()["run"]["id"]
     llm = ScriptedLLM(
         tools(api("PATCH", f"/employees/{emp['id']}", body={"position": "Lead", "first_name": "Robert"})),
@@ -243,7 +244,7 @@ async def test_single_action_rollback_and_irreversible(client: AsyncTestClient[A
 async def test_rollback_reports_failures(client: AsyncTestClient[Any], app: Any) -> None:
     org = await register(client)
     emp, _ = await org.employee("e@example.com")
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     run_id = (await send(client, org.h, conv["id"], "Сделай урок")).json()["run"]["id"]
     ids: dict[str, str] = {}
 

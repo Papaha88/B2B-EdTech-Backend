@@ -1,11 +1,12 @@
+import uuid
 from typing import Any
 
 from litestar.testing import AsyncTestClient
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.base import EmailStatus
-from app.db.models import EmailTask, EmailVerificationChallenge, Organization, PendingRegistration, User
+from app.db.base import EmailStatus, UserStatus
+from app.db.models import EmailTask, EmailVerificationChallenge, User
 from app.db.session import get_sessionmaker
 from app.domains.notifications.email import build_message
 from app.main import create_app
@@ -62,11 +63,12 @@ async def test_validation_error_is_422(client: AsyncTestClient[Any]) -> None:
 
 
 async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
+    email = f"boss-{uuid.uuid4().hex}@example.com"
     pending = await client.post(
         "/api/v1/auth/register",
         json={
             "organization_name": "Ромашка & Co",
-            "admin_email": "boss@example.com",
+            "admin_email": email,
             "admin_password": "Secret123",
             "admin_first_name": "Ada",
             "admin_last_name": "Admin",
@@ -74,28 +76,12 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     )
     assert pending.status_code == 201
     assert pending.json()["verification_required"] is True
+    assert pending.json()["registration_key"]
     assert "access_token" not in pending.json()
-    registration_key = pending.json()["registration_key"]
-    resumed = await client.post(
-        "/api/v1/auth/resume-registration", json={"registration_key": registration_key}
-    )
-    assert resumed.status_code == 200
-    assert resumed.json() == {"email": "boss@example.com", "verification_required": True}
-    assert (
-        await client.post("/api/v1/auth/resume-registration", json={"registration_key": "x"})
-    ).status_code == 422
-    async with get_sessionmaker()() as session:
-        assert await session.scalar(select(User.id).where(User.email == "boss@example.com")) is None
-        assert (
-            await session.scalar(select(Organization.id).where(Organization.name == "Ромашка & Co")) is None
-        )
-        assert await session.scalar(
-            select(PendingRegistration.id).where(PendingRegistration.email == "boss@example.com")
-        )
     async with get_sessionmaker()() as session:
         email_task = await session.scalar(
             select(EmailTask).where(
-                EmailTask.recipient_email == "boss@example.com",
+                EmailTask.recipient_email == email,
                 EmailTask.template == "email_verification",
             )
         )
@@ -104,23 +90,43 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         assert "Your email confirmation code is ." not in email_body
         assert "expires in 15 minutes." in email_body
     assert (
-        await client.post("/api/v1/auth/login", json={"email": "boss@example.com", "password": "Secret123"})
+        await client.post("/api/v1/auth/login", json={"email": email, "password": "Secret123"})
     ).status_code == 401
+    resumed = await client.post(
+        "/api/v1/auth/resume-registration",
+        json={"registration_key": pending.json()["registration_key"]},
+    )
+    assert resumed.status_code == 200 and resumed.json()["email"] == email
+    async with get_sessionmaker()() as session:
+        pending_user = await session.scalar(select(User).where(User.email == email))
+        assert pending_user is not None and pending_user.status == UserStatus.pending
+    retried = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": "Different name",
+            "admin_email": email,
+            "admin_password": "Secret123",
+            "admin_first_name": "Other",
+            "admin_last_name": "Name",
+        },
+    )
+    assert retried.status_code == 201 and retried.json()["registration_key"]
+    assert retried.json()["organization"]["id"] == pending.json()["organization"]["id"]
+    assert (
+        await client.post("/api/v1/auth/resend-verification", json={"email": email})
+    ).status_code == 200
     async with get_sessionmaker()() as session:
         challenge = await session.scalar(
             select(EmailVerificationChallenge)
-            .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
-            .where(PendingRegistration.email == "boss@example.com")
+            .join(User, User.id == EmailVerificationChallenge.user_id)
+            .where(User.email == email)
+            .order_by(EmailVerificationChallenge.created_at.desc())
         )
         assert challenge is not None
-        registration = await session.scalar(
-            select(PendingRegistration).where(PendingRegistration.email == "boss@example.com")
-        )
-        assert registration is not None and registration.registration_key != registration_key
         challenge.expires_at = challenge.created_at
         await session.commit()
     expired = await client.post(
-        "/api/v1/auth/verify-email", json={"email": "boss@example.com", "code": "000000"}
+        "/api/v1/auth/verify-email", json={"email": email, "code": "000000"}
     )
     assert expired.status_code == 404
 
@@ -146,12 +152,13 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     async with get_sessionmaker()() as session:
         wrong_challenge = await session.scalar(
             select(EmailVerificationChallenge)
-            .join(PendingRegistration, PendingRegistration.id == EmailVerificationChallenge.registration_id)
-            .where(PendingRegistration.email == wrong_email)
+            .join(User, User.id == EmailVerificationChallenge.user_id)
+            .where(User.email == wrong_email)
         )
         wrong_user = await session.scalar(select(User).where(User.email == wrong_email))
         assert wrong_challenge is not None and wrong_challenge.attempts == 5
-        assert wrong_challenge.used_at is not None and wrong_user is None
+        assert wrong_challenge.used_at is not None and wrong_user is not None
+        assert wrong_user.status.value == "pending"
     assert await events("user.email_verified") == []
     async with get_sessionmaker()() as session:
         verification_tasks = list(
@@ -165,20 +172,20 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
         assert verification_tasks and all(task.status == EmailStatus.pending for task in verification_tasks)
 
     org = await register(client, "Ромашка & Co", email="boss-verified@example.com")
-    assert org.slug == "romashka-co"
+    assert org.slug == "romashka-co-2"
     me = (await client.get("/api/v1/me", headers=org.h)).json()
     assert (
         me["role_code"] == "admin" and me["status"] == "active" and me["email"] == "boss-verified@example.com"
     )
 
     second = await register(client, "Ромашка & Co", email="second-boss@example.com")
-    assert second.slug == "romashka-co-2"
+    assert second.slug == "romashka-co-3"
 
     dup = await client.post(
         "/api/v1/auth/register",
         json={
             "organization_name": "Other",
-            "admin_email": "BOSS@example.com",
+            "admin_email": "boss-verified@example.com",
             "admin_password": "Secret123",
             "admin_first_name": "A",
             "admin_last_name": "B",
@@ -188,12 +195,12 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
 
     bad = await client.post(
         "/api/v1/auth/login",
-        json={"email": "boss@example.com", "password": "wrong-pass1", "organization_slug": org.slug},
+        json={"email": "boss-verified@example.com", "password": "wrong-pass1", "organization_slug": org.slug},
     )
     assert bad.status_code == 401 and bad.json()["detail"] == "Invalid credentials"
     ok = await client.post(
         "/api/v1/auth/login",
-        json={"email": "Boss@Example.com", "password": "Secret123", "organization_slug": org.slug},
+        json={"email": "Boss-Verified@Example.com", "password": "Secret123", "organization_slug": org.slug},
     )
     assert ok.status_code == 200
     pair = ok.json()
@@ -213,8 +220,8 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
     patched = await client.patch("/api/v1/me", json={"first_name": "Grace", "position": "CTO"}, headers=org.h)
     assert patched.json()["first_name"] == "Grace" and patched.json()["position"] == "CTO"
     assert [e.event_type for e in await events("user.updated")] == ["user.updated"]
-    assert len(await events("organization.created")) == 2
-    assert len(await events("user.email_verified")) == 1
+    assert len(await events("organization.created")) == 4
+    assert len(await events("user.email_verified")) == 2
     already_verified = await client.post(
         "/api/v1/auth/verify-email", json={"email": "boss-verified@example.com", "code": "000000"}
     )
@@ -224,9 +231,9 @@ async def test_register_login_refresh_me(client: AsyncTestClient[Any]) -> None:
 async def test_onboarding_flow(client: AsyncTestClient[Any]) -> None:
     org = await register(client)
     user = await org.invite("New.Hire@Example.com", position="QA")
-    assert user["status"] == "active" and user["email"] == "new.hire@example.com"
+    assert user["status"] == "pending" and user["email"] == "new.hire@example.com"
 
-    # An invited user cannot log in until they set a password.
+    # pending user cannot log in, there is no password
     r = await client.post(
         "/api/v1/auth/login",
         json={"email": "new.hire@example.com", "password": "12345678z", "organization_slug": org.slug},
@@ -244,10 +251,6 @@ async def test_onboarding_flow(client: AsyncTestClient[Any]) -> None:
     assert r.status_code == 200
     me = (await client.get("/api/v1/me", headers=bearer(r.json()["access_token"]))).json()
     assert me["status"] == "active" and me["role_code"] == "employee"
-    login = await client.post(
-        "/api/v1/auth/login", json={"email": "new.hire@example.com", "password": "Passw0rd!"}
-    )
-    assert login.status_code == 200
 
     # token is single-use
     assert (
@@ -312,88 +315,66 @@ async def _orgs(client: AsyncTestClient[Any], access_token: str) -> list[tuple[s
     return [(o["id"], o["current"]) for o in r.json()]
 
 
-async def test_login_without_organization_and_switching(client: AsyncTestClient[Any]) -> None:
-    alpha = await register(client, "Alpha", email="person@example.com")
+async def test_email_is_unique_across_organizations(client: AsyncTestClient[Any]) -> None:
+    alpha = await register(client, "Alpha")
     beta = await register(client, "Beta")
-    gamma = await register(client, "Gamma")
-    invited = await beta.invite("person@example.com")
-    # Invitations issued before employees became active on invite still work.
-    pending = await client.patch(
-        f"/api/v1/employees/{invited['id']}", json={"status": "pending"}, headers=beta.h
+    await alpha.invite("person@example.com")
+
+    duplicate = await client.post(
+        "/api/v1/employees",
+        json={"email": "Person@Example.com", "first_name": "A", "last_name": "B"},
+        headers=beta.h,
     )
-    assert pending.status_code == 200
-    r = await client.post(
-        "/api/v1/auth/organization", json={"token": await onboarding_token("person@example.com")}
+    assert duplicate.status_code == 409, duplicate.text
+
+    duplicate_registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "organization_name": "Other",
+            "admin_email": "Person@Example.com",
+            "admin_password": "Secret123",
+            "admin_first_name": "A",
+            "admin_last_name": "B",
+        },
     )
-    assert r.status_code == 200 and r.json() == {"organization_slug": beta.slug}
+    assert duplicate_registration.status_code == 409, duplicate_registration.text
+
     pair = await _activate(client, "person@example.com", "Secret123")
-    await gamma.invite("person@example.com")
-    other = await _activate(client, "person@example.com", "Other1234")
-
-    # activation links accounts proven by the same password only
-    assert sorted(await _orgs(client, pair["access_token"])) == sorted([(alpha.id, False), (beta.id, True)])
-    assert await _orgs(client, other["access_token"]) == [(gamma.id, True)]
-
-    # no organization in the request: the most recently used account with this password wins
+    assert await _orgs(client, pair["access_token"]) == [(alpha.id, True)]
     login = await client.post(
         "/api/v1/auth/login", json={"email": "Person@Example.com", "password": "Secret123"}
     )
-    assert login.status_code == 200
-    assert sorted(await _orgs(client, login.json()["access_token"])) == sorted(
-        [(alpha.id, False), (beta.id, True)]
+    assert login.status_code == 200, login.text
+    token = login.json()["access_token"]
+    assert await _orgs(client, token) == [(alpha.id, True)]
+    switched = await client.post(
+        "/api/v1/auth/session/switch", json={"organization_id": beta.id}, headers=bearer(token)
     )
-    gamma_login = await client.post(
-        "/api/v1/auth/login", json={"email": "person@example.com", "password": "Other1234"}
-    )
-    assert await _orgs(client, gamma_login.json()["access_token"]) == [(gamma.id, True)]
-    bad = await client.post(
-        "/api/v1/auth/login", json={"email": "person@example.com", "password": "Nope12345"}
-    )
-    assert bad.status_code == 401 and bad.json()["detail"] == "Invalid credentials"
-
-    # switching stays within the verified set and survives refresh
-    h = bearer(login.json()["access_token"])
-    switched = await client.post("/api/v1/auth/session/switch", json={"organization_id": alpha.id}, headers=h)
-    assert switched.status_code == 200
-    me = (await client.get("/api/v1/me", headers=bearer(switched.json()["access_token"]))).json()
-    assert me["role_code"] == "admin"
-    refreshed = await client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": switched.json()["refresh_token"]}
-    )
-    assert sorted(await _orgs(client, refreshed.json()["access_token"])) == sorted(
-        [(alpha.id, True), (beta.id, False)]
-    )
-    for target in (gamma.id, "00000000-0000-0000-0000-000000000000"):
-        r = await client.post("/api/v1/auth/session/switch", json={"organization_id": target}, headers=h)
-        assert r.status_code == 404
-    # another organization's admin cannot hop into the person's account
-    r = await client.post("/api/v1/auth/session/switch", json={"organization_id": alpha.id}, headers=beta.h)
-    assert r.status_code == 404
-
-    again = await client.post(
-        "/api/v1/auth/login", json={"email": "person@example.com", "password": "Secret123"}
-    )
-    assert (alpha.id, True) in await _orgs(client, again.json()["access_token"])
-
-    # legacy slug login pins the organization; a blocked account drops out of the set
-    legacy = await client.post(
+    assert switched.status_code == 404
+    wrong_organization = await client.post(
         "/api/v1/auth/login",
         json={"email": "person@example.com", "password": "Secret123", "organization_slug": beta.slug},
     )
-    assert (beta.id, True) in await _orgs(client, legacy.json()["access_token"])
-    beta_people = (await client.get("/api/v1/employees", headers=beta.h)).json()
-    person = next(u for u in beta_people["items"] if u["email"] == "person@example.com")
-    r = await client.patch(f"/api/v1/employees/{person['id']}", json={"status": "blocked"}, headers=beta.h)
-    assert r.status_code == 200
-    assert await _orgs(client, again.json()["access_token"]) == [(alpha.id, True)]
-    r = await client.post(
-        "/api/v1/auth/session/switch",
-        json={"organization_id": beta.id},
-        headers=bearer(again.json()["access_token"]),
-    )
-    assert r.status_code == 404
-    pinned = await client.post(
-        "/api/v1/auth/login",
-        json={"email": "person@example.com", "password": "Secret123", "organization_slug": beta.slug},
-    )
-    assert pinned.status_code == 401 and pinned.json()["detail"] == "Account is not active"
+    assert wrong_organization.status_code == 401
+
+
+async def test_self_deletion_releases_email_and_invalidates_tokens(client: AsyncTestClient[Any]) -> None:
+    org = await register(client, "Alpha")
+    email = "self-delete@example.com"
+    employee = await org.invite(email)
+    tokens = await _activate(client, email, "Secret123")
+    headers = bearer(tokens["access_token"])
+
+    denied = await client.request("DELETE", "/api/v1/me", json={"password": "Other1234"}, headers=headers)
+    assert denied.status_code == 401, denied.text
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 200
+
+    erased = await client.request("DELETE", "/api/v1/me", json={"password": "Secret123"}, headers=headers)
+    assert erased.status_code == 204, erased.text
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == 401
+    refreshed = await client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert refreshed.status_code == 401
+
+    other_org = await register(client, "Beta")
+    replacement = await other_org.invite(email)
+    assert replacement["id"] != employee["id"]

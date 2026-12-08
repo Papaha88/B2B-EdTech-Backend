@@ -17,7 +17,7 @@ from app.core.errors import NotFoundError, ValidationError
 from app.core.permissions import CurrentUser
 from app.db.base import KBDocumentKind
 from app.db.models import KBDocument, KBSpace
-from app.domains.knowledge_base import contents, proposals, views
+from app.domains.knowledge_base import access, contents, proposals, views
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.collab import SECRET_HEADER
 from app.domains.knowledge_base.schemas import (
@@ -37,8 +37,11 @@ class KBProposalController(Controller):
     async def get_proposal(
         self, db_session: AsyncSession, current_user: CurrentUser, proposal_id: uuid.UUID
     ) -> ProposalResponse:
-        proposal, _, level = await proposals.get(db_session, current_user, proposal_id)
-        return views.proposal(proposal, level)
+        proposal, document, level = await proposals.get(db_session, current_user, proposal_id)
+        can_approve = (await access.principal(db_session, current_user)).permits(
+            document.space_id, Level.approve, document.path
+        )
+        return views.proposal(proposal, level, can_approve=can_approve)
 
     @post(
         "/{proposal_id:uuid}/apply", status_code=200, summary="Apply all or some operations (approve level)"
@@ -49,15 +52,18 @@ class KBProposalController(Controller):
         """Operations whose block changed since the proposal get the `conflict` status and are not applied;
         if nothing could be applied the answer is 409 PROPOSAL_CONFLICT."""
         proposal = await proposals.apply(db_session, current_user, proposal_id, data.operation_ids)
-        return views.proposal(proposal, Level.approve)
+        return views.proposal(proposal, Level.approve, can_approve=True)
 
     @post("/{proposal_id:uuid}/reject", status_code=200, summary="Reject a proposal (approver or its author)")
     async def reject(
         self, db_session: AsyncSession, current_user: CurrentUser, proposal_id: uuid.UUID
     ) -> ProposalResponse:
         proposal = await proposals.reject(db_session, current_user, proposal_id)
-        _, _, level = await proposals.get(db_session, current_user, proposal_id)
-        return views.proposal(proposal, level)
+        _, document, level = await proposals.get(db_session, current_user, proposal_id)
+        can_approve = (await access.principal(db_session, current_user)).permits(
+            document.space_id, Level.approve, document.path
+        )
+        return views.proposal(proposal, level, can_approve=can_approve)
 
 
 def collab_guard(connection: ASGIConnection[BaseRouteHandler, None, None, None], _: BaseRouteHandler) -> None:

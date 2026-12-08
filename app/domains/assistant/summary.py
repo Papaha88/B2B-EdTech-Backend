@@ -9,7 +9,7 @@ from sqlalchemy import and_, case, func, nulls_last, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import AssignmentStatus, AttemptStatus, LessonStatus, UserStatus, utcnow
-from app.db.models import Assignment, Department, Lesson, User
+from app.db.models import Assignment, Department, DepartmentMembership, Lesson, User
 from app.domains.analytics.queries import latest_attempts
 
 OPEN_STATUSES = (AssignmentStatus.assigned, AssignmentStatus.in_progress)
@@ -82,6 +82,7 @@ async def company_summary(session: AsyncSession, organization_id: uuid.UUID) -> 
         Assignment.status.in_((*OPEN_STATUSES, AssignmentStatus.expired))
     )
     overdue = func.count(Assignment.id).filter(_overdue(now))
+    primary_membership = DepartmentMembership.__table__.alias("summary_department_membership")
     people = (
         await session.execute(
             select(
@@ -93,7 +94,15 @@ async def company_summary(session: AsyncSession, organization_id: uuid.UUID) -> 
                 func.count(Assignment.id).filter(Assignment.status == AssignmentStatus.completed),
             )
             .join(Assignment, Assignment.employee_id == User.id)
-            .outerjoin(Department, Department.id == User.department_id)
+            .outerjoin(
+                primary_membership,
+                (primary_membership.c.user_id == User.id)
+                & (primary_membership.c.organization_id == organization_id),
+            )
+            .outerjoin(
+                Department,
+                Department.id == func.coalesce(primary_membership.c.department_id, User.department_id),
+            )
             .where(org, User.status == UserStatus.active)
             .group_by(User.id, User.first_name, User.last_name, Department.name)
             .having(incomplete > 0)

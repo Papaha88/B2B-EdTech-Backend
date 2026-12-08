@@ -8,3 +8,9 @@
 uploads
 .env
 docs
+
+transcription-ml/.venv
+.cache
+# Local transcription inputs and outputs stay outside Docker images.
+*.mp3
+transcription.txt

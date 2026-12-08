@@ -14,7 +14,7 @@ from app.core.audit import record_action
 from app.core.errors import ConflictError, NotFoundError, ValidationError, field_error
 from app.core.events import emit_event
 from app.core.permissions import CurrentUser, check_permission, get_workspace_access, require_permission
-from app.db.base import AssignmentStatus, LessonStatus, utcnow
+from app.db.base import AssignmentStatus, BlockType, LessonStatus, utcnow
 from app.db.models import Asset, Assignment, Block, Course, Lesson, LessonVersion
 from app.domains.lessons.blocks import estimate_duration, validate_block
 
@@ -181,7 +181,7 @@ async def ensure_draft(session: AsyncSession, lesson: Lesson) -> LessonVersion:
     return draft
 
 
-def _lesson_event(
+def lesson_event(
     session: AsyncSession, user: CurrentUser, lesson: Lesson, event_type: str, payload: dict[str, Any]
 ) -> None:
     emit_event(
@@ -249,7 +249,7 @@ async def create_lesson(session: AsyncSession, user: CurrentUser, data: Any) -> 
     lesson.current_version_id = version.id
     await session.flush()
     _audit(session, user, lesson, "lesson.created", changes={"title": lesson.title, "status": "draft"})
-    _lesson_event(
+    lesson_event(
         session, user, lesson, "lesson.created", {"course_id": lesson.course_id, "version_number": 1}
     )
     return lesson, version
@@ -291,7 +291,7 @@ async def update_lesson(
             changes={"title": lesson.title},
             metadata={"fields": changed},
         )
-        _lesson_event(
+        lesson_event(
             session,
             user,
             lesson,
@@ -323,7 +323,7 @@ async def delete_lesson(session: AsyncSession, user: CurrentUser, lesson_id: uui
     await session.delete(lesson)
     await session.flush()
     _audit(session, user, lesson, "lesson.deleted", changes={"title": lesson.title})
-    _lesson_event(session, user, lesson, "lesson.deleted", {})
+    lesson_event(session, user, lesson, "lesson.deleted", {})
 
 
 # ------------------------------------------------------------------ blocks
@@ -360,7 +360,7 @@ async def add_block(
         changes={"version": draft.version_number},
         metadata={"block_id": block.id, "block_type": kind},
     )
-    _lesson_event(
+    lesson_event(
         session,
         user,
         lesson,
@@ -414,7 +414,7 @@ async def reorder_blocks(
         changes={"version": draft.version_number},
         metadata={"block_ids": block_ids},
     )
-    _lesson_event(
+    lesson_event(
         session,
         user,
         lesson,
@@ -451,7 +451,7 @@ async def update_block(
         changes={"version": draft.version_number},
         metadata={"block_id": block.id, "block_type": kind},
     )
-    _lesson_event(
+    lesson_event(
         session,
         user,
         lesson,
@@ -487,7 +487,7 @@ async def delete_block(
         changes={"version": draft.version_number},
         metadata={"block_id": block_id},
     )
-    _lesson_event(
+    lesson_event(
         session,
         user,
         lesson,
@@ -541,7 +541,7 @@ async def publish_lesson(session: AsyncSession, user: CurrentUser, lesson_id: uu
         "lesson.published",
         changes={"version": draft.version_number, "status": "published"},
     )
-    _lesson_event(
+    lesson_event(
         session,
         user,
         lesson,
@@ -611,16 +611,26 @@ async def upload_image(
     except Exception:
         await target.unlink(missing_ok=True)
         raise
-    _lesson_event(
+    lesson_event(
         session, user, lesson, "lesson.image_uploaded", {"asset_id": asset.id, "size_bytes": len(content)}
     )
     return asset
 
 
 async def get_image_for(session: AsyncSession, user: CurrentUser, asset_id: uuid.UUID) -> Asset:
+    asset = await get_block_asset_for(session, user, asset_id, BlockType.image)
+    if asset is None:
+        raise NotFoundError("Image not found")
+    return asset
+
+
+async def get_block_asset_for(
+    session: AsyncSession, user: CurrentUser, asset_id: uuid.UUID, block_type: BlockType
+) -> Asset | None:
+    """The asset if the user may see it: managers always, others through a published `block_type` block."""
     asset = await session.get(Asset, asset_id)
     if asset is None or asset.organization_id != user.organization_id:
-        raise NotFoundError("Image not found")
+        return None
     if user.is_admin or user.is_content_manager:
         return asset
     lessons = list(
@@ -629,7 +639,7 @@ async def get_image_for(session: AsyncSession, user: CurrentUser, asset_id: uuid
             .join(LessonVersion, LessonVersion.lesson_id == Lesson.id)
             .join(Block, Block.lesson_version_id == LessonVersion.id)
             .where(
-                Block.type == "image",
+                Block.type == block_type,
                 Block.payload["asset_id"].astext == str(asset_id),
                 LessonVersion.status.in_([LessonStatus.published, LessonStatus.archived]),
                 Lesson.status == LessonStatus.published,
@@ -640,4 +650,4 @@ async def get_image_for(session: AsyncSession, user: CurrentUser, asset_id: uuid
     for lesson in lessons:
         if await can_view(session, user, lesson):
             return asset
-    raise NotFoundError("Image not found")
+    return None

@@ -3,7 +3,7 @@
 A package is the pinned version of an assigned lesson as the player shows it — blocks in order, answer keys
 stripped — plus an explicit list of the resources the client must fetch separately (type, size and SHA-256,
 so it can verify that a download is complete). Resources that cannot be stored on the device (external
-video, missing image) are listed too with `offline_available: false`, so the client shows a placeholder.
+or uploaded video, missing image) are listed too with `offline_available: false`, so the client shows a placeholder.
 
 Only the assignment owner sees a package: the caller's own open assignment decides what is exposed.
 """
@@ -36,14 +36,14 @@ class OfflineBlock(msgspec.Struct, kw_only=True):
 class OfflineResource(msgspec.Struct, kw_only=True):
     resource_id: str
     block_id: str
-    kind: Literal["image", "external_video"]
+    kind: Literal["image", "external_video", "video_file"]
     url: str | None
     mime_type: str | None
     size_bytes: int | None
     checksum_sha256: str | None
     provider: str | None
     offline_available: bool
-    reason: Literal["missing", "external_provider"] | None
+    reason: Literal["missing", "external_provider", "streaming_only"] | None
 
 
 class PackageAssignment(msgspec.Struct, kw_only=True):
@@ -139,6 +139,20 @@ def _resource(block: Block, assets: dict[uuid.UUID, Asset]) -> OfflineResource |
             provider=video_provider(url) or "external",
             offline_available=False,
             reason="external_provider",
+        )
+    if kind == BlockType.video_file:
+        asset_id = str(block.payload.get("asset_id") or "")
+        return OfflineResource(
+            resource_id=asset_id,
+            block_id=str(block.id),
+            kind="video_file",
+            url=f"/api/v1/lessons/videos/{asset_id}/playback",
+            mime_type=None,
+            size_bytes=None,
+            checksum_sha256=None,
+            provider=None,
+            offline_available=False,
+            reason="streaming_only",
         )
     return None
 

@@ -3,10 +3,10 @@
 import base64
 import hashlib
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _INSECURE_SECRETS = {"", "change-me", "dev-secret-change-me"}
 
@@ -56,7 +56,8 @@ class Settings(BaseSettings):
     smtp_sender_email: str = "no-reply@edtech.local"
     smtp_sender_name: str = "EdTech LMS"
 
-    public_base_url: str = "http://localhost:8000"
+    # Browser-facing frontend origin used by invitation and notification links.
+    public_base_url: str = "http://localhost:5173"
     onboarding_token_ttl_hours: int = 72
     workspace_invite_ttl_hours: int = 72
     email_verification_code_ttl_minutes: int = 15
@@ -67,6 +68,9 @@ class Settings(BaseSettings):
 
     lesson_image_max_file_size_bytes: int = 5 * 1024 * 1024
     lesson_image_storage_path: str = "uploads/lesson-images"
+    lesson_video_max_file_size_bytes: int = Field(default=1024 * 1024 * 1024, ge=1, lt=2**31)
+    lesson_video_storage_path: str = "uploads/lesson-videos"
+    lesson_video_ticket_ttl_minutes: int = Field(default=240, ge=1)
 
     departments_max_depth: int = 10
     departments_max_per_org: int = 500
@@ -74,6 +78,9 @@ class Settings(BaseSettings):
     rate_limit_attempts: int = 10
 
     worker_poll_interval: float = 2.0
+    # Background loops run by `python -m app.workers`: empty WORKER_LOOPS = all of them.
+    worker_loops: Annotated[list[str], NoDecode] = []
+    worker_loops_exclude: Annotated[list[str], NoDecode] = []
     email_max_retries: int = 3
     email_retry_backoff_seconds: int = 30
     notification_retention_days: int = 30
@@ -86,7 +93,6 @@ class Settings(BaseSettings):
     ai_request_timeout_seconds: float = 180.0
     ai_max_steps: int = 30
     ai_max_concurrent_runs: int = 4
-    ai_confirm_destructive: bool = True
     ai_attachment_max_bytes: int = 20 * 1024 * 1024
     ai_message_max_bytes: int = 50 * 1024 * 1024
     ai_max_files_per_message: int = 10
@@ -94,7 +100,19 @@ class Settings(BaseSettings):
     ai_inline_document_chars: int = 40_000
     ai_tool_result_max_chars: int = 15_000
     ai_context_max_chars: int = 400_000
-    ai_run_stale_after_seconds: int = 900
+    ai_run_stale_after_seconds: int = 120
+    ai_first_token_timeout_seconds: float = 60.0
+    ai_stream_idle_timeout_seconds: float = 60.0
+    ai_tool_timeout_seconds: float = 120.0
+    ai_heartbeat_interval_seconds: float = 15.0
+    ai_worker_drain_seconds: float = 60.0
+    # 0 = warm the default model only when the AI worker starts.
+    ai_warmup_idle_seconds: float = 600.0
+    ai_web_search_url: str = "http://localhost:8080/search"
+    ai_web_timeout_seconds: float = 20.0
+    ai_web_max_response_bytes: int = 5 * 1024 * 1024
+    ai_web_max_results: int = 5
+    ai_web_page_chars: int = 12_000
 
     # Chat assistant for employees and admins (/ai/chat): synchronous answers over LMS materials.
     ai_assistant_timeout_seconds: float = 15.0
@@ -109,10 +127,23 @@ class Settings(BaseSettings):
     ai_chat_log_retention_days: int = 90
     # Tariff quotas are counted per day; the day starts at midnight UTC+offset (3 = Moscow).
     ai_quota_utc_offset_hours: int = 3
+    ai_response_sla_ms: int = 7000
     # AES-256 key (32 bytes, base64) for API keys of custom AI providers; required in production.
     ai_secrets_key: str = ""
     # Local development only: allow http:// and private addresses for custom AI endpoints.
     ai_custom_provider_allow_insecure: bool = False
+    # Personal data is replaced with labels before any text reaches an AI provider (fail-closed).
+    # off: only for synthetic data, forbidden in production.
+    ai_pii_mode: Literal["mask", "off"] = "mask"
+    # AES-256 key (32 bytes, base64) for label maps of AI dialogs; without it in production
+    # every AI request is blocked (fail-closed).
+    ai_pii_key: str = ""
+    ai_pii_map_ttl_days: int = 30
+    ai_pii_ner_processes: int = 1
+    ai_pii_ner_timeout_seconds: float = 5.0
+    # first model load in a cold (or CPU-starved) worker process; not counted against request timeouts
+    ai_pii_ner_load_timeout_seconds: float = 60.0
+    ai_pii_detection_cache_ttl_seconds: int = 7 * 24 * 3600
 
     # Knowledge index (RAG): lesson chunks in PostgreSQL (pgvector + full-text search).
     # Empty AI_EMBEDDING_MODEL -> full-text search only (no calls to the embeddings API).
@@ -200,12 +231,21 @@ class Settings(BaseSettings):
     def _strip(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
 
+    @field_validator("worker_loops", "worker_loops_exclude", mode="before")
+    @classmethod
+    def _split_names(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [name.strip() for name in value.split(",") if name.strip()]
+        return value
+
     @model_validator(mode="after")
     def _check_production(self) -> Settings:
         if self.environment == "production" and (
             self.jwt_secret in _INSECURE_SECRETS or len(self.jwt_secret) < 32
         ):
             raise ValueError("JWT_SECRET must be a random string of at least 32 chars in production")
+        if self.environment == "production" and self.ai_pii_mode != "mask":
+            raise ValueError("AI_PII_MODE=off is allowed only with synthetic data, never in production")
         return self
 
     @property

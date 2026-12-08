@@ -10,19 +10,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import admin_guard
 from app.core.errors import ForbiddenError, NotFoundError
-from app.core.permissions import CurrentUser, get_department, require_permission
+from app.core.permissions import CurrentUser, check_permission, get_department, require_permission
 from app.core.schemas import Email, Limit, Name128, Offset, Page, Schema
 from app.db.base import ImportStatus, UserStatus
 from app.db.models import (
     CsvImportError,
     CsvImportJob,
     Department,
+    DepartmentMembership,
     Lesson,
     LessonReview,
     User,
     UserRoleAssignment,
 )
-from app.domains.users import csv_import, service
+from app.domains.departments.memberships import department_ids
+from app.domains.users import csv_import, erasure, service
 from app.domains.users.views import (
     MeResponse,
     UserResponse,
@@ -38,6 +40,10 @@ class MeUpdate(Schema, kw_only=True):
     first_name: Name128 | None = None
     last_name: Name128 | None = None
     position: Position | None = None
+
+
+class MeDelete(Schema, kw_only=True):
+    password: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 
 
 class EmployeeCreate(Schema, kw_only=True):
@@ -142,6 +148,12 @@ class MeController(Controller):
         user = await service.update_me(db_session, current_user, _present(data))
         return await to_me_response(db_session, current_user, user)
 
+    @delete("/")
+    async def delete_me(
+        self, db_session: AsyncSession, current_user: CurrentUser, data: MeDelete
+    ) -> None:
+        await erasure.erase_account(db_session, current_user, data.password)
+
     @get("/reviews")
     async def my_reviews(
         self, db_session: AsyncSession, current_user: CurrentUser, limit: Limit = 20, offset: Offset = 0
@@ -195,18 +207,59 @@ class EmployeeController(Controller):
         offset: Offset = 0,
         department_id: uuid.UUID | None = None,
     ) -> Page[UserResponse]:
+        department = None
+        in_headed_scope = False
         if not current_user.is_admin:
             if department_id is None:
                 raise ForbiddenError("department_id is required for scoped access")
-            await require_permission(
-                db_session, current_user, "employees:read:department", department_id=department_id
+            department = await get_department(db_session, current_user.organization_id, department_id)
+            headed_roots = await db_session.scalars(
+                select(Department.path).where(
+                    Department.organization_id == current_user.organization_id,
+                    Department.head_user_id == current_user.id,
+                )
             )
+            in_headed_scope = any(
+                department.path.startswith(root_path) for root_path in headed_roots
+            )
+            if not in_headed_scope:
+                await require_permission(
+                    db_session, current_user, "employees:read:department", department_id=department_id
+                )
         stmt = select(User).where(User.organization_id == current_user.organization_id)
         if department_id is not None:
-            dept = await get_department(db_session, current_user.organization_id, department_id)
-            stmt = stmt.join(Department, Department.id == User.department_id).where(
-                Department.path.startswith(dept.path)
+            dept = department or await get_department(
+                db_session, current_user.organization_id, department_id
             )
+            subtree_ids = select(Department.id).where(
+                Department.organization_id == current_user.organization_id,
+                Department.path.startswith(dept.path),
+            )
+            stmt = (
+                stmt.outerjoin(DepartmentMembership, DepartmentMembership.user_id == User.id)
+                .where(
+                    (User.department_id.in_(subtree_ids))
+                    | (
+                        (DepartmentMembership.organization_id == current_user.organization_id)
+                        & DepartmentMembership.department_id.in_(subtree_ids)
+                    )
+                )
+                .distinct()
+            )
+        if not current_user.is_admin and department_id is not None and not in_headed_scope:
+            # The chosen subtree must intersect at least one department scope the caller can read.
+            permitted = await db_session.execute(
+                select(Department.id, Department.path).where(
+                    Department.organization_id == current_user.organization_id,
+                    Department.path.startswith(dept.path),
+                )
+            )
+            paths = [row.path for row in permitted]
+            if not any(
+                check_permission(current_user, "employees:read:department", department_path=path)
+                for path in paths
+            ):
+                raise ForbiddenError("Insufficient permissions")
         return await users_page(db_session, stmt.order_by(User.created_at, User.id), limit, offset)
 
     @post("/", guards=[admin_guard])
@@ -232,11 +285,33 @@ class EmployeeController(Controller):
     ) -> UserResponse:
         user = await service.get_org_user(db_session, current_user.organization_id, employee_id)
         if not current_user.is_admin:
-            if user.department_id is None:
+            memberships = await department_ids(db_session, user)
+            if not memberships:
                 raise NotFoundError("Employee not found")
-            await require_permission(
-                db_session, current_user, "employees:read:department", department_id=user.department_id
+            member_departments = list(
+                await db_session.scalars(select(Department).where(Department.id.in_(memberships)))
             )
+            headed_paths = list(
+                await db_session.scalars(
+                    select(Department.path).where(
+                        Department.organization_id == current_user.organization_id,
+                        Department.head_user_id == current_user.id,
+                    )
+                )
+            )
+            can_read_as_head = any(
+                department.path.startswith(path)
+                for department in member_departments
+                for path in headed_paths
+            )
+            can_read_by_permission = any(
+                check_permission(current_user, "employees:read:department", department_path=path)
+                for path in await db_session.scalars(
+                    select(Department.path).where(Department.id.in_(memberships))
+                )
+            )
+            if not can_read_as_head and not can_read_by_permission:
+                raise ForbiddenError("Insufficient permissions")
         return await to_user_response(db_session, user)
 
     @patch("/{employee_id:uuid}", guards=[admin_guard])

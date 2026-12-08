@@ -307,6 +307,11 @@ async def test_csv_import(client: AsyncTestClient[Any]) -> None:
     }
     completed = await events("csv_import.completed")
     assert completed[0].payload["created_rows"] == 2
+    departments = (await client.get("/api/v1/departments", headers=org.h)).json()["items"]
+    assert {d["name"] for d in departments} == {"HQ", "Engineering"}
+    assert len({d["knowledge_space_id"] for d in departments}) == 2
+    admin = (await client.get("/api/v1/me", headers=org.h)).json()
+    assert all(d["knowledge_space_id"] and d["responsible_user_id"] == admin["id"] for d in departments)
 
     missing = await client.post(
         "/api/v1/employees/imports", files={"other": ("x.csv", b"a", "text/csv")}, headers=org.h
@@ -340,3 +345,107 @@ async def test_tenant_isolation(client: AsyncTestClient[Any]) -> None:
     lesson = await a.published_lesson()
     r = await client.get(f"/api/v1/lessons/{lesson['id']}", headers=b.h)
     assert r.status_code == 404 and r.json()["detail"] == "Lesson not found"
+
+
+async def test_department_metadata_and_private_space(client: AsyncTestClient[Any]) -> None:
+    import uuid
+
+    from app.db.models import KBAccessRule, KBResponsible, KBSpace
+
+    org = await register(client)
+    other = await register(client, "Other")
+    admin = (await client.get("/api/v1/me", headers=org.h)).json()
+    head, hh = await org.employee("head@example.com")
+    pending = await org.invite("pending@example.com")
+    foreign, _ = await other.employee("foreign@example.com")
+    for head_id in (pending["id"], foreign["id"], str(uuid.uuid4())):
+        invalid = await client.post(
+            "/api/v1/departments", headers=org.h, json={"name": "Invalid", "head_user_id": head_id}
+        )
+        assert invalid.status_code == 422 and invalid.json()["errors"][0]["code"] == "INVALID_HEAD"
+    response = await client.post(
+        "/api/v1/departments",
+        headers=org.h,
+        json={"name": "Research", "description": "Scope", "head_user_id": head["id"]},
+    )
+    assert response.status_code == 201, response.text
+    dept = response.json()
+    assert dept["description"] == "Scope" and dept["responsible_user_id"] == head["id"]
+    space_id = dept["knowledge_space_id"]
+    assert space_id
+    async with get_sessionmaker()() as session:
+        space = await session.get(KBSpace, uuid.UUID(space_id))
+        assert str(space.department_id) == dept["id"] and str(space.organization_id) == org.id
+        assert not await session.scalar(select(KBAccessRule.id).where(KBAccessRule.space_id == space.id))
+        assert not await session.scalar(select(KBResponsible.id).where(KBResponsible.space_id == space.id))
+    for headers in (hh, other.h):
+        assert (await client.get(f"/api/v1/kb/spaces/{space_id}", headers=headers)).status_code == 404
+        assert space_id not in {
+            s["id"] for s in (await client.get("/api/v1/kb/spaces", headers=headers)).json()
+        }
+    regular = await client.post("/api/v1/kb/spaces", headers=org.h, json={"name": "Regular"})
+    assert regular.status_code == 201
+    listed = (await client.get("/api/v1/kb/spaces", headers=org.h)).json()
+    assert {space_id, regular.json()["id"]} <= {s["id"] for s in listed}
+    url = f"/api/v1/departments/{dept['id']}"
+    invalid = await client.patch(
+        url, headers=org.h, json={"description": "wrong", "head_user_id": foreign["id"]}
+    )
+    assert invalid.status_code == 422
+    unchanged = (await client.get(url, headers=org.h)).json()
+    assert unchanged["description"] == "Scope" and unchanged["head_user_id"] == head["id"]
+    patched = (await client.patch(url, headers=org.h, json={"name": "Renamed"})).json()
+    assert patched["description"] == "Scope" and patched["head_user_id"] == head["id"]
+    cleared = (
+        await client.patch(url, headers=org.h, json={"description": None, "head_user_id": None})
+    ).json()
+    assert cleared["description"] is None and cleared["responsible_user_id"] == admin["id"]
+    assert cleared["knowledge_space_id"] == space_id
+    assert (await client.patch(url, headers=org.h, json={"description": "x" * 5001})).status_code == 422
+    assert (await client.patch(url, headers=other.h, json={"description": "cross-tenant"})).status_code == 404
+    await client.patch(url, headers=org.h, json={"head_user_id": head["id"]})
+    assert (
+        await client.patch(f"/api/v1/employees/{head['id']}", headers=org.h, json={"status": "blocked"})
+    ).status_code == 200
+    blocked = (await client.get(url, headers=org.h)).json()
+    assert blocked["head_user_id"] == head["id"] and blocked["responsible_user_id"] == admin["id"]
+    assert (await client.delete(f"/api/v1/employees/{head['id']}", headers=org.h)).status_code == 204
+    deleted = (await client.get(url, headers=org.h)).json()
+    assert deleted["head_user_id"] is None and deleted["responsible_user_id"] == admin["id"]
+
+
+async def test_department_backfill_is_idempotent(client: AsyncTestClient[Any]) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    from sqlalchemy import delete, func
+
+    from app.db.models import Department, KBSpace
+
+    org = await register(client)
+    dept = await org.department("Legacy")
+    spec = importlib.util.spec_from_file_location(
+        "department_migration", Path("migrations/versions/20261206_0021_department_metadata.py")
+    )
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    async with get_sessionmaker()() as session:
+        await session.execute(delete(KBSpace).where(KBSpace.department_id == dept["id"]))
+        connection = await session.connection()
+        await connection.run_sync(migration.backfill)
+        first = await session.scalar(select(KBSpace.id).where(KBSpace.department_id == dept["id"]))
+        await connection.run_sync(migration.backfill)
+        assert await session.scalar(select(KBSpace.id).where(KBSpace.department_id == dept["id"])) == first
+        assert await session.scalar(select(func.count()).select_from(KBSpace)) == 1
+        # With no active admin, unresolved responsibility is explicit rather than cross-tenant.
+        from app.db.base import UserStatus
+        from app.db.models import User
+        from app.domains.departments.service import compute_counters
+
+        admin = await session.scalar(select(User).where(User.organization_id == org.id))
+        admin.status = UserStatus.blocked
+        await session.flush()
+        counters = await compute_counters(session, admin.organization_id)
+        department = await session.scalar(select(Department).where(Department.id == dept["id"]))
+        assert counters[department.id].responsible_user_id is None
+        await session.commit()

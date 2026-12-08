@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -12,7 +13,18 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.db.base import AIRunStatus, UserStatus
-from app.db.models import AIRun, Assignment, AuditRecord, Course, Lesson, User
+from app.db.models import (
+    AIAction,
+    AIRun,
+    Assignment,
+    AuditRecord,
+    Course,
+    Lesson,
+    ProjectTask,
+    ProjectTaskAssignee,
+    ProjectTaskDependency,
+    User,
+)
 from app.db.session import get_sessionmaker
 from app.domains.ai.attachments import detect, extract_text_sync
 from app.domains.ai.catalog import ModelSpec
@@ -131,6 +143,7 @@ async def test_models_catalog_is_configurable(
     r = (await client.get("/api/v1/ai/models", headers=org.h)).json()
     assert r == {
         "default_model": "glm-5.3",
+        "default_permission_mode": "default",
         "models": [
             {
                 "id": "glm-5.3",
@@ -155,7 +168,7 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
     org = await register(client)
     sales = await org.department("Sales")
     emp, _ = await org.employee("seller@example.com", department_id=sales["id"])
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     assert conv["model"] == "gpt-6-luna" and conv["title"] == "Новый диалог"
 
     posted = await send(
@@ -215,6 +228,9 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
         "describe_api_operation",
         "read_attachment",
         "upload_attachment",
+        "web_search",
+        "read_url",
+        "ask_user",
     ]
     assert llm.requests[1]["messages"][-1]["role"] == "tool"
 
@@ -246,6 +262,107 @@ async def test_agent_builds_course_and_assigns_with_admin_rights(
         "ai.run_completed",
         "assignment.created",
     }
+
+
+async def test_agent_proposes_and_approves_atomic_project_task_plan(
+    client: AsyncTestClient[Any], app: Any
+) -> None:
+    org = await register(client)
+    project_resp = await client.post("/api/v1/projects", headers=org.h, json={"name": "Onboarding"})
+    assert project_resp.status_code == 201, project_resp.text
+    project = project_resp.json()
+    employee, _ = await org.employee("project-owner@example.com")
+    assert (
+        await client.put(f"/api/v1/projects/{project['id']}/members/{employee['id']}", headers=org.h, json={})
+    ).status_code == 200
+    conversation = await start_conversation(client, org.h, permission_mode="auto")
+    context = {"kind": "project_tasks", "project_id": project["id"]}
+    posted = await send(
+        client, org.h, conversation["id"], "Разложи онбординг на задачи", page_context=context
+    )
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run"]["id"]
+    proposal = {
+        "project_id": project["id"],
+        "warnings": ["Сроки не заданы"],
+        "tasks": [
+            {
+                "title": "Подготовить план",
+                "description": "Описать этапы",
+                "acceptance_criteria": ["План согласован"],
+                "status": "ready",
+                "due_at": None,
+                "assignee_ids": [employee["id"]],
+                "depends_on": [],
+            },
+            {
+                "title": "Провести онбординг",
+                "description": None,
+                "acceptance_criteria": ["Сотрудник прошёл вводную"],
+                "status": "backlog",
+                "due_at": None,
+                "assignee_ids": [],
+                "depends_on": [0],
+            },
+        ],
+    }
+    assert await run_agent(app, ScriptedLLM(tools(call("propose_project_tasks", **proposal)))) == [
+        uuid.UUID(run_id)
+    ]
+    pending = (await client.get(f"/api/v1/ai/runs/{run_id}", headers=org.h)).json()
+    assert pending["status"] == "awaiting_confirmation"
+    assert pending["pending_action"]["kind"] == "task_plan"
+    assert (await client.get(f"/api/v1/projects/{project['id']}/tasks", headers=org.h)).json() == []
+
+    confirmed = await client.post(f"/api/v1/ai/runs/{run_id}/confirm", headers=org.h, json={"approve": True})
+    assert confirmed.status_code == 200, confirmed.text
+    async with get_sessionmaker()() as session:
+        run = await session.get(AIRun, uuid.UUID(run_id))
+        assert run is not None
+        # Approval creates the actual tasks before the queued model continuation runs.
+        created = list(
+            await session.scalars(
+                select(ProjectTask).where(ProjectTask.project_id == uuid.UUID(project["id"]))
+            )
+        )
+        assert len(created) == 2
+        first = next(task for task in created if task.title == "Подготовить план")
+        second = next(task for task in created if task.title == "Провести онбординг")
+        assert first.acceptance_criteria == ["План согласован"]
+        assert await session.scalar(
+            select(ProjectTaskDependency.id).where(
+                ProjectTaskDependency.task_id == second.id,
+                ProjectTaskDependency.depends_on_task_id == first.id,
+            )
+        )
+        assert await session.scalar(
+            select(ProjectTaskAssignee.id).where(
+                ProjectTaskAssignee.task_id == first.id,
+                ProjectTaskAssignee.user_id == uuid.UUID(employee["id"]),
+            )
+        )
+        action = await session.scalar(select(AIAction).where(AIAction.run_id == uuid.UUID(run_id)))
+        assert action is not None and action.reversibility == "reversible"
+
+
+async def test_agent_task_proposal_requires_matching_managed_project_context(
+    client: AsyncTestClient[Any], app: Any
+) -> None:
+    org = await register(client)
+    project = (await client.post("/api/v1/projects", headers=org.h, json={"name": "Scoped"})).json()
+    conversation = await start_conversation(client, org.h, permission_mode="auto")
+    posted = await send(
+        client,
+        org.h,
+        conversation["id"],
+        "Create tasks",
+        page_context={"kind": "project_tasks", "project_id": str(uuid.uuid4())},
+    )
+    assert posted.status_code == 404, posted.text
+    async with get_sessionmaker()() as session:
+        assert not await session.scalar(
+            select(ProjectTask.id).where(ProjectTask.project_id == uuid.UUID(project["id"]))
+        )
 
 
 async def test_destructive_actions_need_confirmation(client: AsyncTestClient[Any], app: Any) -> None:
@@ -304,6 +421,57 @@ async def test_destructive_actions_need_confirmation(client: AsyncTestClient[Any
     assert roles[-3:] == ["assistant", "tool", "user"]  # history stays a valid tool-calling transcript
 
 
+async def test_question_form_pauses_and_resumes(client: AsyncTestClient[Any], app: Any) -> None:
+    org = await register(client)
+    other = await register(client, "Other")
+    conv = await start_conversation(client, org.h)
+    run_id = (await send(client, org.h, conv["id"], "Создай документ")).json()["run"]["id"]
+    question = call("ask_user", question="Что создать?", options=["Пустой документ", "Шаблон"])
+    llm = ScriptedLLM(tools(question), say("Ответ получен"))
+    await run_agent(app, llm)
+    url = f"/api/v1/ai/runs/{run_id}"
+    run = (await client.get(url, headers=org.h)).json()
+    assert run["status"] == "awaiting_confirmation"
+    assert run["pending_action"]["kind"] == "question"
+    answer = {"tool_call_id": question.id, "option": "Шаблон", "text": "Для новичков"}
+    assert (await client.post(url + "/answer", json=answer, headers=other.h)).status_code == 404
+    assert (await client.post(url + "/confirm", json={"approve": True}, headers=org.h)).status_code == 409
+    assert (
+        await client.post(url + "/answer", json={"tool_call_id": question.id}, headers=org.h)
+    ).status_code == 422
+    assert (
+        await client.post(url + "/answer", json={**answer, "option": "Invalid"}, headers=org.h)
+    ).status_code == 422
+    assert (await client.post(url + "/answer", json=answer, headers=org.h)).json()["status"] == "queued"
+    assert (await client.post(url + "/answer", json=answer, headers=org.h)).status_code == 409
+    await run_agent(app, llm)
+    result = (await client.get(url, headers=org.h)).json()
+    assert result["status"] == "completed" and result["tool_calls"] == 1
+    tool = next(m for m in llm.requests[-1]["messages"] if m["role"] == "tool")
+    assert json.loads(tool["content"])["text"] == "Для новичков"
+
+    run_id = (await send(client, org.h, conv["id"], "Ещё вопрос")).json()["run"]["id"]
+    question = call("ask_user", question="Что добавить?")
+    await run_agent(app, ScriptedLLM(tools(question)))
+    url = f"/api/v1/ai/runs/{run_id}"
+    assert (await client.get(url, headers=org.h)).json()["pending_action"]["options"] == []
+    assert (
+        await client.post(
+            url + "/answer", json={"tool_call_id": question.id, "text": "Свой ответ"}, headers=org.h
+        )
+    ).status_code == 200
+    await run_agent(app, ScriptedLLM(say("Готово")))
+
+    run_id = (await send(client, org.h, conv["id"], "Отменим вопрос")).json()["run"]["id"]
+    question = call("ask_user", question="Продолжать?")
+    await run_agent(app, ScriptedLLM(tools(question)))
+    url = f"/api/v1/ai/runs/{run_id}"
+    assert (await client.post(url + "/cancel", headers=org.h)).json()["status"] == "cancelled"
+    assert (
+        await client.post(url + "/answer", json={"tool_call_id": question.id, "text": "Да"}, headers=org.h)
+    ).status_code == 409
+
+
 async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any], app: Any) -> None:
     org = await register(client)
     other = await register(client, "Other Org")
@@ -311,7 +479,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     emp, eh = await org.employee("plain@example.com")
     assert (await client.get("/api/v1/ai/models", headers=eh)).status_code == 200
     before = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
-    mine = await start_conversation(client, eh)
+    mine = await start_conversation(client, eh, permission_mode="auto")
     assert (await send(client, eh, mine["id"], "Создай отдел Hack")).status_code == 202
     after = (await client.get("/api/v1/ai/chat/quota", headers=eh)).json()["quota"]["remaining_today"]
     assert after == before - 1  # an employee's agent request is charged to the tariff quota
@@ -322,7 +490,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     assert json.loads(denied[0]["content"])["status"] == 403  # the employee's agent has the employee's rights
     assert (await client.get(f"/api/v1/ai/conversations/{mine['id']}", headers=org.h)).status_code == 404
 
-    conv = await start_conversation(client, org.h)
+    conv = await start_conversation(client, org.h, permission_mode="auto")
     assert (await client.get(f"/api/v1/ai/conversations/{conv['id']}", headers=other.h)).status_code == 404
     await send(client, org.h, conv["id"], "Попробуй")
     llm = ScriptedLLM(
@@ -331,6 +499,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
             api("POST", "/auth/register", body={}),
             api("GET", "/ai/conversations"),
             api("GET", "https://evil.example/x"),
+            call("read_url", url="http://127.0.0.1/"),
             call("read_attachment", attachment_id=str(uuid.uuid4())),
             call("nope"),
         ),
@@ -340,6 +509,7 @@ async def test_agent_cannot_escape_the_users_rights(client: AsyncTestClient[Any]
     results = [m for m in llm.requests[1]["messages"] if m["role"] == "tool"]
     assert json.loads(results[0]["content"])["status"] == 404  # tenant isolation applies to the agent too
     assert all("error" in json.loads(r["content"]) for r in results[1:])
+    assert "publicly reachable" in json.loads(results[4]["content"])["error"]
 
     # the requester is blocked -> the run stops before calling the model again
     await send(client, org.h, conv["id"], "Ещё раз")
@@ -365,7 +535,9 @@ async def test_provider_error_and_not_configured(
     run_id = (await send(client, org.h, conv["id"], "Привет")).json()["run"]["id"]
     await run_agent(app, FailingLLM())
     run = (await client.get(f"/api/v1/ai/runs/{run_id}", headers=org.h)).json()
-    assert run["status"] == "failed" and "502" in run["error"]
+    assert run["status"] == "failed"
+    assert run["error"] == "Сервис ИИ временно недоступен. Попробуйте ещё раз."
+    assert "bad gateway" not in json.dumps(run, ensure_ascii=False)
     assert run["messages"][-1]["is_error"] and run["messages"][-1]["role"] == "assistant"
     assert await events("ai.run_failed")
 
@@ -470,7 +642,7 @@ def test_document_text_extraction() -> None:
 async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
     org = await register(client)
     lesson = (await client.post("/api/v1/lessons", json={"title": "Draft"}, headers=org.h)).json()
-    conv = await start_conversation(client, org.h, model="glm-5.3")
+    conv = await start_conversation(client, org.h, model="glm-5.3", permission_mode="auto")
 
     no_images = await send(
         client, org.h, conv["id"], "что на картинке?", files=[("files", ("pic.png", PNG, "image/png"))]
@@ -547,7 +719,9 @@ async def test_attachments_flow(client: AsyncTestClient[Any], app: Any) -> None:
         "data:image/png;base64,"
     )
     text = parts[0]["text"]
-    assert "Регламент продаж" in text and "ivan@example.com\tИван" in text
+    assert "Регламент продаж" in text
+    assert "ivan@example.com" not in text and "Иван" not in text
+    assert re.search(r"\[EMAIL_\d+\]\t\[PERSON_\d+(?:\.\w+)?\]", text), text
     assert "Use read_attachment with offset=40000" in text
     assert (
         seen["read"]["offset"] == 40_000

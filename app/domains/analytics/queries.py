@@ -8,7 +8,7 @@ from sqlalchemy import Subquery, and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import AssignmentStatus, AttemptStatus, UserStatus
-from app.db.models import Assignment, Attempt, Department, User
+from app.db.models import Assignment, Attempt, Department, DepartmentMembership, User
 
 EVENTUAL_CONSISTENCY_NOTE = "ClickHouse read models may lag PostgreSQL"
 
@@ -54,13 +54,25 @@ async def metrics_for(
     """Metrics for users of a department subtree (path prefix) or users without a department."""
     user_filter = [User.organization_id == organization_id]
     if unassigned:
-        user_filter.append(User.department_id.is_(None))
+        extra_member = select(DepartmentMembership.user_id).where(
+            DepartmentMembership.organization_id == organization_id
+        )
+        user_filter.append(
+            User.department_id.is_(None) & ~User.id.in_(extra_member)
+        )
         users = select(User.id).where(*user_filter)
     else:
-        users = (
-            select(User.id)
-            .join(Department, Department.id == User.department_id)
-            .where(*user_filter, Department.path.startswith(path_prefix or "/"))
+        matching_department_ids = select(Department.id).where(
+            Department.organization_id == organization_id,
+            Department.path.startswith(path_prefix or "/"),
+        )
+        extra_member = select(DepartmentMembership.user_id).where(
+            DepartmentMembership.organization_id == organization_id,
+            DepartmentMembership.department_id.in_(matching_department_ids),
+        )
+        users = select(User.id).where(
+            *user_filter,
+            (User.department_id.in_(matching_department_ids)) | User.id.in_(extra_member),
         )
     users_sq = users.subquery()
     active = await session.scalar(
