@@ -91,8 +91,8 @@ class Settings(BaseSettings):
     ai_api_key: str = ""
     ai_models_file: str = "config/ai_models.toml"
     ai_request_timeout_seconds: float = 180.0
-    ai_max_steps: int = 30
-    ai_max_concurrent_runs: int = 4
+    ai_max_steps: int = 200
+    ai_max_concurrent_runs: int = 20
     ai_attachment_max_bytes: int = 20 * 1024 * 1024
     ai_message_max_bytes: int = 50 * 1024 * 1024
     ai_max_files_per_message: int = 10

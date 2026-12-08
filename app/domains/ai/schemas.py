@@ -79,7 +79,7 @@ class ProjectTaskProposal(Schema, kw_only=True):
 
 
 class MessageJSON(Schema):
-    content: Annotated[str, msgspec.Meta(max_length=20000)] = ""
+    content: str = ""
     model: Annotated[str, msgspec.Meta(max_length=128)] | None = None
     permission_mode: AIPermissionMode | None = None
     page_context: PageContext | None = None

@@ -148,7 +148,7 @@ class Plan(UUIDPk, Base):
     price_monthly_rub: Mapped[int | None] = mapped_column(Integer)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # standard AI provider: requests per day (NULL = unlimited), counted per employee or per company
-    ai_requests_per_day: Mapped[int | None] = mapped_column(Integer, default=10, server_default="10")
+    ai_requests_per_day: Mapped[int | None] = mapped_column(Integer, default=None)
     ai_quota_per_employee: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # may the company connect its own OpenAI-compatible endpoint (BYOK)
     ai_custom_provider: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
