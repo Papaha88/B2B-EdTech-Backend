@@ -1,9 +1,8 @@
 """Store dependencies and acceptance criteria on project tasks (0032)."""
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import JSONB
-
 from alembic import op
+from sqlalchemy.dialects.postgresql import JSONB
 
 revision = "0033"
 down_revision = "0032"
