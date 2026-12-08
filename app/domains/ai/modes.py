@@ -7,7 +7,13 @@ from typing import Any
 
 from app.db.base import AIPermissionMode
 from app.domains.ai.actions import Prepared
-from app.domains.ai.tools import TOOL_SPECS, ToolInputError, is_destructive, normalize_path
+from app.domains.ai.tools import (
+    TOOL_SPECS,
+    ToolInputError,
+    is_analytics_export,
+    is_destructive,
+    normalize_path,
+)
 
 MUTATING_TOOLS = frozenset({"call_api", "upload_attachment"})
 EXIT_PLAN_TOOL_NAME = "exit_plan_mode"
@@ -37,12 +43,14 @@ EXIT_PLAN_TOOL: dict[str, Any] = {
 }
 
 CALL_API_RULES = {
-    AIPermissionMode.default: "Every modifying operation (POST/PUT/PATCH/DELETE) pauses for the user's confirmation.",
+    AIPermissionMode.default: (
+        "Every modifying operation (POST/PUT/PATCH/DELETE) and analytics export pauses for the user's confirmation."
+    ),
     AIPermissionMode.accept_edits: (
         "Creating and editing run immediately; DELETE, .../revoke, .../archive and irreversible "
         "operations pause for the user's confirmation."
     ),
-    AIPermissionMode.plan: "Plan mode: only GET requests are allowed.",
+    AIPermissionMode.plan: "Plan mode: only GET requests other than analytics exports are allowed.",
     AIPermissionMode.auto: "All operations run immediately without confirmation.",
 }
 
@@ -54,7 +62,7 @@ class Gate(enum.StrEnum):
 
 
 def operation(call: dict[str, Any]) -> tuple[str, str] | None:
-    """Method and path of a call that may change data; None for reads and malformed calls."""
+    """Method and path requiring a policy check, including exports; None for ordinary reads or bad input."""
     if call["name"] not in MUTATING_TOOLS:
         return None
     try:
@@ -62,14 +70,19 @@ def operation(call: dict[str, Any]) -> tuple[str, str] | None:
         if not isinstance(args, dict):
             return None
         method = "POST" if call["name"] == "upload_attachment" else str(args.get("method", "")).upper()
-        if method == "GET":
+        path = normalize_path(str(args.get("path", "")))
+        if method == "GET" and not is_analytics_export(method, path):
             return None
-        return method, normalize_path(str(args.get("path", "")))
+        return method, path
     except ValueError, ToolInputError:
         return None
 
 
 def gate(mode: AIPermissionMode, prepared: Prepared) -> Gate:
+    if is_analytics_export(prepared.method, prepared.path):
+        if mode == AIPermissionMode.plan:
+            return Gate.block
+        return Gate.confirm if mode == AIPermissionMode.default else Gate.allow
     if not prepared.mutating or (prepared.spec is not None and prepared.spec.safe):
         return Gate.allow
     match mode:

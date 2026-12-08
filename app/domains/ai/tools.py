@@ -73,6 +73,14 @@ def is_destructive(method: str, path: str) -> bool:
     return method == "DELETE" or (method == "POST" and path.rstrip("/").endswith(DESTRUCTIVE_SUFFIXES))
 
 
+def is_analytics_export(method: str, path: str) -> bool:
+    return (
+        method.upper() == "GET"
+        and path.startswith(f"{API_PREFIX}/analytics/")
+        and path.rstrip("/").endswith("/export")
+    )
+
+
 class ApiGateway:
     """Calls the Litestar app in-process (ASGI) with a freshly minted token of the acting user."""
 

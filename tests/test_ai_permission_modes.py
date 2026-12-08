@@ -82,6 +82,25 @@ async def build_world(client: AsyncTestClient[Any], org: Org) -> World:
 
 OPS: dict[str, tuple[str, Callable[[World], ToolCall]]] = {
     "read_get": ("read", lambda w: api("GET", f"/departments/{w.department_id}")),
+    "analytics_export": ("export", lambda w: api("GET", "/analytics/employees/export")),
+    "department_create": ("edit", lambda w: api("POST", "/departments", body={"name": "New department"})),
+    "lesson_create": ("edit", lambda w: api("POST", "/lessons", body={"title": "New lesson"})),
+    "role_create": (
+        "edit",
+        lambda w: api("POST", "/access/roles", body={"name": "New role", "permissions": []}),
+    ),
+    "role_assign": (
+        "edit",
+        lambda w: api("POST", f"/employees/{w.victim_id}/roles", body={"role_code": "observer"}),
+    ),
+    "employee_invite": (
+        "edit",
+        lambda w: api(
+            "POST",
+            "/employees",
+            body={"email": "new@example.com", "first_name": "New", "last_name": "Employee"},
+        ),
+    ),
     "edit_post": ("edit", lambda w: api("POST", "/courses", body={"title": "Курс от агента"})),
     "edit_put": (
         "edit",
@@ -117,10 +136,22 @@ OPS: dict[str, tuple[str, Callable[[World], ToolCall]]] = {
 }
 
 EXPECTED: dict[str, dict[str, Outcome]] = {
-    "default": {"read": "run", "edit": "ask", "destructive": "ask", "irreversible": "ask"},
-    "accept_edits": {"read": "run", "edit": "run", "destructive": "ask", "irreversible": "ask"},
-    "plan": {"read": "run", "edit": "blocked", "destructive": "blocked", "irreversible": "blocked"},
-    "auto": {"read": "run", "edit": "run", "destructive": "run", "irreversible": "run"},
+    "default": {"read": "run", "export": "ask", "edit": "ask", "destructive": "ask", "irreversible": "ask"},
+    "accept_edits": {
+        "read": "run",
+        "export": "run",
+        "edit": "run",
+        "destructive": "ask",
+        "irreversible": "ask",
+    },
+    "plan": {
+        "read": "run",
+        "export": "blocked",
+        "edit": "blocked",
+        "destructive": "blocked",
+        "irreversible": "blocked",
+    },
+    "auto": {"read": "run", "export": "run", "edit": "run", "destructive": "run", "irreversible": "run"},
 }
 
 MATRIX = [(mode, op) for mode in MODES for op in OPS]

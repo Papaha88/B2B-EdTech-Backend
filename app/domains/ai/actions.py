@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from app.domains.ai.tools import API_PREFIX, ApiGateway, ApiResult, Principal
+from app.domains.ai.tools import API_PREFIX, ApiGateway, ApiResult, Principal, is_analytics_export
 
 Reversibility = Literal["reversible", "irreversible", "noop"]
 
@@ -562,6 +562,8 @@ def match(method: str, path: str) -> tuple[ActionSpec, dict[str, str]] | None:
 
 
 def read_description(path: str) -> str:
+    if is_analytics_export("GET", path):
+        return "Выгрузка аналитики"
     parts = [p for p in path.removeprefix(API_PREFIX).split("/") if p]
     noun = RESOURCE_NOUNS.get(parts[0], parts[0]) if parts else "данные"
     return f"Просмотр: {noun}" + (" (подробно)" if len(parts) > 1 else "")
