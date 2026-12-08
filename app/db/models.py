@@ -46,6 +46,7 @@ from app.db.base import (
     KBFileRole,
     KBLinkOrigin,
     KBProposalStatus,
+    KBSpaceKind,
     KBSubjectType,
     KBVersionReason,
     LessonStatus,
@@ -246,6 +247,7 @@ class AccountErasure(UUIDPk, CreatedAt, Base):
     )
 
     attachment_keys: Mapped[list[str]]
+    kb_file_keys: Mapped[list[str]] = mapped_column(default=list, server_default=text("'[]'::jsonb"))
     run_ids: Mapped[list[str]]
     completed_at: Mapped[datetime | None]
 
@@ -728,6 +730,11 @@ class AIRun(UUIDPk, CreatedAt, Base):
             unique=True,
             postgresql_where=text("status IN ('queued', 'running', 'awaiting_confirmation')"),
         ),
+        Index(
+            "ix_ai_runs_memory_pending",
+            "finished_at",
+            postgresql_where=text("status = 'completed' AND memory_analyzed_at IS NULL"),
+        ),
     )
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
@@ -741,6 +748,8 @@ class AIRun(UUIDPk, CreatedAt, Base):
     )
     pending_action: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     page_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    kb_space_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("kb_spaces.id", ondelete="SET NULL"))
+    memory_analyzed_at: Mapped[datetime | None]
     steps: Mapped[int] = mapped_column(Integer, default=0)
     tool_calls_count: Mapped[int] = mapped_column(Integer, default=0)
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
@@ -1357,6 +1366,22 @@ class KBSpace(UUIDPk, Timestamps, Base):
     """A knowledge base: company-wide or of a project/team. Holds a tree of documents."""
 
     __tablename__ = "kb_spaces"
+    __table_args__ = (
+        CheckConstraint("(kind = 'personal') = (owner_user_id IS NOT NULL)", name="personal_owner"),
+        Index(
+            "uq_kb_spaces_personal_owner",
+            "organization_id",
+            "owner_user_id",
+            unique=True,
+            postgresql_where=text("kind = 'personal'"),
+        ),
+        Index(
+            "uq_kb_spaces_organization_system",
+            "organization_id",
+            unique=True,
+            postgresql_where=text("kind = 'organization'"),
+        ),
+    )
 
     project_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("projects.id", ondelete="SET NULL"), unique=True
@@ -1369,6 +1394,10 @@ class KBSpace(UUIDPk, Timestamps, Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("organizations.id", ondelete="CASCADE"), index=True
     )
+    kind: Mapped[KBSpaceKind] = mapped_column(
+        str_enum(KBSpaceKind, "kb_space_kind"), default=KBSpaceKind.shared, server_default="shared"
+    )
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
@@ -1385,6 +1414,12 @@ class KBDocument(UUIDPk, Timestamps, Base):
         Index(
             "ix_kb_documents_org_path", "organization_id", "path", postgresql_ops={"path": "text_pattern_ops"}
         ),
+        Index(
+            "uq_kb_documents_agent_rules",
+            "space_id",
+            unique=True,
+            postgresql_where=text("kind = 'agent_rules' AND archived_at IS NULL"),
+        ),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
@@ -1397,6 +1432,7 @@ class KBDocument(UUIDPk, Timestamps, Base):
     position: Mapped[int] = mapped_column(Integer, default=0)
     kind: Mapped[KBDocumentKind] = mapped_column(str_enum(KBDocumentKind, "kb_document_kind"))
     title: Mapped[str] = mapped_column(String(255))
+    summary: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     content_updated_at: Mapped[datetime | None]

@@ -9,7 +9,7 @@ from sqlalchemy.orm import undefer
 
 from app.core.errors import ConflictError, NotFoundError
 from app.core.permissions import CurrentUser
-from app.db.base import KBDocumentKind, KBVersionReason, utcnow
+from app.db.base import EDITABLE_DOCUMENT_KINDS, KBVersionReason, utcnow
 from app.db.models import KBDocument, KBDocumentVersion
 from app.domains.knowledge_base import collab, contents
 from app.domains.knowledge_base.content.schema import Node, normalize_doc
@@ -47,7 +47,7 @@ async def record_server_edit(
     *,
     since: datetime,
     reason: KBVersionReason,
-    actor_id: uuid.UUID,
+    actor_id: uuid.UUID | None,
     proposal_id: uuid.UUID | None = None,
 ) -> KBDocumentVersion:
     """Version for a change the collab service has just applied. The service stores the result right away,
@@ -67,7 +67,7 @@ async def record_server_edit(
         doc,
         revision=content.revision,
         reason=reason,
-        author_ids=[actor_id],
+        author_ids=[actor_id] if actor_id else [],
         created_by=actor_id,
         proposal_id=proposal_id,
     )
@@ -76,7 +76,7 @@ async def record_server_edit(
 async def restore(
     session: AsyncSession, user: CurrentUser, document: KBDocument, number: int
 ) -> KBDocumentVersion:
-    if document.kind != KBDocumentKind.page:
+    if document.kind not in EDITABLE_DOCUMENT_KINDS:
         raise ConflictError("Only pages have versions", code="NOT_A_PAGE")
     version = await get_version(session, document, number)
     target = normalize_doc(version.content_json)

@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import ROLE_NAMES, CurrentUser
-from app.db.base import KBDocumentKind, KBProposalStatus, KBSubjectType
+from app.db.base import EDITABLE_DOCUMENT_KINDS, KBProposalStatus, KBSubjectType
 from app.db.models import (
     Department,
     KBAccessRule,
@@ -36,6 +36,7 @@ from app.domains.knowledge_base.schemas import (
 def space(item: spaces.SpaceItem) -> SpaceResponse:
     return SpaceResponse(
         id=item.space.id,
+        kind=item.space.kind.value,
         name=item.space.name,
         description=item.space.description,
         level=item.level.code,
@@ -108,7 +109,7 @@ async def document(
     space_row = await session.get(KBSpace, row.space_id)
     content = None
     revision = None
-    if row.kind == KBDocumentKind.page:
+    if row.kind in EDITABLE_DOCUMENT_KINDS:
         stored = await contents.get_content(session, row.id)
         content, revision = dict(stored.content_json), stored.revision
     source = await files.source_file(session, row.id)
@@ -131,6 +132,7 @@ async def document(
         parent_id=row.parent_id,
         kind=str(row.kind.value),
         title=row.title,
+        summary=row.summary,
         level=level.code,
         capabilities=(await principal(session, current_user)).capabilities(row.space_id, row.path),
         content=content,

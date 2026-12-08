@@ -13,6 +13,7 @@ from app.workers.ai import ai_agent_worker_loop
 from app.workers.calendar import calendar_deadline_loop, calendar_google_sync_loop
 from app.workers.erasure import account_erasure_loop
 from app.workers.kb import ai_log_cleanup_loop, ai_pii_map_cleanup_loop, kb_index_worker_loop
+from app.workers.memory import agent_memory_loop
 from app.workers.transcription import transcription_worker_loop
 
 
@@ -54,6 +55,7 @@ async def main() -> None:
         "assignment_expiry": lambda: loops.assignment_expiry_loop(sm, settings, stop),
         "ai_agent": lambda: ai_agent_worker_loop(sm, settings, stop),
         "kb_index": lambda: kb_index_worker_loop(sm, settings, stop),
+        "agent_memory": lambda: agent_memory_loop(sm, settings, stop),
         "ai_log_cleanup": lambda: ai_log_cleanup_loop(sm, settings, stop),
         "ai_pii_map_cleanup": lambda: ai_pii_map_cleanup_loop(sm, settings, stop),
         "ai_pii_ner_warmup": lambda: warm_up_ner(),

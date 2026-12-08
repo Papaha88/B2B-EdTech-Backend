@@ -78,6 +78,12 @@ Current time (UTC): {now}. Model: {model}.
   with GET before relying on them.
 - Finish with a short report: what was created/changed (titles + links), what failed and why, what is left.
   For a plain question, just answer it.
+- Memory: after you finish a non-trivial task, if the conversation revealed a stable preference of the user, a
+  rule of their team or a reusable procedure that is not yet in the rules and skills below, call
+  `propose_memory_update` once (personal preferences go to the personal space, team practice to the space the
+  conversation is about). Keep the rules short; merge with the existing text instead of appending duplicates.
+  Do not propose trivia, one-off facts, personal data or secrets. Never propose in the middle of a task.
+- Skills: when a listed skill matches the task, call `load_skill` and follow it.
 - Reply in the language of the user's message. Write learning content in that language too.
 - Links to pages of the platform are relative Markdown links: lessons [title](/lessons/<id>),
   knowledge-base pages [title](/kb/d/<id>), a block of a page [title](/kb/d/<id>#b-<block_id>).
@@ -133,6 +139,7 @@ Current time (UTC): {now}. Model: {model}.
 - Explaining, summarizing or quizzing on a lesson: read the lesson first. In a quiz ask one question at a
   time, wait for the answer, then give short feedback and the next question.
 {tutor_policy}
+{memory}
 ## Knowledge base
 - Spaces: GET /api/v1/kb/spaces; pages of a space: GET /api/v1/kb/spaces/{{id}}/tree;
   search by title: GET /api/v1/kb/documents/find?q=.
@@ -245,6 +252,7 @@ def build_system_prompt(
     attachments: str,
     permission_mode: AIPermissionMode,
     tutor: bool = False,
+    memory: str = "",
 ) -> str:
     return SYSTEM_PROMPT.format(
         user_name=user_name,
@@ -258,4 +266,5 @@ def build_system_prompt(
         permission_rules=PERMISSION_RULES[permission_mode],
         question_blocks=TUTOR_QUESTION_BLOCKS if tutor else QUESTION_BLOCKS,
         tutor_policy=TUTOR_POLICY if tutor else "",
+        memory=memory,
     )

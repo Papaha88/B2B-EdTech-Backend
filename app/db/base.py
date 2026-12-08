@@ -190,6 +190,7 @@ class AIAttachmentKind(enum.StrEnum):
 class AIPiiScopeType(enum.StrEnum):
     agent_conversation = "agent_conversation"
     assistant_thread = "assistant_thread"
+    memory_analysis = "memory_analysis"
 
 
 class CalendarEventType(enum.StrEnum):
@@ -220,6 +221,19 @@ class RsvpStatus(enum.StrEnum):
 class KBDocumentKind(enum.StrEnum):
     page = "page"
     file = "file"
+    agent_rules = "agent_rules"
+    agent_skill = "agent_skill"
+
+
+CONTENT_DOCUMENT_KINDS = (KBDocumentKind.page, KBDocumentKind.file)
+AGENT_DOCUMENT_KINDS = (KBDocumentKind.agent_rules, KBDocumentKind.agent_skill)
+EDITABLE_DOCUMENT_KINDS = (KBDocumentKind.page, *AGENT_DOCUMENT_KINDS)
+
+
+class KBSpaceKind(enum.StrEnum):
+    shared = "shared"
+    personal = "personal"
+    organization = "organization"
 
 
 class KBAccessLevel(enum.StrEnum):
@@ -248,6 +262,7 @@ class KBVersionReason(enum.StrEnum):
     proposal = "proposal"
     restore = "restore"
     convert = "convert"
+    ai_memory = "ai_memory"
 
 
 class KBLinkOrigin(enum.StrEnum):

@@ -98,6 +98,9 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "kb.proposal.created",
         "kb.proposal.applied",
         "kb.proposal.rejected",
+        "kb.document.transferred",
+        "kb.personal_space.exported",
+        "kb.agent_memory.updated",
         # corporate calendar
         "calendar.event_created",
         "calendar.event_updated",

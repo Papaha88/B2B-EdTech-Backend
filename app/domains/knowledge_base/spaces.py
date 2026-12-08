@@ -9,9 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ForbiddenError, ValidationError
 from app.core.permissions import ROLE_CODES, CurrentUser
-from app.db.base import KBAccessLevel, KBSubjectType, UserStatus, utcnow
+from app.db.base import CONTENT_DOCUMENT_KINDS, KBAccessLevel, KBSpaceKind, KBSubjectType, UserStatus, utcnow
 from app.db.models import Department, KBAccessRule, KBDocument, KBResponsible, KBSpace, User
-from app.domains.knowledge_base import access
+from app.domains.knowledge_base import access, special_spaces
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.tracking import track
 
@@ -93,7 +93,9 @@ async def list_visible(session: AsyncSession, user: CurrentUser) -> list[SpaceIt
     stmt = select(KBSpace).where(
         KBSpace.organization_id == user.organization_id, KBSpace.archived_at.is_(None)
     )
-    if not who.is_admin:
+    if who.is_admin:
+        stmt = stmt.where(KBSpace.id.not_in(who.foreign_personal)) if who.foreign_personal else stmt
+    else:
         stmt = stmt.where(KBSpace.id.in_(who.space_ids()))
     spaces = list(await session.scalars(stmt.order_by(KBSpace.name, KBSpace.id)))
     counts = dict(
@@ -103,6 +105,7 @@ async def list_visible(session: AsyncSession, user: CurrentUser) -> list[SpaceIt
                 .where(
                     KBDocument.space_id.in_([s.id for s in spaces]),
                     KBDocument.archived_at.is_(None),
+                    KBDocument.kind.in_(CONTENT_DOCUMENT_KINDS),
                     who.viewable(KBDocument.space_id, KBDocument.path),
                 )
                 .group_by(KBDocument.space_id)
@@ -138,10 +141,12 @@ async def update(
         target_id=space.id,
         payload={"space_id": space.id},
         changes={"name": {"before": before, "after": space.name}},
+        private=space.kind == KBSpaceKind.personal,
     )
 
 
 async def archive(session: AsyncSession, user: CurrentUser, space: KBSpace) -> None:
+    special_spaces.require_shared(space)
     space.archived_at = utcnow()
     await session.flush()
     track(
@@ -209,6 +214,7 @@ async def replace_rules(
     document: KBDocument | None = None,
 ) -> list[KBAccessRule]:
     """Replace the rules of the space (or of a document subtree). The editor keeps `manage` rights."""
+    special_spaces.require_shared(space)
     if space.project_id is not None:
         raise ForbiddenError("Project knowledge-base access is managed per project member")
     who = await access.principal(session, user)
@@ -286,6 +292,7 @@ async def replace_responsibles(
     user_ids: list[uuid.UUID],
     document: KBDocument | None = None,
 ) -> list[User]:
+    special_spaces.require_shared(space)
     if space.project_id is not None:
         raise ForbiddenError("Project knowledge-base approval is managed per project member")
     who = await access.principal(session, user)

@@ -32,6 +32,8 @@ async def account_erasure_loop(sessionmaker: SessionMaker, settings: Settings, s
 
             for key in task.attachment_keys:
                 await remove(key, root=Path(settings.ai_attachment_storage_path))
+            for key in task.kb_file_keys:
+                await remove(key, root=Path(settings.kb_file_storage_path))
             if cache is not None:
                 for run_id in task.run_ids:
                     await cache.erase(run_id)
@@ -52,6 +54,7 @@ async def account_erasure_loop(sessionmaker: SessionMaker, settings: Settings, s
                 await client.close()
 
             task.attachment_keys = []
+            task.kb_file_keys = []
             task.run_ids = []
             task.completed_at = utcnow()
             return 0.0

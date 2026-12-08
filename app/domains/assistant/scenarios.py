@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,9 +25,11 @@ from app.config import Settings
 from app.core.errors import AppError, ForbiddenError, ValidationError
 from app.core.permissions import CurrentUser
 from app.core.sanitize import sanitize_html
+from app.domains.ai import memory
 from app.domains.ai.catalog import ModelSpec
 from app.domains.ai.errors import PROVIDER_OVERLOADED, PROVIDER_UNAVAILABLE
 from app.domains.ai.llm import LLMClient, LLMError
+from app.domains.ai.schemas import PageContext
 from app.domains.assistant import guard, knowledge, summary
 from app.domains.assistant.providers import auth_error
 from app.domains.kb import search as kb_search
@@ -115,6 +117,7 @@ class ChatContext:
     llm_calls: int = 0
     provider_type: str = "default"
     kb_document_id: uuid.UUID | None = None
+    rules: str | None = None
 
     def __post_init__(self) -> None:
         self.deadline = time.monotonic() + self.settings.ai_assistant_timeout_seconds
@@ -150,8 +153,24 @@ def provider_failure(exc: LLMError, provider_type: str) -> AppError:
     )
 
 
+async def _rules(ctx: ChatContext) -> str:
+    """Rules of the user's knowledge bases (skills need tools, which the assistant does not have)."""
+    if ctx.rules is None:
+        context_space = None
+        if ctx.kb_document_id is not None:
+            context_space = await memory.context_space_id(
+                ctx.session, ctx.user, PageContext(kind="kb_document", kb_document_id=ctx.kb_document_id)
+            )
+        found = await memory.scopes(ctx.session, ctx.user, context_space)
+        ctx.rules = memory.render([replace(s, skills=[]) for s in found])
+    return ctx.rules
+
+
 async def chat(ctx: ChatContext, system: str, user_content: str, *, with_history: bool = False) -> str:
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+    rules = await _rules(ctx)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": f"{system}\n\n{rules}" if rules else system}
+    ]
     if with_history:
         messages.extend({"role": role, "content": content} for role, content in ctx.history)
     messages.append({"role": "user", "content": user_content})

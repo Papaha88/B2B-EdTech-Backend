@@ -44,7 +44,7 @@ from app.db.models import (
 )
 from app.domains.ai import actions as journal
 from app.domains.ai import attachments as files
-from app.domains.ai import modes, tutor
+from app.domains.ai import memory, modes, tutor
 from app.domains.ai.catalog import ModelSpec, get_catalog
 from app.domains.ai.errors import action_timeout_message, provider_message
 from app.domains.ai.llm import Delta, LLMClient, LLMError, LLMResult
@@ -94,6 +94,7 @@ class Snapshot:
     tool_calls_count: int
     pending_action: dict[str, Any] | None
     page_context: dict[str, Any] | None
+    kb_space_id: uuid.UUID | None
     model_id: str
     conversation_id: uuid.UUID
     permission_mode: AIPermissionMode
@@ -339,6 +340,7 @@ class RunExecutor:
         self.queue_wait_ms: int | None = None
         self._action: str | None = None
         self._pii: PiiSession | None = None
+        self._memory: str | None = None
 
     def _pii_session(self, state: Snapshot) -> PiiSession:
         """One label map per conversation, kept in memory for the whole run."""
@@ -396,6 +398,7 @@ class RunExecutor:
                 tool_calls_count=run.tool_calls_count,
                 pending_action=run.pending_action,
                 page_context=run.page_context,
+                kb_space_id=run.kb_space_id,
                 model_id=run.model or (conversation.model if conversation else ""),
                 conversation_id=run.conversation_id,
                 permission_mode=conversation.permission_mode if conversation else AIPermissionMode.default,
@@ -919,6 +922,10 @@ class RunExecutor:
                     return await self._read_attachment(state, call, args)
                 case "upload_attachment":
                     return await self._upload_attachment(state, call, args, decision, prepared, limit)
+                case "load_skill":
+                    return await self._load_skill(state, call, args, limit)
+                case "propose_memory_update":
+                    return await self._propose_memory(state, call, args, limit)
                 case "web_search" | "read_url":
                     label = "Ищет в интернете" if call["name"] == "web_search" else "Открывает страницу"
                     await self._started(call, label)
@@ -938,6 +945,57 @@ class RunExecutor:
             return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
         except WebToolInputError as exc:
             return ToolOutcome(json.dumps({"error": str(exc)}, ensure_ascii=False), True)
+
+    async def _load_skill(
+        self, state: Snapshot, call: dict[str, Any], args: dict[str, Any], limit: int
+    ) -> ToolOutcome:
+        skill_id = _uuid_arg(args, "skill_id")
+        await self._started(call, "Открывает навык")
+        assert state.principal is not None
+        result = await self.deps.gateway.request(
+            state.principal,
+            "GET",
+            f"/api/v1/kb/agent/skills/{skill_id}",
+            request_id=self._request_id(state),
+        )
+        if not result.ok:
+            return ToolOutcome(json.dumps({"error": "skill not found or not accessible"}), True)
+        return ToolOutcome(truncate_json(result.body, limit), False)
+
+    async def _propose_memory(
+        self, state: Snapshot, call: dict[str, Any], args: dict[str, Any], limit: int
+    ) -> ToolOutcome:
+        space_id = _uuid_arg(args, "space_id")
+        target = args.get("target_id")
+        body = {
+            "target_id": str(_uuid_arg(args, "target_id")) if target else None,
+            "title": args.get("title") or None,
+            "summary": args.get("summary"),
+            "markdown": str(args.get("markdown") or ""),
+            "reason": str(args.get("reason") or "")[:500],
+        }
+        await self._started(call, "Предлагает запомнить правило или навык")
+        assert state.principal is not None
+        result = await self.deps.gateway.request(
+            state.principal,
+            "POST",
+            f"/api/v1/kb/spaces/{space_id}/agent/proposals",
+            body=body,
+            request_id=self._request_id(state),
+        )
+        if not result.ok or not isinstance(result.body, dict):
+            return ToolOutcome(truncate_json({"error": result.body, "status": result.status}, limit), True)
+        proposal = {
+            "proposal_id": result.body.get("id"),
+            "document_id": result.body.get("document_id"),
+            "space_id": str(space_id),
+            "status": result.body.get("status"),
+            "can_apply": result.body.get("can_apply"),
+            "summary": result.body.get("summary"),
+        }
+        return ToolOutcome(
+            json.dumps(proposal, ensure_ascii=False), False, finished={"memory_proposal": proposal}
+        )
 
     async def _started(self, call: dict[str, Any], description: str, **extra: Any) -> None:
         self._action = description
@@ -1111,6 +1169,7 @@ class RunExecutor:
             attachments=listing,
             permission_mode=state.permission_mode,
             tutor=state.tutor,
+            memory=await self._memory_section(state),
         )
         latest_user = next((m for m in reversed(state.messages) if m.role == AIMessageRole.user), None)
         rendered: list[tuple[AIMessage, dict[str, Any], int]] = []
@@ -1138,6 +1197,18 @@ class RunExecutor:
             out.append({"role": "assistant", "content": "OK."})
         out.extend(entry for _, entry, _ in rendered[start:])
         return out
+
+    async def _memory_section(self, state: Snapshot) -> str:
+        """Rules and skills of the user's knowledge bases, read once per run with the user's rights."""
+        if self._memory is None:
+            assert state.principal is not None
+            async with self.deps.sessionmaker() as session:
+                user = await load_current_user(
+                    session, state.principal.organization_id, state.principal.user_id
+                )
+                found = await memory.scopes(session, user, state.kb_space_id) if user else []
+            self._memory = memory.render(found)
+        return self._memory
 
     async def _render(
         self, message: AIMessage, is_latest_user: bool, state: Snapshot, model: ModelSpec
@@ -1250,3 +1321,10 @@ def _intent(args: dict[str, Any]) -> str | None:
 
 async def execute_run(deps: AgentDeps, run_id: uuid.UUID) -> None:
     await RunExecutor(deps, run_id).execute()
+
+
+def _uuid_arg(args: dict[str, Any], name: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(args.get(name)))
+    except ValueError:
+        raise ToolInputError(f"{name} must be a UUID") from None

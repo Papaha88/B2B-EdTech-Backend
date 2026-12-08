@@ -20,6 +20,7 @@ BLOCKED_PREFIXES = (
     f"{API_PREFIX}/auth",
     f"{API_PREFIX}/schema",
     f"{API_PREFIX}/settings",  # provider keys must never pass through tool arguments and logs
+    f"{API_PREFIX}/kb/personal/export",  # reading someone's personal space is a human, audited decision
 )
 HIDDEN_FROM_CATALOG = BLOCKED_PREFIXES + (f"{API_PREFIX}/health", f"{API_PREFIX}/version")
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
@@ -397,6 +398,50 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 TOOL_SPECS.extend([SEARCH_TOOL, READ_URL_TOOL])
+TOOL_SPECS.extend(
+    [
+        {
+            "type": "function",
+            "function": {
+                "name": "load_skill",
+                "description": (
+                    "Load the full text of a skill listed in the system prompt (a procedure written for you by "
+                    "people or learned earlier). Load it before following the skill."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"skill_id": {"type": "string", "description": "Skill id from the list"}},
+                    "required": ["skill_id"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_memory_update",
+                "description": (
+                    "Offer the user to remember something for future conversations: new content of the rules "
+                    "or of a skill of a knowledge base. Nothing changes until the user (or a responsible "
+                    "person) accepts it in the card shown in the chat. target_id: an existing rules or skill "
+                    "page; omit it and give title+summary to propose a new skill; omit both to change the "
+                    "space's rules. markdown is the COMPLETE new text of the page."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "space_id": {"type": "string"},
+                        "target_id": {"type": ["string", "null"]},
+                        "title": {"type": ["string", "null"], "maxLength": 255},
+                        "summary": {"type": ["string", "null"], "maxLength": 1000},
+                        "markdown": {"type": "string", "minLength": 1, "maxLength": 100000},
+                        "reason": {"type": "string", "maxLength": 500},
+                    },
+                    "required": ["space_id", "markdown", "reason"],
+                },
+            },
+        },
+    ]
+)
 TOOL_SPECS.append(
     {
         "type": "function",

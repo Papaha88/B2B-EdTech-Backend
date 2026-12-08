@@ -16,7 +16,7 @@ from app.core.permissions import CurrentUser
 from app.db.base import KBDocumentKind, KBFileRole, KBVersionReason
 from app.db.models import KBDocument, KBSpace
 from app.domains.ai import attachments
-from app.domains.knowledge_base import contents, documents, files, links
+from app.domains.knowledge_base import contents, documents, files, links, special_spaces
 from app.domains.knowledge_base.content import html, markdown
 from app.domains.knowledge_base.content.schema import Node, doc_from_blocks
 from app.domains.knowledge_base.tracking import track
@@ -219,5 +219,6 @@ async def convert_to_page(session: AsyncSession, user: CurrentUser, document: KB
         target_id=document.id,
         payload={"document_id": document.id, "space_id": document.space_id, "source_file_id": source.id},
         changes={"title": document.title},
+        private=await special_spaces.is_personal(session, document.space_id),
     )
     return "Конвертация PDF приблизительная: таблицы и колонки могут потребовать правки"

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.permissions import CurrentUser
+from app.db.base import CONTENT_DOCUMENT_KINDS
 from app.db.models import KBChunk, KBDocument, LessonDocument
 from app.domains.assistant.knowledge import access_scope
 from app.domains.assistant.providers import uses_custom_provider
@@ -161,6 +162,7 @@ async def search_documents(
     viewable = select(KBDocument.id).where(
         KBDocument.organization_id == user.organization_id,
         KBDocument.archived_at.is_(None),
+        KBDocument.kind.in_(CONTENT_DOCUMENT_KINDS),
         who.viewable(KBDocument.space_id, KBDocument.path),
     )
     if space_id is not None:

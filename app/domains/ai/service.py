@@ -25,6 +25,7 @@ from app.db.base import (
 from app.db.models import AIAction, AIAttachment, AIConversation, AIMessage, AIRun, ProjectMember
 from app.db.session import get_sessionmaker
 from app.domains.ai import attachments as files
+from app.domains.ai import memory
 from app.domains.ai.catalog import get_catalog
 from app.domains.ai.modes import EXECUTION_MODES, EXIT_PLAN_TOOL_NAME
 from app.domains.ai.pii import store as pii_store
@@ -259,6 +260,7 @@ async def post_message(
         model=conversation.model,
         status=AIRunStatus.queued,
         page_context=msgspec.to_builtins(page_context) if page_context is not None else None,
+        kb_space_id=await memory.context_space_id(session, user, page_context),
     )
     session.add(run)
     await session.flush()

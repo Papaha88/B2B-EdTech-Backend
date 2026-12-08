@@ -14,13 +14,13 @@ from app.core.auth import load_current_user
 from app.core.errors import AppError, ConflictError, ForbiddenError, ValidationError
 from app.core.permissions import CurrentUser
 from app.core.schemas import Schema
-from app.db.base import utcnow
+from app.db.base import KBSpaceKind, utcnow
 from app.db.models import KBSpace, ProjectRecording
 from app.db.session import get_sessionmaker
 from app.domains.assistant import service as assistant
 from app.domains.assistant.controller import get_assistant_llm
 from app.domains.assistant.scenarios import AIProviderError, ChatContext, Reply
-from app.domains.knowledge_base import access, documents
+from app.domains.knowledge_base import access, documents, special_spaces
 from app.domains.knowledge_base.access import Level
 from app.domains.knowledge_base.content import markdown
 from app.domains.transcription.config import MIB
@@ -89,7 +89,11 @@ def build_project_recording_controller(transcription: TranscriptionService | Non
         async def upload(
             self, db_session: AsyncSession, current_user: CurrentUser, space_id: uuid.UUID, request: Request
         ) -> Response[ProjectRecordingOut]:
-            await access.get_space(db_session, current_user, space_id, Level.edit)
+            space, _ = await access.get_space(db_session, current_user, space_id, Level.edit)
+            if space.kind == KBSpaceKind.organization:
+                raise special_spaces.conflict(
+                    "The organization space holds only agent rules and skills", "SYSTEM_SPACE"
+                )
             if not available() or transcription is None or root is None:
                 raise AppError("Transcription is unavailable", code="ML_UNAVAILABLE", status_code=503)
             form = await request.form()

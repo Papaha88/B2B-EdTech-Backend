@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import Settings
 from app.core.errors import ConflictError, ValidationError
 from app.core.permissions import CurrentUser
-from app.db.base import KBDocumentKind
+from app.db.base import EDITABLE_DOCUMENT_KINDS
 from app.db.models import AIChatMessage, AIChatThread, KBChangeProposal
 from app.domains.ai.llm import LLMClient
 from app.domains.assistant import guard, service
@@ -90,7 +90,7 @@ async def kb_edit(ctx: ChatContext) -> Reply:
         raise ValidationError.single("kb_document_id", "REQUIRED_FIELD_MISSING", "Документ не указан")
     ctx.deadline = time.monotonic() + ctx.settings.ai_kb_edit_timeout_seconds
     document, level = await access.get_document(ctx.session, ctx.user, ctx.kb_document_id)
-    if document.kind != KBDocumentKind.page:
+    if document.kind not in EDITABLE_DOCUMENT_KINDS:
         raise ConflictError("ИИ-правки доступны только для страниц", code="NOT_A_PAGE")
     stored = await contents.get_content(ctx.session, document.id)
     related = await _related(ctx, document.id)
